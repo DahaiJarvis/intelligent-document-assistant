@@ -1,0 +1,19 @@
+from flask import Blueprint
+
+from app.api.qa import qa_bp
+from app.api.knowledge_base import kb_bp
+from app.api.user import user_bp
+from app.api.auth import auth_bp
+from app.api.monitoring import monitoring_bp
+from app.api.graph import graph_bp
+from app.api.admin import admin_bp
+
+
+def register_blueprints(app):
+    app.register_blueprint(qa_bp)
+    app.register_blueprint(kb_bp)
+    app.register_blueprint(user_bp)
+    app.register_blueprint(auth_bp)
+    app.register_blueprint(monitoring_bp)
+    app.register_blueprint(graph_bp)
+    app.register_blueprint(admin_bp)

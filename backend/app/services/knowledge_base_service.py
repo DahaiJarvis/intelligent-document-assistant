@@ -1,0 +1,515 @@
+import os
+import uuid
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
+
+from flask import current_app
+from sqlalchemy import desc, or_
+
+from app.extensions import db
+from app.models.knowledge_base import KnowledgeBase
+from app.models.document import Document, Tag
+from app.models.kb_permission import KBPermission
+from app.models.department import Department, department_members
+from app.core.document_processor import DocumentProcessor
+from app.core.deep_fusion_retriever import DeepFusionRetriever
+from app.utils.logger import logger
+from app.utils.helpers import generate_hash, sanitize_filename, is_allowed_file
+
+
+class KnowledgeBaseService:
+    """
+    知识库服务 - 管理知识库和文档的核心业务逻辑
+
+    职责：
+    1. 知识库CRUD：创建、查询、更新、删除知识库
+    2. 文档管理：上传、解析、分块、索引文档
+    3. 增量更新：检测文档变化，只更新变化部分
+    4. 索引构建：构建向量索引、BM25索引和知识图谱
+    5. 权限感知：根据用户角色和权限返回可访问的知识库
+    """
+
+    def __init__(self):
+        self._processor = DocumentProcessor.get_instance()
+        self._retriever = DeepFusionRetriever.get_instance()
+
+    def create_knowledge_base(
+        self,
+        name: str,
+        owner_id: str,
+        description: str = "",
+        chunk_strategy: str = "by_semantic",
+        chunk_size: int = 512,
+        chunk_overlap: int = 50,
+        access_level: str = "personal",
+        department_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        kb = KnowledgeBase(
+            name=name,
+            description=description,
+            chunk_strategy=chunk_strategy,
+            chunk_size=chunk_size,
+            chunk_overlap=chunk_overlap,
+            access_level=access_level,
+            department_id=department_id,
+            owner_id=owner_id,
+        )
+        db.session.add(kb)
+        db.session.commit()
+        logger.info("Created knowledge base: %s (%s) level=%s", name, kb.id, access_level)
+        return kb.to_dict()
+
+    def get_knowledge_base(self, kb_id: str) -> Optional[Dict]:
+        kb = KnowledgeBase.query.get(kb_id)
+        return kb.to_dict() if kb else None
+
+    def list_knowledge_bases(
+        self,
+        owner_id: Optional[str] = None,
+        page: int = 1,
+        per_page: int = 20,
+        user_role: str = "user",
+    ) -> Dict:
+        query = KnowledgeBase.query.filter_by(status="active")
+
+        if user_role == "super_admin":
+            pass
+        elif user_role == "admin":
+            user_depts = db.session.query(department_members).filter_by(
+                user_id=owner_id
+            ).all()
+            dept_ids = [d.department_id for d in user_depts]
+
+            query = query.filter(
+                or_(
+                    KnowledgeBase.owner_id == owner_id,
+                    KnowledgeBase.access_level == "company",
+                    KnowledgeBase.access_level == "department",
+                    KnowledgeBase.id.in_(
+                        db.session.query(KBPermission.knowledge_base_id).filter_by(
+                            user_id=owner_id
+                        )
+                    ),
+                )
+            )
+        else:
+            user_depts = db.session.query(department_members).filter_by(
+                user_id=owner_id
+            ).all()
+            dept_ids = [d.department_id for d in user_depts]
+
+            conditions = [
+                KnowledgeBase.owner_id == owner_id,
+                KnowledgeBase.access_level == "company",
+            ]
+            if dept_ids:
+                conditions.append(
+                    KnowledgeBase.department_id.in_(dept_ids)
+                )
+            conditions.append(
+                KnowledgeBase.id.in_(
+                    db.session.query(KBPermission.knowledge_base_id).filter_by(
+                        user_id=owner_id
+                    )
+                )
+            )
+            query = query.filter(or_(*conditions))
+
+        query = query.order_by(desc(KnowledgeBase.updated_at))
+        pagination = query.paginate(page=page, per_page=per_page, error_out=False)
+
+        result_kbs = []
+        for kb in pagination.items:
+            kb_dict = kb.to_dict()
+            perm = KBPermission.query.filter_by(
+                knowledge_base_id=kb.id, user_id=owner_id
+            ).first() if owner_id else None
+            kb_dict["user_permission"] = perm.permission if perm else (
+                "admin" if kb.owner_id == owner_id or user_role == "super_admin" else "viewer"
+            )
+            result_kbs.append(kb_dict)
+
+        return {
+            "knowledge_bases": result_kbs,
+            "total": pagination.total,
+            "page": page,
+            "per_page": per_page,
+        }
+
+    def update_knowledge_base(self, kb_id: str, **kwargs) -> Optional[Dict]:
+        kb = KnowledgeBase.query.get(kb_id)
+        if kb is None:
+            return None
+
+        updatable_fields = [
+            "name", "description", "chunk_strategy", "chunk_size",
+            "chunk_overlap", "top_k", "similarity_threshold", "is_public",
+            "access_level", "department_id",
+        ]
+        for field in updatable_fields:
+            if field in kwargs:
+                setattr(kb, field, kwargs[field])
+
+        db.session.commit()
+        return kb.to_dict()
+
+    def delete_knowledge_base(self, kb_id: str) -> bool:
+        kb = KnowledgeBase.query.get(kb_id)
+        if kb is None:
+            return False
+
+        KBPermission.query.filter_by(knowledge_base_id=kb_id).delete()
+
+        self._retriever.delete_index(kb_id) if hasattr(self._retriever, 'delete_index') else None
+
+        db.session.delete(kb)
+        db.session.commit()
+        logger.info("Deleted knowledge base: %s", kb_id)
+        return True
+
+    def upload_document(
+        self, kb_id: str, file_storage, user_id: str, folder_path: str = ""
+    ) -> Optional[Dict]:
+        kb = KnowledgeBase.query.get(kb_id)
+        if kb is None:
+            return None
+
+        original_filename = file_storage.filename
+        if not is_allowed_file(original_filename, current_app.config["ALLOWED_EXTENSIONS"]):
+            return None
+
+        safe_name = sanitize_filename(original_filename)
+        file_ext = original_filename.rsplit(".", 1)[-1].lower() if "." in original_filename else "txt"
+        stored_filename = f"{uuid.uuid4().hex}.{file_ext}"
+
+        upload_dir = current_app.config["UPLOAD_DIR"]
+        os.makedirs(upload_dir, exist_ok=True)
+        file_path = os.path.join(upload_dir, stored_filename)
+
+        file_storage.save(file_path)
+
+        new_content_hash = generate_hash(file_path)
+
+        existing_doc = Document.query.filter_by(
+            knowledge_base_id=kb_id,
+            original_filename=original_filename,
+            folder_path=folder_path,
+        ).first()
+
+        if existing_doc:
+            if existing_doc.content_hash == new_content_hash:
+                if os.path.exists(file_path):
+                    os.remove(file_path)
+                return {
+                    "id": existing_doc.id,
+                    "status": "duplicate",
+                    "message": f"文档 '{original_filename}' 已存在且内容未变化，已跳过",
+                    "original_filename": original_filename,
+                }
+
+            if existing_doc.file_path and os.path.exists(existing_doc.file_path):
+                os.remove(existing_doc.file_path)
+
+            existing_doc.file_path = file_path
+            existing_doc.filename = stored_filename
+            existing_doc.file_size = os.path.getsize(file_path)
+            existing_doc.content_hash = new_content_hash
+            existing_doc.status = "processing"
+            existing_doc.error_message = None
+            existing_doc.index_version += 1
+
+            try:
+                from app.core.incremental_index_updater import IncrementalIndexUpdater
+                updater = IncrementalIndexUpdater.get_instance()
+                stats = updater.update_document_index(
+                    knowledge_base_id=kb_id,
+                    document_id=existing_doc.id,
+                    file_path=file_path,
+                    file_type=file_ext,
+                    metadata={"document_id": existing_doc.id, "knowledge_base_id": kb_id, "filename": original_filename},
+                )
+                existing_doc.status = "completed"
+                existing_doc.chunk_count = ChunkRegistry.query.filter_by(document_id=existing_doc.id).count()
+                kb.total_chunks = max(0, kb.total_chunks - existing_doc.chunk_count) + existing_doc.chunk_count
+                db.session.commit()
+                logger.info("Document incrementally updated: %s (added=%d, modified=%d, deleted=%d)",
+                            original_filename, stats.get("added", 0), stats.get("modified", 0), stats.get("deleted", 0))
+            except Exception as e:
+                existing_doc.status = "failed"
+                existing_doc.error_message = str(e)
+                db.session.commit()
+                logger.error("Document incremental update failed: %s - %s", original_filename, str(e))
+
+            return existing_doc.to_dict()
+
+        doc = Document(
+            knowledge_base_id=kb_id,
+            filename=stored_filename,
+            original_filename=original_filename,
+            file_type=file_ext,
+            file_size=os.path.getsize(file_path),
+            file_path=file_path,
+            folder_path=folder_path,
+            content_hash=new_content_hash,
+            status="processing",
+        )
+        db.session.add(doc)
+        db.session.commit()
+
+        try:
+            parsed = self._processor.parse_document(file_path, file_ext)
+
+            chunks = self._processor.chunk_text(
+                parsed["text"],
+                strategy=kb.chunk_strategy,
+                chunk_size=kb.chunk_size,
+                chunk_overlap=kb.chunk_overlap,
+                metadata={"document_id": doc.id, "knowledge_base_id": kb_id, "filename": original_filename},
+            )
+
+            doc.chunk_count = len(chunks)
+            doc.status = "completed"
+            doc.index_version += 1
+
+            kb.document_count += 1
+            kb.total_chunks += len(chunks)
+
+            chunk_docs = [
+                {
+                    "id": f"{doc.id}_chunk_{i}",
+                    "content": chunk["content"],
+                    "metadata": chunk["metadata"],
+                }
+                for i, chunk in enumerate(chunks)
+            ]
+
+            self._retriever.build_index(kb_id, chunk_docs)
+
+            from app.models.chunk_registry import ChunkRegistry as CR
+            for i, chunk in enumerate(chunks):
+                ch = chunk.get("content_hash") or generate_hash(chunk.get("content", ""))
+                reg = CR(
+                    id=str(uuid.uuid4()),
+                    document_id=doc.id,
+                    knowledge_base_id=kb_id,
+                    chunk_index=i,
+                    content_hash=ch,
+                    chunk_strategy=kb.chunk_strategy,
+                    index_status="indexed",
+                    vector_id=f"{doc.id}_chunk_{i}",
+                    bm25_indexed=True,
+                    kg_indexed=True,
+                )
+                db.session.add(reg)
+
+            db.session.commit()
+            logger.info("Document processed: %s (%d chunks)", original_filename, len(chunks))
+
+        except Exception as e:
+            doc.status = "failed"
+            doc.error_message = str(e)
+            db.session.commit()
+            logger.error("Document processing failed: %s - %s", original_filename, str(e))
+
+        return doc.to_dict()
+
+    def delete_document(self, doc_id: str) -> bool:
+        doc = Document.query.get(doc_id)
+        if doc is None:
+            return False
+
+        kb = KnowledgeBase.query.get(doc.knowledge_base_id)
+        if kb:
+            kb.document_count = max(0, kb.document_count - 1)
+            kb.total_chunks = max(0, kb.total_chunks - doc.chunk_count)
+
+        if doc.file_path and os.path.exists(doc.file_path):
+            os.remove(doc.file_path)
+
+        db.session.delete(doc)
+        db.session.commit()
+        return True
+
+    def reprocess_document(self, kb_id: str, doc_id: str) -> Dict:
+        doc = Document.query.get(doc_id)
+        if doc is None:
+            raise ValueError("文档不存在")
+
+        from app.core.incremental_index_updater import IncrementalIndexUpdater
+        updater = IncrementalIndexUpdater.get_instance()
+        stats = updater.update_document_index(
+            knowledge_base_id=kb_id,
+            document_id=doc_id,
+            file_path=doc.file_path,
+            file_type=doc.file_type,
+            metadata={"document_id": doc_id, "knowledge_base_id": kb_id, "filename": doc.original_filename},
+        )
+
+        doc.status = "completed"
+        doc.error_message = None
+        doc.index_version += 1
+        db.session.commit()
+
+        return stats
+
+    def get_documents(self, kb_id: str, page: int = 1, per_page: int = 20) -> Dict:
+        pagination = Document.query.filter_by(
+            knowledge_base_id=kb_id
+        ).order_by(desc(Document.created_at)).paginate(page=page, per_page=per_page, error_out=False)
+
+        return {
+            "documents": [d.to_dict() for d in pagination.items],
+            "total": pagination.total,
+            "page": page,
+            "per_page": per_page,
+        }
+
+    def get_documents_tree(self, kb_id: str) -> List[Dict]:
+        documents = Document.query.filter_by(
+            knowledge_base_id=kb_id
+        ).order_by(Document.folder_path, Document.original_filename).all()
+
+        tree = []
+        folder_map = {}
+
+        for doc in documents:
+            folder = doc.folder_path or ""
+
+            if folder:
+                parts = folder.strip("/").split("/")
+                current_path = ""
+                parent_children = tree
+
+                for part in parts:
+                    current_path = f"{current_path}/{part}" if current_path else part
+                    if current_path not in folder_map:
+                        folder_node = {
+                            "id": f"folder_{current_path}",
+                            "label": part,
+                            "is_folder": True,
+                            "folder_path": current_path,
+                            "children": [],
+                        }
+                        folder_map[current_path] = folder_node
+                        parent_children.append(folder_node)
+                    parent_children = folder_map[current_path]["children"]
+            else:
+                parent_children = tree
+
+            parent_children.append({
+                "id": doc.id,
+                "label": doc.original_filename,
+                "short_name": os.path.basename(doc.original_filename) if doc.original_filename else doc.original_filename,
+                "is_folder": False,
+                "folder_path": folder,
+                "file_type": doc.file_type,
+                "file_size": doc.file_size,
+                "status": doc.status,
+                "chunk_count": doc.chunk_count,
+                "error_message": doc.error_message,
+                "created_at": doc.created_at.isoformat() if doc.created_at else None,
+            })
+
+        return tree
+
+    def list_all_documents(
+        self,
+        owner_id: Optional[str] = None,
+        search: str = "",
+        page: int = 1,
+        per_page: int = 50,
+        user_role: str = "user",
+    ) -> Dict:
+        from app.services.permission_service import PermissionService
+
+        accessible_kb_ids = PermissionService.get_accessible_kb_ids(owner_id, user_role)
+        if not accessible_kb_ids:
+            return {"documents": [], "total": 0, "page": page, "per_page": per_page}
+
+        query = Document.query.filter(
+            Document.knowledge_base_id.in_(accessible_kb_ids),
+            Document.status == "completed",
+        )
+
+        if search:
+            query = query.filter(Document.original_filename.ilike(f"%{search}%"))
+
+        query = query.order_by(desc(Document.created_at))
+        pagination = query.paginate(page=page, per_page=per_page, error_out=False)
+
+        docs = []
+        for d in pagination.items:
+            doc_dict = d.to_dict()
+            kb = KnowledgeBase.query.get(d.knowledge_base_id)
+            doc_dict["knowledge_base_name"] = kb.name if kb else ""
+            docs.append(doc_dict)
+
+        return {
+            "documents": docs,
+            "total": pagination.total,
+            "page": page,
+            "per_page": per_page,
+        }
+
+    def rebuild_index(self, kb_id: str) -> Dict[str, Any]:
+        kb = KnowledgeBase.query.get(kb_id)
+        if kb is None:
+            return {"error": "Knowledge base not found"}
+
+        documents = Document.query.filter_by(knowledge_base_id=kb_id, status="completed").all()
+
+        all_chunks = []
+        for doc in documents:
+            try:
+                parsed = self._processor.parse_document(doc.file_path, doc.file_type)
+                chunks = self._processor.chunk_text(
+                    parsed["text"],
+                    strategy=kb.chunk_strategy,
+                    chunk_size=kb.chunk_size,
+                    chunk_overlap=kb.chunk_overlap,
+                    metadata={"document_id": doc.id, "knowledge_base_id": kb_id, "filename": doc.original_filename},
+                )
+                for i, chunk in enumerate(chunks):
+                    all_chunks.append({
+                        "id": f"{doc.id}_chunk_{i}",
+                        "content": chunk["content"],
+                        "metadata": chunk["metadata"],
+                    })
+            except Exception as e:
+                logger.error("Failed to process doc %s: %s", doc.id, str(e))
+
+        stats = self._retriever.build_index(kb_id, all_chunks)
+        logger.info("Rebuilt index for kb_%s: %d chunks", kb_id, len(all_chunks))
+        return stats
+
+    def admin_list_knowledge_bases(
+        self,
+        page: int = 1,
+        per_page: int = 20,
+        department_id: Optional[str] = None,
+        access_level: Optional[str] = None,
+    ) -> Dict:
+        query = KnowledgeBase.query.filter_by(status="active")
+
+        if department_id:
+            query = query.filter_by(department_id=department_id)
+        if access_level:
+            query = query.filter_by(access_level=access_level)
+
+        query = query.order_by(desc(KnowledgeBase.updated_at))
+        pagination = query.paginate(page=page, per_page=per_page, error_out=False)
+
+        result_kbs = []
+        for kb in pagination.items:
+            kb_dict = kb.to_dict()
+            from app.models.user import User
+            owner = User.query.get(kb.owner_id)
+            kb_dict["owner_name"] = owner.username if owner else "未知"
+            result_kbs.append(kb_dict)
+
+        return {
+            "knowledge_bases": result_kbs,
+            "total": pagination.total,
+            "page": page,
+            "per_page": per_page,
+        }

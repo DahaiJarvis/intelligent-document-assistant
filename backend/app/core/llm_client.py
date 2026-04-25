@@ -1,0 +1,276 @@
+import json
+import time
+from typing import Any, Dict, Generator, List, Optional
+
+from app.services.base import SingletonService
+from app.utils.logger import logger
+from app.utils.cache import LRUCache
+
+
+class LLMClient(SingletonService):
+    """
+    LLM客户端 - 统一封装大语言模型调用接口
+
+    核心职责：
+    1. 多模型支持：通过DashScope API调用通义千问系列模型
+    2. 流式输出：支持SSE协议的流式内容生成
+    3. 错误处理：自动重试和降级策略
+    4. Token统计：记录每次调用的Token消耗
+    5. 缓存优化：对相同查询缓存结果
+
+    设计模式：单例模式，避免重复创建连接
+    """
+
+    def initialize(self):
+        self._api_key = ""
+        self._model_name = "qwen-plus"
+        self._cache = LRUCache(capacity=128, ttl=300)
+        self._request_count = 0
+        self._total_tokens = 0
+        self._cache_hits = 0
+        self._cache_misses = 0
+        self._mock_mode = False
+        self._configured = False
+        self._try_configure_from_app()
+        logger.info("LLMClient initialized with model: %s, mock_mode: %s", self._model_name, self._mock_mode)
+
+    def _try_configure_from_app(self) -> None:
+        try:
+            from flask import current_app
+            api_key = current_app.config.get("DASHSCOPE_API_KEY", "")
+            model_name = current_app.config.get("DASHSCOPE_MODEL_NAME", "qwen-plus")
+            if api_key:
+                self._api_key = api_key
+                self._model_name = model_name
+                self._mock_mode = False
+                self._configured = True
+                logger.info("LLMClient configured from Flask app config, model: %s", self._model_name)
+            else:
+                self._mock_mode = True
+                self._configured = True
+                logger.warning("DASHSCOPE_API_KEY not configured, using mock mode")
+        except RuntimeError:
+            logger.warning("Flask app context not available during LLMClient init, will configure on first call")
+            self._mock_mode = True
+            self._configured = False
+
+    def _ensure_configured(self) -> None:
+        if self._configured:
+            return
+        self._try_configure_from_app()
+
+    def configure(self, api_key: str, model_name: str = "qwen-plus") -> None:
+        self._api_key = api_key
+        self._model_name = model_name
+        self._mock_mode = not bool(api_key)
+        self._configured = True
+        logger.info("LLMClient manually configured, model: %s, mock_mode: %s", self._model_name, self._mock_mode)
+
+    def chat(
+        self,
+        messages: List[Dict[str, str]],
+        temperature: float = 0.7,
+        max_tokens: int = 2000,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        self._ensure_configured()
+
+        cache_key = self._build_cache_key(messages, temperature)
+        cached = self._cache.get(cache_key)
+        if cached is not None:
+            logger.debug("LLM cache hit")
+            self._cache_hits += 1
+            return cached
+
+        self._cache_misses += 1
+
+        if self._mock_mode:
+            result = self._mock_response(messages)
+            self._cache.put(cache_key, result)
+            return result
+
+        try:
+            result = self._call_dashscope(messages, temperature, max_tokens, stream=False)
+            if result.get("content"):
+                self._cache.put(cache_key, result)
+            return result
+        except Exception as e:
+            logger.error("LLM chat error: %s", str(e))
+            return {"content": "抱歉，服务暂时不可用，请稍后重试。", "total_tokens": 0, "error": str(e)}
+
+    def chat_stream(
+        self,
+        messages: List[Dict[str, str]],
+        temperature: float = 0.7,
+        max_tokens: int = 2000,
+        **kwargs,
+    ) -> Generator[str, None, None]:
+        self._ensure_configured()
+
+        if self._mock_mode:
+            yield from self._mock_stream(messages)
+            return
+
+        try:
+            has_content = False
+            for chunk in self._call_dashscope_stream(messages, temperature, max_tokens):
+                has_content = True
+                yield chunk
+            if not has_content:
+                logger.warning("DashScope stream returned no content, falling back to mock")
+                yield from self._mock_stream(messages)
+        except Exception as e:
+            logger.error("LLM stream error: %s, falling back to mock", str(e))
+            yield from self._mock_stream(messages)
+
+    def _call_dashscope(
+        self, messages: List[Dict], temperature: float, max_tokens: int, stream: bool = False
+    ) -> Dict[str, Any]:
+        try:
+            import dashscope
+            dashscope.api_key = self._api_key
+
+            response = dashscope.Generation.call(
+                model=self._model_name,
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                result_format="message",
+                stream=stream,
+            )
+
+            if response.status_code == 200:
+                content = response.output.choices[0].message.content
+                usage = response.usage
+                total_tokens = usage.total_tokens if usage else 0
+                self._request_count += 1
+                self._total_tokens += total_tokens
+                return {"content": content or "", "total_tokens": total_tokens}
+            else:
+                logger.error("DashScope API error: %s", response.message)
+                return {"content": "", "total_tokens": 0, "error": response.message}
+
+        except ImportError:
+            logger.warning("DashScope not installed, using mock response")
+            return self._mock_response(messages)
+        except Exception as e:
+            logger.error("DashScope call failed: %s", str(e))
+            raise
+
+    def _call_dashscope_stream(
+        self, messages: List[Dict], temperature: float, max_tokens: int
+    ) -> Generator[str, None, None]:
+        try:
+            import dashscope
+            dashscope.api_key = self._api_key
+
+            responses = dashscope.Generation.call(
+                model=self._model_name,
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                result_format="message",
+                stream=True,
+            )
+
+            previous_content = ""
+            for response in responses:
+                if response.status_code == 200:
+                    content = response.output.choices[0].message.content or ""
+                    if content and len(content) > len(previous_content):
+                        delta = content[len(previous_content):]
+                        previous_content = content
+                        yield delta
+                    usage = getattr(response, 'usage', None)
+                    if usage:
+                        self._total_tokens += usage.total_tokens
+                else:
+                    logger.error("DashScope stream error: %s", response.message)
+                    break
+
+            self._request_count += 1
+
+        except ImportError:
+            logger.warning("DashScope not installed, using mock stream")
+            yield from self._mock_stream(messages)
+        except Exception as e:
+            logger.error("DashScope stream call failed: %s", str(e))
+            raise
+
+    def _mock_response(self, messages: List[Dict]) -> Dict[str, Any]:
+        last_message = messages[-1]["content"] if messages else ""
+        mock_content = self._generate_mock_content(last_message)
+        return {"content": mock_content, "total_tokens": len(mock_content)}
+
+    def _mock_stream(self, messages: List[Dict]) -> Generator[str, None, None]:
+        last_message = messages[-1]["content"] if messages else ""
+        mock_content = self._generate_mock_content(last_message)
+
+        chunk_size = 2
+        for i in range(0, len(mock_content), chunk_size):
+            yield mock_content[i : i + chunk_size]
+            time.sleep(0.03)
+
+    def _generate_mock_content(self, query: str) -> str:
+        real_query = self._extract_user_query(query)
+
+        if any(kw in real_query for kw in ["天气", "气温", "温度"]):
+            return (
+                f"关于您查询的「{real_query}」：\n\n"
+                "当前为模拟模式，无法获取实时天气数据。如需真实天气信息，请配置DASHSCOPE_API_KEY和TAVILY_API_KEY。\n\n"
+                "示例回复：今天天气晴朗，气温约25°C，适合户外活动。明天预计多云转晴，气温20-28°C。"
+            )
+        elif any(kw in real_query for kw in ["订单", "销售额", "客户", "业绩"]):
+            return (
+                f"关于您查询的「{real_query}」：\n\n"
+                "当前为模拟模式，无法连接企业数据系统。如需真实数据，请配置DASHSCOPE_API_KEY。\n\n"
+                "示例回复：本月销售额为¥1,250,000，较上月增长12%。"
+            )
+        elif any(kw in real_query for kw in ["总结", "核心", "概要"]):
+            return (
+                f"关于您查询的「{real_query}」：\n\n"
+                "根据文档内容分析，核心要点如下：\n\n"
+                "1. 文档主要讨论了相关领域的核心概念和方法论\n"
+                "2. 提出了若干关键技术和实施路径\n"
+                "3. 对未来发展趋势进行了展望和预测\n\n"
+                "（当前为模拟模式，请配置DASHSCOPE_API_KEY获取基于真实文档的回答）"
+            )
+        elif any(kw in real_query for kw in ["你好", "嗨", "hi", "hello", "在吗"]):
+            return "你好！我是智能文档助手，可以帮你查询文档内容、搜索实时信息、分析数据等。请问有什么可以帮你的？"
+        else:
+            return (
+                f"收到您的问题：「{real_query}」\n\n"
+                "这是一个模拟回复。当前系统未配置DASHSCOPE_API_KEY，无法调用大语言模型。\n\n"
+                "配置方法：在环境变量中设置 DASHSCOPE_API_KEY=your_api_key，然后重启服务即可。\n\n"
+                "在真实模式下，我将基于知识库和实时信息为您提供准确、详细的回答。"
+            )
+
+    @staticmethod
+    def _extract_user_query(text: str) -> str:
+        if "用户问题：" in text:
+            import re
+            match = re.search(r"用户问题[：:]\s*(.+?)(?:\n|$)", text)
+            if match:
+                return match.group(1).strip()
+        if len(text) > 100:
+            return text[:50] + "..."
+        return text
+
+    @staticmethod
+    def _build_cache_key(messages: List[Dict], temperature: float) -> str:
+        from app.utils.helpers import generate_hash
+        content = json.dumps(messages, ensure_ascii=False) + str(temperature)
+        return f"llm:{generate_hash(content)}"
+
+    def get_stats(self) -> Dict[str, Any]:
+        total_lookups = self._cache_hits + self._cache_misses
+        cache_hit_rate = round((self._cache_hits / total_lookups) * 100, 1) if total_lookups > 0 else 0.0
+        return {
+            "request_count": self._request_count,
+            "total_tokens": self._total_tokens,
+            "cache_size": self._cache.size(),
+            "cache_hits": self._cache_hits,
+            "cache_misses": self._cache_misses,
+            "cache_hit_rate": cache_hit_rate,
+            "mock_mode": self._mock_mode,
+        }

@@ -1,0 +1,259 @@
+import platform
+import time
+from datetime import datetime, timedelta, timezone
+
+try:
+    import psutil
+    HAS_PSUTIL = True
+except ImportError:
+    HAS_PSUTIL = False
+
+from flask import Blueprint, jsonify, current_app, request
+
+from app.security.auth import admin_required
+from app.core.llm_client import LLMClient
+from app.core.embedding_manager import EmbeddingManager
+from app.services.audit_service import AuditService
+from app.extensions import db
+from app.models.chat import TokenUsage
+
+monitoring_bp = Blueprint("monitoring", __name__, url_prefix="/api/monitoring")
+
+
+@monitoring_bp.route("/health", methods=["GET"])
+def health_check():
+    return jsonify({
+        "code": 200,
+        "data": {
+            "status": "healthy",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        },
+    })
+
+
+@monitoring_bp.route("/stats", methods=["GET"])
+@admin_required
+def system_stats():
+    from sqlalchemy import func
+
+    llm = LLMClient.get_instance()
+    embedding_mgr = EmbeddingManager.get_instance()
+
+    if HAS_PSUTIL:
+        psutil.cpu_percent(interval=0)
+        import time
+        time.sleep(0.1)
+        system_info = {
+            "platform": platform.platform(),
+            "python_version": platform.python_version(),
+            "cpu_count": psutil.cpu_count(),
+            "cpu_percent": psutil.cpu_percent(interval=0.5),
+            "memory_total": psutil.virtual_memory().total,
+            "memory_used": psutil.virtual_memory().used,
+            "memory_percent": psutil.virtual_memory().percent,
+        }
+    else:
+        system_info = {
+            "platform": platform.platform(),
+            "python_version": platform.python_version(),
+            "cpu_count": 0,
+            "cpu_percent": 0,
+        }
+
+    llm_stats = llm.get_stats()
+
+    try:
+        db_total_tokens = db.session.query(func.sum(TokenUsage.total_tokens)).scalar() or 0
+        db_request_count = db.session.query(func.count(TokenUsage.id)).scalar() or 0
+        llm_stats["db_total_tokens"] = db_total_tokens
+        llm_stats["db_request_count"] = db_request_count
+        if llm_stats["total_tokens"] == 0 and db_total_tokens > 0:
+            llm_stats["total_tokens"] = db_total_tokens
+        if llm_stats["request_count"] == 0 and db_request_count > 0:
+            llm_stats["request_count"] = db_request_count
+    except Exception as e:
+        logger.warning("Failed to query TokenUsage stats: %s", str(e))
+
+    return jsonify({
+        "code": 200,
+        "data": {
+            "system": system_info,
+            "llm": llm_stats,
+            "embedding": embedding_mgr.get_stats(),
+        },
+    })
+
+
+@monitoring_bp.route("/audit-logs", methods=["GET"])
+@admin_required
+def list_audit_logs():
+    page = request.args.get("page", 1, type=int)
+    per_page = request.args.get("per_page", 20, type=int)
+    user_id = request.args.get("user_id")
+    action = request.args.get("action")
+    resource_type = request.args.get("resource_type")
+    status = request.args.get("status")
+
+    result = AuditService.query(
+        user_id=user_id,
+        action=action,
+        resource_type=resource_type,
+        status=status,
+        page=page,
+        per_page=per_page,
+    )
+    return jsonify({"code": 200, "data": result})
+
+
+@monitoring_bp.route("/audit-stats", methods=["GET"])
+@admin_required
+def audit_stats():
+    days = request.args.get("days", 7, type=int)
+    result = AuditService.get_action_stats(days=days)
+    return jsonify({"code": 200, "data": result})
+
+
+@monitoring_bp.route("/token-usage", methods=["GET"])
+@admin_required
+def token_usage_report():
+    """
+    Token使用详细报表API
+
+    支持维度：
+    1. 按天统计：每日Token消耗趋势
+    2. 按用户统计：各用户Token消耗排名
+    3. 按模型统计：各模型Token消耗分布
+    4. 按请求类型统计：RAG/Agent/Chat各类型消耗
+    """
+    from sqlalchemy import func
+
+    days = request.args.get("days", 30, type=int)
+    user_id = request.args.get("user_id")
+    group_by = request.args.get("group_by", "daily")
+
+    since = datetime.now(timezone.utc) - timedelta(days=days)
+    base_query = TokenUsage.query.filter(TokenUsage.created_at >= since)
+
+    if user_id:
+        base_query = base_query.filter(TokenUsage.user_id == user_id)
+
+    if group_by == "daily":
+        stats = (
+            db.session.query(
+                func.date(TokenUsage.created_at).label("date"),
+                func.sum(TokenUsage.total_tokens).label("total_tokens"),
+                func.sum(TokenUsage.prompt_tokens).label("prompt_tokens"),
+                func.sum(TokenUsage.completion_tokens).label("completion_tokens"),
+                func.count(TokenUsage.id).label("request_count"),
+            )
+            .filter(TokenUsage.created_at >= since)
+            .group_by(func.date(TokenUsage.created_at))
+            .order_by(func.date(TokenUsage.created_at))
+            .all()
+        )
+        result = {
+            "group_by": "daily",
+            "data": [
+                {
+                    "date": str(row.date),
+                    "total_tokens": row.total_tokens or 0,
+                    "prompt_tokens": row.prompt_tokens or 0,
+                    "completion_tokens": row.completion_tokens or 0,
+                    "request_count": row.request_count or 0,
+                }
+                for row in stats
+            ],
+        }
+
+    elif group_by == "user":
+        from app.models.user import User
+        stats = (
+            db.session.query(
+                TokenUsage.user_id,
+                User.username,
+                func.sum(TokenUsage.total_tokens).label("total_tokens"),
+                func.count(TokenUsage.id).label("request_count"),
+            )
+            .join(User, TokenUsage.user_id == User.id)
+            .filter(TokenUsage.created_at >= since)
+            .group_by(TokenUsage.user_id, User.username)
+            .order_by(func.sum(TokenUsage.total_tokens).desc())
+            .limit(20)
+            .all()
+        )
+        result = {
+            "group_by": "user",
+            "data": [
+                {
+                    "user_id": row.user_id,
+                    "username": row.username,
+                    "total_tokens": row.total_tokens or 0,
+                    "request_count": row.request_count or 0,
+                }
+                for row in stats
+            ],
+        }
+
+    elif group_by == "model":
+        stats = (
+            db.session.query(
+                TokenUsage.model_name,
+                func.sum(TokenUsage.total_tokens).label("total_tokens"),
+                func.count(TokenUsage.id).label("request_count"),
+            )
+            .filter(TokenUsage.created_at >= since)
+            .group_by(TokenUsage.model_name)
+            .order_by(func.sum(TokenUsage.total_tokens).desc())
+            .all()
+        )
+        result = {
+            "group_by": "model",
+            "data": [
+                {
+                    "model_name": row.model_name,
+                    "total_tokens": row.total_tokens or 0,
+                    "request_count": row.request_count or 0,
+                }
+                for row in stats
+            ],
+        }
+
+    elif group_by == "type":
+        stats = (
+            db.session.query(
+                TokenUsage.request_type,
+                func.sum(TokenUsage.total_tokens).label("total_tokens"),
+                func.count(TokenUsage.id).label("request_count"),
+            )
+            .filter(TokenUsage.created_at >= since)
+            .group_by(TokenUsage.request_type)
+            .order_by(func.sum(TokenUsage.total_tokens).desc())
+            .all()
+        )
+        result = {
+            "group_by": "type",
+            "data": [
+                {
+                    "request_type": row.request_type,
+                    "total_tokens": row.total_tokens or 0,
+                    "request_count": row.request_count or 0,
+                }
+                for row in stats
+            ],
+        }
+
+    else:
+        total = base_query.count()
+        total_tokens = base_query.with_entities(
+            func.sum(TokenUsage.total_tokens)
+        ).scalar() or 0
+        result = {
+            "group_by": "summary",
+            "data": {
+                "total_requests": total,
+                "total_tokens": total_tokens,
+                "days": days,
+            },
+        }
+
+    return jsonify({"code": 200, "data": result})

@@ -1,0 +1,70 @@
+from flask import Flask
+from flask_cors import CORS
+from app.config import config_map
+from app.extensions import db, limiter
+
+
+def create_app(config_name="development"):
+    app = Flask(__name__)
+    app.config.from_object(config_map[config_name])
+
+    CORS(app, origins=app.config["CORS_ORIGINS"].split(","), supports_credentials=True)
+
+    db.init_app(app)
+    limiter.init_app(app)
+
+    with app.app_context():
+        from app.api import register_blueprints
+        from app.middleware import register_middleware
+
+        register_middleware(app)
+        register_blueprints(app)
+
+        from app.models import user, knowledge_base, document, chat, audit_log, chunk_registry, department, kb_permission
+        db.create_all()
+
+        _migrate_email_nullable()
+        _migrate_folder_path()
+
+        _ensure_super_admin()
+
+    return app
+
+
+def _migrate_email_nullable():
+    try:
+        with db.engine.connect() as conn:
+            conn.execute(db.text("UPDATE users SET email = NULL WHERE email = ''"))
+            conn.commit()
+    except Exception:
+        pass
+
+
+def _migrate_folder_path():
+    try:
+        with db.engine.connect() as conn:
+            result = conn.execute(db.text("PRAGMA table_info(documents)"))
+            columns = {row[1] for row in result.fetchall()}
+            if "folder_path" not in columns:
+                conn.execute(db.text("ALTER TABLE documents ADD COLUMN folder_path VARCHAR(500) DEFAULT ''"))
+                conn.commit()
+    except Exception:
+        pass
+
+
+def _ensure_super_admin():
+    from app.models.user import User
+    import bcrypt
+
+    super_admin = User.query.filter_by(role="super_admin").first()
+    if super_admin is None:
+        password_hash = bcrypt.hashpw("admin123".encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+        super_admin = User(
+            username="admin",
+            email="admin@system.local",
+            password_hash=password_hash,
+            role="super_admin",
+            is_active=True,
+        )
+        db.session.add(super_admin)
+        db.session.commit()

@@ -1,0 +1,419 @@
+import json
+import uuid
+from datetime import datetime, timezone
+from typing import Any, Dict, Generator, List, Optional
+
+from flask import current_app
+from sqlalchemy import desc
+
+from app.extensions import db
+from app.models.chat import ChatSession, ChatMessage, TokenUsage
+from app.models.knowledge_base import KnowledgeBase
+from app.core.llm_client import LLMClient
+from app.core.smart_router import SmartRouter
+from app.core.deep_fusion_retriever import DeepFusionRetriever
+from app.core.tool_registry import AgentToolRegistry, ToolAdapter, ToolMetadata
+from app.core.intent_detector import IntentType
+from app.security.prompt_injection import PromptInjectionDetector
+from app.security.xss_protection import XSSProtector
+from app.utils.logger import logger
+
+
+class QAService:
+    """
+    问答服务 - 处理智能问答的核心业务逻辑
+
+    职责：
+    1. 问答处理：接收用户问题，通过SmartRouter路由到对应处理路径
+    2. 会话管理：创建、查询、删除对话会话
+    3. 安全防护：对用户输入进行提示词注入检测和XSS清洗
+    4. Token统计：记录每次LLM调用的Token消耗
+    5. 流式输出：支持SSE协议的流式问答
+    """
+
+    def __init__(self):
+        self._llm = LLMClient.get_instance()
+        self._retriever = DeepFusionRetriever.get_instance()
+        self._tool_registry = self._init_tool_registry()
+        self._smart_router = SmartRouter(
+            llm=self._llm,
+            retriever=self._retriever,
+            tool_registry=self._tool_registry,
+        )
+
+    def _init_tool_registry(self) -> AgentToolRegistry:
+        from app.tools.knowledge_search import KnowledgeSearchTool
+        from app.tools.crm_tool import CRMTool, OAAttendanceTool
+        from app.tools.web_search import WebSearchTool, CalculatorTool
+        from app.tools.document_tools import DocumentSummaryTool, DocumentCompareTool, ReportGeneratorTool
+        from app.tools.python_interpreter import PythonInterpreterTool
+
+        registry = AgentToolRegistry()
+
+        tools_config = [
+            (KnowledgeSearchTool(self._retriever), ToolMetadata(
+                name="knowledge_search",
+                description="从知识库中检索与查询相关的文档片段",
+                category="rag",
+                parameters_schema={
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "搜索查询"},
+                        "knowledge_base_id": {"type": "string", "description": "知识库ID"},
+                        "top_k": {"type": "integer", "description": "返回结果数量"},
+                    },
+                    "required": ["query", "knowledge_base_id"],
+                },
+            )),
+            (CRMTool(), ToolMetadata(
+                name="crm_sales",
+                description="查询CRM系统的销售数据、订单信息和客户信息",
+                category="enterprise",
+                requires_auth=True,
+                parameters_schema={
+                    "type": "object",
+                    "properties": {
+                        "query_type": {"type": "string", "description": "查询类型: order/customer/sales_summary"},
+                        "order_id": {"type": "string", "description": "订单ID"},
+                        "customer_name": {"type": "string", "description": "客户名称"},
+                    },
+                },
+            )),
+            (OAAttendanceTool(), ToolMetadata(
+                name="oa_attendance",
+                description="查询OA系统的考勤记录、请假信息和加班数据",
+                category="enterprise",
+                requires_auth=True,
+                parameters_schema={
+                    "type": "object",
+                    "properties": {
+                        "query_type": {"type": "string", "description": "查询类型: attendance/leave/overtime"},
+                        "employee_name": {"type": "string", "description": "员工姓名"},
+                        "date": {"type": "string", "description": "查询日期"},
+                    },
+                },
+            )),
+            (WebSearchTool(), ToolMetadata(
+                name="web_search",
+                description="搜索互联网获取实时信息",
+                category="utility",
+                parameters_schema={
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "搜索关键词"},
+                    },
+                    "required": ["query"],
+                },
+            )),
+            (CalculatorTool(), ToolMetadata(
+                name="calculator",
+                description="执行数学计算，支持四则运算和常用数学函数",
+                category="utility",
+                parameters_schema={
+                    "type": "object",
+                    "properties": {
+                        "expression": {"type": "string", "description": "数学表达式"},
+                    },
+                    "required": ["expression"],
+                },
+            )),
+            (DocumentSummaryTool(), ToolMetadata(
+                name="document_summary",
+                description="生成文档的智能摘要，支持简要摘要、详细摘要和关键要点提取",
+                category="document",
+                parameters_schema={
+                    "type": "object",
+                    "properties": {
+                        "content": {"type": "string", "description": "文档内容"},
+                        "mode": {"type": "string", "description": "摘要模式: brief/detailed/key_points"},
+                        "query": {"type": "string", "description": "用户关注点（可选）"},
+                    },
+                    "required": ["content"],
+                },
+            )),
+            (DocumentCompareTool(), ToolMetadata(
+                name="document_compare",
+                description="对比两份文档的异同，分析核心观点、数据、方法和结论的差异",
+                category="document",
+                parameters_schema={
+                    "type": "object",
+                    "properties": {
+                        "content_a": {"type": "string", "description": "文档A内容"},
+                        "content_b": {"type": "string", "description": "文档B内容"},
+                        "focus": {"type": "string", "description": "对比关注点（可选）"},
+                    },
+                    "required": ["content_a", "content_b"],
+                },
+            )),
+            (ReportGeneratorTool(), ToolMetadata(
+                name="report_generator",
+                description="基于文档内容生成结构化报告，支持研究报告、分析报告和综述报告",
+                category="document",
+                parameters_schema={
+                    "type": "object",
+                    "properties": {
+                        "topic": {"type": "string", "description": "报告主题"},
+                        "content": {"type": "string", "description": "参考内容"},
+                        "report_type": {"type": "string", "description": "报告类型: research/analysis/summary"},
+                    },
+                    "required": ["topic"],
+                },
+            )),
+            (PythonInterpreterTool(), ToolMetadata(
+                name="python_interpreter",
+                description="安全地执行Python代码片段，用于数据处理和数学计算",
+                category="utility",
+                parameters_schema={
+                    "type": "object",
+                    "properties": {
+                        "code": {"type": "string", "description": "Python代码片段"},
+                    },
+                    "required": ["code"],
+                },
+            )),
+        ]
+
+        for tool_instance, metadata in tools_config:
+            adapter = ToolAdapter(tool_instance, metadata)
+            registry.register(adapter)
+
+        return registry
+
+    def ask(
+        self,
+        query: str,
+        user_id: str,
+        knowledge_base_id: Optional[str] = None,
+        session_id: Optional[str] = None,
+        has_files: bool = False,
+        file_contexts: Optional[List[Dict]] = None,
+    ) -> Dict[str, Any]:
+        """
+        处理用户问答
+
+        处理流程：
+        1. 安全检测：提示词注入检测 + XSS清洗
+        2. 会话管理：获取或创建对话会话
+        3. 智能路由：通过SmartRouter选择处理路径
+        4. 结果保存：保存用户消息和助手回复
+        5. Token统计：记录Token消耗
+
+        Args:
+            query: 用户问题
+            user_id: 用户ID
+            knowledge_base_id: 知识库ID
+            session_id: 会话ID
+
+        Returns:
+            包含response、sources、route_type等信息的字典
+        """
+        injection_detected, injection_reason = PromptInjectionDetector.detect(query)
+        if injection_detected:
+            logger.warning("Prompt injection blocked: %s", injection_reason)
+            query = PromptInjectionDetector.sanitize(query)
+
+        sanitized_query = XSSProtector.sanitize(query)
+
+        if session_id is None:
+            session = self.create_session(user_id, knowledge_base_id)
+            session_id = session.id
+        else:
+            session = ChatSession.query.get(session_id)
+            if session is None:
+                session = self.create_session(user_id, knowledge_base_id)
+                session_id = session.id
+
+        user_message = ChatMessage(
+            session_id=session_id,
+            role="user",
+            content=sanitized_query,
+        )
+        db.session.add(user_message)
+
+        self._auto_update_title(session, sanitized_query)
+
+        db.session.commit()
+
+        result = self._smart_router.route(
+            query=sanitized_query,
+            knowledge_base_id=knowledge_base_id,
+            user_id=user_id,
+            session_id=session_id,
+            has_files=has_files,
+            file_contexts=file_contexts,
+        )
+
+        sources_json = json.dumps(result.get("sources", []), ensure_ascii=False)
+        assistant_message = ChatMessage(
+            session_id=session_id,
+            role="assistant",
+            content=result.get("response", ""),
+            sources=sources_json,
+            token_count=result.get("token_count", 0),
+            route_type=result.get("route_type", "rag"),
+        )
+        db.session.add(assistant_message)
+
+        if result.get("token_count", 0) > 0:
+            token_usage = TokenUsage(
+                user_id=user_id,
+                session_id=session_id,
+                model_name=current_app.config.get("DASHSCOPE_MODEL_NAME", "qwen-plus"),
+                prompt_tokens=0,
+                completion_tokens=result.get("token_count", 0),
+                total_tokens=result.get("token_count", 0),
+                request_type=result.get("route_type", "qa"),
+            )
+            db.session.add(token_usage)
+
+        db.session.commit()
+
+        return {
+            "response": result.get("response", ""),
+            "sources": result.get("sources", []),
+            "route_type": result.get("route_type", "rag"),
+            "session_id": session_id,
+            "token_count": result.get("token_count", 0),
+        }
+
+    def ask_stream(
+        self,
+        query: str,
+        user_id: str,
+        knowledge_base_id: Optional[str] = None,
+        session_id: Optional[str] = None,
+        has_files: bool = False,
+        file_contexts: Optional[List[Dict]] = None,
+    ) -> Generator[Dict[str, Any], None, None]:
+        injection_detected, injection_reason = PromptInjectionDetector.detect(query)
+        if injection_detected:
+            query = PromptInjectionDetector.sanitize(query)
+
+        sanitized_query = XSSProtector.sanitize(query)
+
+        if session_id is None:
+            session = self.create_session(user_id, knowledge_base_id)
+            session_id = session.id
+        else:
+            session = ChatSession.query.get(session_id)
+            if session is None:
+                session = self.create_session(user_id, knowledge_base_id)
+                session_id = session.id
+
+        user_message = ChatMessage(
+            session_id=session_id,
+            role="user",
+            content=sanitized_query,
+        )
+        db.session.add(user_message)
+
+        self._auto_update_title(session, sanitized_query)
+
+        db.session.commit()
+
+        full_response = ""
+        route_type = "rag"
+        sources = []
+
+        for event in self._smart_router.route_stream(
+            query=sanitized_query,
+            knowledge_base_id=knowledge_base_id,
+            user_id=user_id,
+            session_id=session_id,
+            has_files=has_files,
+            file_contexts=file_contexts,
+        ):
+            event_type = event.get("type", "")
+            event_data = event.get("data", {})
+
+            if event_type == "route":
+                yield event
+            elif event_type == "sources":
+                sources = event_data
+                yield event
+            elif event_type == "content":
+                text = event_data.get("text", "")
+                full_response += text
+                yield event
+            elif event_type == "done":
+                route_type = event_data.get("route_type", route_type)
+                if event_data.get("sources"):
+                    sources = event_data["sources"]
+                yield event
+            else:
+                yield event
+
+        sources_json = json.dumps(sources, ensure_ascii=False)
+        assistant_message = ChatMessage(
+            session_id=session_id,
+            role="assistant",
+            content=full_response,
+            sources=sources_json,
+            route_type=route_type,
+        )
+        db.session.add(assistant_message)
+
+        llm_stats = self._llm.get_stats()
+        estimated_tokens = len(full_response) // 2
+        token_usage = TokenUsage(
+            user_id=user_id,
+            session_id=session_id,
+            model_name=current_app.config.get("DASHSCOPE_MODEL_NAME", "qwen-plus"),
+            prompt_tokens=0,
+            completion_tokens=estimated_tokens,
+            total_tokens=estimated_tokens,
+            request_type=route_type,
+        )
+        db.session.add(token_usage)
+
+        db.session.commit()
+
+    def create_session(
+        self, user_id: str, knowledge_base_id: Optional[str] = None, title: str = "新对话"
+    ) -> ChatSession:
+        session = ChatSession(
+            user_id=user_id,
+            knowledge_base_id=knowledge_base_id,
+            title=title,
+        )
+        db.session.add(session)
+        db.session.commit()
+        return session
+
+    def get_session(self, session_id: str) -> Optional[ChatSession]:
+        return ChatSession.query.get(session_id)
+
+    def get_user_sessions(self, user_id: str, page: int = 1, per_page: int = 20) -> Dict:
+        pagination = ChatSession.query.filter_by(
+            user_id=user_id, is_active=True
+        ).order_by(desc(ChatSession.updated_at)).paginate(page=page, per_page=per_page, error_out=False)
+
+        return {
+            "sessions": [s.to_dict() for s in pagination.items],
+            "total": pagination.total,
+            "page": page,
+            "per_page": per_page,
+        }
+
+    def get_session_messages(self, session_id: str) -> List[Dict]:
+        messages = ChatMessage.query.filter_by(
+            session_id=session_id
+        ).order_by(ChatMessage.created_at).all()
+        return [m.to_dict() for m in messages]
+
+    def delete_session(self, session_id: str) -> bool:
+        session = ChatSession.query.get(session_id)
+        if session is None:
+            return False
+        session.is_active = False
+        db.session.commit()
+        return True
+
+    @staticmethod
+    def _auto_update_title(session: ChatSession, query: str) -> None:
+        if session.title != "新对话":
+            return
+        title = query.strip().replace("\n", " ")[:50]
+        if len(query.strip()) > 50:
+            title += "..."
+        session.title = title
