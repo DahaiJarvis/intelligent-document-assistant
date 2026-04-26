@@ -11,9 +11,12 @@ def setup_logger(name: str, level: str = "INFO", log_dir: str = "data/logs") -> 
     if logger.handlers:
         return logger
 
-    from app.security.sensitive_filter import SensitiveLogFilter
-    sensitive_filter = SensitiveLogFilter()
-    logger.addFilter(sensitive_filter)
+    try:
+        from app.security.sensitive_filter import SensitiveLogFilter
+        sensitive_filter = SensitiveLogFilter()
+        logger.addFilter(sensitive_filter)
+    except ImportError:
+        sensitive_filter = None
 
     formatter = logging.Formatter(
         "[%(asctime)s] %(levelname)s in %(module)s: %(message)s",
@@ -22,7 +25,8 @@ def setup_logger(name: str, level: str = "INFO", log_dir: str = "data/logs") -> 
 
     console_handler = logging.StreamHandler(sys.stdout)
     console_handler.setFormatter(formatter)
-    console_handler.addFilter(sensitive_filter)
+    if sensitive_filter:
+        console_handler.addFilter(sensitive_filter)
     logger.addHandler(console_handler)
 
     try:
@@ -33,7 +37,8 @@ def setup_logger(name: str, level: str = "INFO", log_dir: str = "data/logs") -> 
             backupCount=5,
         )
         file_handler.setFormatter(formatter)
-        file_handler.addFilter(sensitive_filter)
+        if sensitive_filter:
+            file_handler.addFilter(sensitive_filter)
         logger.addHandler(file_handler)
     except OSError:
         pass

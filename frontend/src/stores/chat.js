@@ -123,7 +123,6 @@ export const useChatStore = defineStore('chat', () => {
       } catch (_) {}
       if (response.status === 401) {
         errorMsg = '登录已过期，请重新登录'
-        localStorage.removeItem('access_token')
         window.location.href = '/login'
         return
       }

@@ -2,25 +2,32 @@ import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import { authApi } from '../api'
 
-export const useAuthStore = defineStore('auth', () => {
-  const user = ref(JSON.parse(localStorage.getItem('user') || 'null'))
-  const accessToken = ref(localStorage.getItem('access_token') || '')
-  const refreshToken = ref(localStorage.getItem('refresh_token') || '')
+function _getCsrfTokenFromCookie() {
+  const match = document.cookie.match(/(?:^|;\s*)csrf_token=([^;]*)/)
+  return match ? decodeURIComponent(match[1]) : ''
+}
 
-  const isAuthenticated = computed(() => !!accessToken.value)
+function _extractCsrfTokenPart(cookieValue) {
+  if (!cookieValue) return ''
+  return cookieValue.split('.')[0]
+}
+
+export const useAuthStore = defineStore('auth', () => {
+  const user = ref(JSON.parse(sessionStorage.getItem('user') || 'null'))
+  const csrfToken = ref(_extractCsrfTokenPart(_getCsrfTokenFromCookie()))
+  const _isAuthChecked = ref(false)
+
+  const isAuthenticated = computed(() => !!user.value)
   const isAdmin = computed(() => user.value?.role === 'admin' || user.value?.role === 'super_admin')
   const isSuperAdmin = computed(() => user.value?.role === 'super_admin')
 
   async function login(username, password) {
     const res = await authApi.login({ username, password })
     if (res.code === 200) {
-      const { user: userData, access_token, refresh_token } = res.data
+      const { user: userData, csrf_token } = res.data
       user.value = userData
-      accessToken.value = access_token
-      refreshToken.value = refresh_token
-      localStorage.setItem('user', JSON.stringify(userData))
-      localStorage.setItem('access_token', access_token)
-      localStorage.setItem('refresh_token', refresh_token)
+      csrfToken.value = csrf_token
+      sessionStorage.setItem('user', JSON.stringify(userData))
     }
     return res
   }
@@ -31,12 +38,44 @@ export const useAuthStore = defineStore('auth', () => {
 
   function logout() {
     user.value = null
-    accessToken.value = ''
-    refreshToken.value = ''
-    localStorage.removeItem('user')
-    localStorage.removeItem('access_token')
-    localStorage.removeItem('refresh_token')
+    csrfToken.value = ''
+    sessionStorage.removeItem('user')
+    authApi.logout().catch(() => {})
   }
 
-  return { user, accessToken, refreshToken, isAuthenticated, isAdmin, isSuperAdmin, login, register, logout }
+  async function checkAuth() {
+    if (_isAuthChecked.value && user.value) return true
+    try {
+      const res = await authApi.getMe()
+      if (res.code === 200) {
+        user.value = res.data
+        sessionStorage.setItem('user', JSON.stringify(res.data))
+        csrfToken.value = _extractCsrfTokenPart(_getCsrfTokenFromCookie())
+        _isAuthChecked.value = true
+        return true
+      }
+    } catch {
+      user.value = null
+      sessionStorage.removeItem('user')
+    }
+    _isAuthChecked.value = true
+    return false
+  }
+
+  async function refreshAccessToken() {
+    try {
+      const res = await authApi.refresh()
+      if (res.code === 200 && res.data?.csrf_token) {
+        csrfToken.value = res.data.csrf_token
+      }
+      return res.code === 200
+    } catch {
+      return false
+    }
+  }
+
+  return {
+    user, csrfToken, isAuthenticated, isAdmin, isSuperAdmin,
+    login, register, logout, checkAuth, refreshAccessToken,
+  }
 })

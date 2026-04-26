@@ -1,0 +1,252 @@
+/**
+ * 主题系统 - 自定义主题变量、暗色模式、响应式布局断点
+ *
+ * 主题架构：
+ *   1. CSS变量定义主题色、间距、圆角等设计Token
+ *   2. 暗色模式通过html.dark类切换CSS变量值
+ *   3. 响应式断点通过CSS媒体查询实现
+ *   4. Element Plus组件主题通过CSS变量覆盖
+ *
+ * 使用方式：
+ *   - 在组件中使用 var(--ida-primary) 等CSS变量
+ *   - 切换暗色模式：document.documentElement.classList.toggle('dark')
+ *   - 响应式：使用 .ida-responsive-* 类或CSS媒体查询
+ */
+
+:root {
+  /* ===== 品牌色 ===== */
+  --ida-primary: #409eff;
+  --ida-primary-light-3: #79bbff;
+  --ida-primary-light-5: #a0cfff;
+  --ida-primary-light-7: #c6e2ff;
+  --ida-primary-light-9: #ecf5ff;
+  --ida-primary-dark-2: #337ecc;
+
+  /* ===== 功能色 ===== */
+  --ida-success: #67c23a;
+  --ida-warning: #e6a23c;
+  --ida-danger: #f56c6c;
+  --ida-info: #909399;
+
+  /* ===== 文本色 ===== */
+  --ida-text-primary: #303133;
+  --ida-text-regular: #606266;
+  --ida-text-secondary: #909399;
+  --ida-text-placeholder: #c0c4cc;
+
+  /* ===== 边框色 ===== */
+  --ida-border: #dcdfe6;
+  --ida-border-light: #e4e7ed;
+  --ida-border-lighter: #ebeef5;
+  --ida-border-extra-light: #f2f6fc;
+
+  /* ===== 填充色 ===== */
+  --ida-fill: #f0f2f5;
+  --ida-fill-light: #f5f7fa;
+  --ida-fill-lighter: #fafafa;
+  --ida-fill-blank: #ffffff;
+
+  /* ===== 背景色 ===== */
+  --ida-bg-page: #f2f3f5;
+  --ida-bg-overlay: rgba(0, 0, 0, 0.5);
+
+  /* ===== 间距 ===== */
+  --ida-spacing-xs: 4px;
+  --ida-spacing-sm: 8px;
+  --ida-spacing-md: 16px;
+  --ida-spacing-lg: 24px;
+  --ida-spacing-xl: 32px;
+
+  /* ===== 圆角 ===== */
+  --ida-radius-sm: 4px;
+  --ida-radius-md: 8px;
+  --ida-radius-lg: 12px;
+  --ida-radius-round: 20px;
+
+  /* ===== 阴影 ===== */
+  --ida-shadow-sm: 0 1px 4px rgba(0, 0, 0, 0.05);
+  --ida-shadow-md: 0 2px 12px rgba(0, 0, 0, 0.08);
+  --ida-shadow-lg: 0 4px 20px rgba(0, 0, 0, 0.12);
+
+  /* ===== 过渡 ===== */
+  --ida-transition-fast: 0.15s ease;
+  --ida-transition-normal: 0.3s ease;
+
+  /* ===== 侧边栏 ===== */
+  --ida-sidebar-width: 220px;
+  --ida-sidebar-collapsed-width: 64px;
+  --ida-sidebar-bg: #304156;
+  --ida-sidebar-text: #bfcbd9;
+  --ida-sidebar-active-text: #409eff;
+
+  /* ===== 头部 ===== */
+  --ida-header-height: 56px;
+  --ida-header-bg: #ffffff;
+
+  /* ===== 响应式断点（用于JS判断） ===== */
+  --ida-breakpoint-sm: 768px;
+  --ida-breakpoint-md: 992px;
+  --ida-breakpoint-lg: 1200px;
+  --ida-breakpoint-xl: 1920px;
+}
+
+/* ===== 暗色模式 ===== */
+html.dark {
+  --ida-primary: #409eff;
+  --ida-primary-light-3: #337ecc;
+  --ida-primary-light-5: #2a64b0;
+  --ida-primary-light-7: #204d8a;
+  --ida-primary-light-9: #173665;
+  --ida-primary-dark-2: #66b1ff;
+
+  --ida-success: #67c23a;
+  --ida-warning: #e6a23c;
+  --ida-danger: #f56c6c;
+  --ida-info: #909399;
+
+  --ida-text-primary: #e5eaf3;
+  --ida-text-regular: #cfd3dc;
+  --ida-text-secondary: #a3a6ad;
+  --ida-text-placeholder: #6c6e72;
+
+  --ida-border: #4c4d4f;
+  --ida-border-light: #414243;
+  --ida-border-lighter: #363637;
+  --ida-border-extra-light: #2b2b2c;
+
+  --ida-fill: #262727;
+  --ida-fill-light: #1d1d1d;
+  --ida-fill-lighter: #191919;
+  --ida-fill-blank: #141414;
+
+  --ida-bg-page: #0a0a0a;
+  --ida-bg-overlay: rgba(0, 0, 0, 0.7);
+
+  --ida-shadow-sm: 0 1px 4px rgba(0, 0, 0, 0.3);
+  --ida-shadow-md: 0 2px 12px rgba(0, 0, 0, 0.4);
+  --ida-shadow-lg: 0 4px 20px rgba(0, 0, 0, 0.5);
+
+  --ida-sidebar-bg: #1d1e1f;
+  --ida-sidebar-text: #a3a6ad;
+  --ida-sidebar-active-text: #409eff;
+
+  --ida-header-bg: #141414;
+}
+
+/* ===== Element Plus 暗色模式覆盖 ===== */
+html.dark {
+  --el-bg-color: var(--ida-fill-blank);
+  --el-bg-color-overlay: var(--ida-fill);
+  --el-bg-color-page: var(--ida-bg-page);
+  --el-text-color-primary: var(--ida-text-primary);
+  --el-text-color-regular: var(--ida-text-regular);
+  --el-text-color-secondary: var(--ida-text-secondary);
+  --el-text-color-placeholder: var(--ida-text-placeholder);
+  --el-border-color: var(--ida-border);
+  --el-border-color-light: var(--ida-border-light);
+  --el-border-color-lighter: var(--ida-border-lighter);
+  --el-fill-color: var(--ida-fill);
+  --el-fill-color-light: var(--ida-fill-light);
+  --el-fill-color-lighter: var(--ida-fill-lighter);
+  color-scheme: dark;
+}
+
+/* ===== 响应式工具类 ===== */
+.ida-hidden-sm { display: block; }
+.ida-hidden-md { display: block; }
+.ida-hidden-lg { display: block; }
+.ida-visible-sm { display: none; }
+.ida-visible-md { display: none; }
+.ida-visible-lg { display: none; }
+
+@media (max-width: 768px) {
+  .ida-hidden-sm { display: none !important; }
+  .ida-visible-sm { display: block !important; }
+  :root {
+    --ida-sidebar-width: 0px;
+    --ida-header-height: 48px;
+  }
+}
+
+@media (max-width: 992px) {
+  .ida-hidden-md { display: none !important; }
+  .ida-visible-md { display: block !important; }
+}
+
+@media (max-width: 1200px) {
+  .ida-hidden-lg { display: none !important; }
+  .ida-visible-lg { display: block !important; }
+}
+
+/* ===== 响应式容器 ===== */
+.ida-container {
+  width: 100%;
+  max-width: var(--ida-breakpoint-xl);
+  margin: 0 auto;
+  padding: 0 var(--ida-spacing-md);
+}
+
+@media (max-width: 768px) {
+  .ida-container {
+    padding: 0 var(--ida-spacing-sm);
+  }
+}
+
+/* ===== 通用布局 ===== */
+.ida-flex {
+  display: flex;
+}
+
+.ida-flex-center {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.ida-flex-between {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.ida-flex-col {
+  display: flex;
+  flex-direction: column;
+}
+
+.ida-flex-1 {
+  flex: 1;
+}
+
+.ida-ellipsis {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ida-card {
+  background: var(--ida-fill-blank);
+  border-radius: var(--ida-radius-md);
+  box-shadow: var(--ida-shadow-sm);
+  padding: var(--ida-spacing-md);
+  transition: box-shadow var(--ida-transition-fast);
+}
+
+.ida-card:hover {
+  box-shadow: var(--ida-shadow-md);
+}
+
+/* ===== 暗色模式全局过渡 ===== */
+html.dark body,
+html.dark .el-menu,
+html.dark .el-card,
+html.dark .el-table,
+html.dark .el-dialog,
+html.dark .el-drawer,
+html.dark .el-form,
+html.dark .el-input__wrapper,
+html.dark .el-select__wrapper {
+  transition: background-color var(--ida-transition-normal),
+              border-color var(--ida-transition-normal),
+              color var(--ida-transition-normal);
+}

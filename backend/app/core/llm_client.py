@@ -12,18 +12,27 @@ class LLMClient(SingletonService):
     LLM客户端 - 统一封装大语言模型调用接口
 
     核心职责：
-    1. 多模型支持：通过DashScope API调用通义千问系列模型
+    1. 多供应商支持：通过Provider抽象层支持DashScope/OpenAI/Claude/Ollama
     2. 流式输出：支持SSE协议的流式内容生成
     3. 错误处理：自动重试和降级策略
     4. Token统计：记录每次调用的Token消耗
     5. 缓存优化：对相同查询缓存结果
+    6. 降级容灾：主Provider失败时自动切换备用Provider
 
     设计模式：单例模式，避免重复创建连接
+
+    配置示例（环境变量）：
+        LLM_PROVIDER=dashscope          # 主供应商
+        LLM_FALLBACK_PROVIDERS=openai   # 备用供应商（逗号分隔）
+        DASHSCOPE_API_KEY=sk-xxx
+        OPENAI_API_KEY=sk-xxx
     """
 
     def initialize(self):
         self._api_key = ""
         self._model_name = "qwen-plus"
+        self._provider_type = "dashscope"
+        self._provider = None
         self._cache = LRUCache(capacity=128, ttl=300)
         self._request_count = 0
         self._total_tokens = 0
@@ -32,39 +41,154 @@ class LLMClient(SingletonService):
         self._mock_mode = False
         self._configured = False
         self._try_configure_from_app()
-        logger.info("LLMClient initialized with model: %s, mock_mode: %s", self._model_name, self._mock_mode)
+        logger.info("LLMClient initialized with provider: %s, model: %s, mock_mode: %s",
+                     self._provider_type, self._model_name, self._mock_mode)
 
     def _try_configure_from_app(self) -> None:
         try:
             from flask import current_app
             api_key = current_app.config.get("DASHSCOPE_API_KEY", "")
             model_name = current_app.config.get("DASHSCOPE_MODEL_NAME", "qwen-plus")
-            if api_key:
+            provider_type = current_app.config.get("LLM_PROVIDER", "dashscope")
+
+            if api_key or provider_type in ("ollama",):
                 self._api_key = api_key
                 self._model_name = model_name
+                self._provider_type = provider_type
                 self._mock_mode = False
                 self._configured = True
-                logger.info("LLMClient configured from Flask app config, model: %s", self._model_name)
+                self._init_provider(current_app)
+                logger.info("LLMClient configured from Flask app config, provider: %s, model: %s",
+                            self._provider_type, self._model_name)
             else:
                 self._mock_mode = True
                 self._configured = True
-                logger.warning("DASHSCOPE_API_KEY not configured, using mock mode")
+                logger.warning("API_KEY not configured, using mock mode")
         except RuntimeError:
             logger.warning("Flask app context not available during LLMClient init, will configure on first call")
             self._mock_mode = True
             self._configured = False
+
+    def _init_provider(self, app_or_config) -> None:
+        """
+        初始化LLM Provider实例
+
+        根据配置创建主Provider和备用Provider，
+        如果配置了备用Provider则使用FallbackLLMProvider包装。
+
+        Args:
+            app_or_config: Flask应用实例或配置字典
+        """
+        from app.core.llm_providers import LLMProviderFactory, FallbackLLMProvider
+
+        if hasattr(app_or_config, "config"):
+            config = app_or_config.config
+        elif isinstance(app_or_config, dict):
+            config = app_or_config
+        else:
+            config = {}
+
+        primary_config = self._build_provider_config(self._provider_type, config)
+        primary = LLMProviderFactory.create(**primary_config)
+
+        fallback_configs = config.get("LLM_FALLBACK_PROVIDERS", "")
+        if fallback_configs:
+            fallbacks = []
+            for fb_type in fallback_configs.split(","):
+                fb_type = fb_type.strip()
+                if fb_type and fb_type != self._provider_type:
+                    fb_config = self._build_provider_config(fb_type, config)
+                    fallbacks.append(LLMProviderFactory.create(**fb_config))
+
+            if fallbacks:
+                self._provider = FallbackLLMProvider(primary=primary, fallbacks=fallbacks)
+                logger.info("LLMClient initialized with fallback: %s -> %s",
+                            self._provider_type, [f.provider_name for f in fallbacks])
+                return
+
+        self._provider = primary
+
+    def _build_provider_config(self, provider_type: str, config: dict) -> Dict[str, Any]:
+        """
+        根据供应商类型构建Provider配置
+
+        每个供应商的API Key、模型名称、API Base等配置项名称不同，
+        此方法统一从Flask配置中提取对应参数。
+
+        Args:
+            provider_type: 供应商类型
+            config: Flask配置字典
+
+        Returns:
+            Provider初始化参数字典
+        """
+        provider_type = provider_type.upper()
+        api_key = config.get(f"{provider_type}_API_KEY", "")
+        model_name = config.get(f"{provider_type}_MODEL_NAME", "")
+        api_base = config.get(f"{provider_type}_API_BASE", "")
+
+        default_models = {
+            "DASHSCOPE": "qwen-plus",
+            "OPENAI": "gpt-4",
+            "CLAUDE": "claude-3-sonnet-20240229",
+            "OLLAMA": "qwen2",
+        }
+        default_bases = {
+            "OPENAI": "https://api.openai.com/v1",
+            "CLAUDE": "https://api.anthropic.com",
+            "OLLAMA": "http://localhost:11434",
+        }
+
+        if not model_name:
+            model_name = default_models.get(provider_type, self._model_name)
+        if not api_base:
+            api_base = default_bases.get(provider_type, "")
+
+        return {
+            "provider_type": provider_type.lower(),
+            "api_key": api_key,
+            "model_name": model_name,
+            "api_base": api_base,
+        }
 
     def _ensure_configured(self) -> None:
         if self._configured:
             return
         self._try_configure_from_app()
 
-    def configure(self, api_key: str, model_name: str = "qwen-plus") -> None:
+    def configure(
+        self,
+        api_key: str = "",
+        model_name: str = "qwen-plus",
+        provider_type: str = "dashscope",
+        **kwargs,
+    ) -> None:
+        """
+        手动配置LLM客户端
+
+        Args:
+            api_key: API密钥
+            model_name: 模型名称
+            provider_type: 供应商类型(dashscope/openai/claude/ollama)
+            **kwargs: 其他配置参数
+        """
         self._api_key = api_key
         self._model_name = model_name
-        self._mock_mode = not bool(api_key)
+        self._provider_type = provider_type
+        self._mock_mode = not bool(api_key) and provider_type not in ("ollama",)
         self._configured = True
-        logger.info("LLMClient manually configured, model: %s, mock_mode: %s", self._model_name, self._mock_mode)
+
+        if not self._mock_mode:
+            from app.core.llm_providers import LLMProviderFactory
+            self._provider = LLMProviderFactory.create(
+                provider_type=provider_type,
+                api_key=api_key,
+                model_name=model_name,
+                **kwargs,
+            )
+
+        logger.info("LLMClient manually configured, provider: %s, model: %s, mock_mode: %s",
+                     provider_type, model_name, self._mock_mode)
 
     def chat(
         self,
@@ -90,12 +214,39 @@ class LLMClient(SingletonService):
             return result
 
         try:
-            result = self._call_dashscope(messages, temperature, max_tokens, stream=False)
+            start = time.time()
+            result = self._provider.chat(messages, temperature, max_tokens, **kwargs)
+            duration = time.time() - start
             if result.get("content"):
                 self._cache.put(cache_key, result)
+            self._request_count += 1
+            total_tokens = result.get("total_tokens", 0)
+            self._total_tokens += total_tokens
+            try:
+                from app.core.metrics import record_llm_call
+                record_llm_call(
+                    model=self._model_name,
+                    provider=self._provider_type,
+                    duration=duration,
+                    tokens=total_tokens,
+                    status="success",
+                )
+            except Exception:
+                pass
             return result
         except Exception as e:
             logger.error("LLM chat error: %s", str(e))
+            try:
+                from app.core.metrics import record_llm_call
+                record_llm_call(
+                    model=self._model_name,
+                    provider=self._provider_type,
+                    duration=0,
+                    tokens=0,
+                    status="error",
+                )
+            except Exception:
+                pass
             return {"content": "抱歉，服务暂时不可用，请稍后重试。", "total_tokens": 0, "error": str(e)}
 
     def chat_stream(
@@ -113,89 +264,39 @@ class LLMClient(SingletonService):
 
         try:
             has_content = False
-            for chunk in self._call_dashscope_stream(messages, temperature, max_tokens):
+            start = time.time()
+            for chunk in self._provider.chat_stream(messages, temperature, max_tokens, **kwargs):
                 has_content = True
                 yield chunk
             if not has_content:
-                logger.warning("DashScope stream returned no content, falling back to mock")
+                logger.warning("Provider stream returned no content, falling back to mock")
                 yield from self._mock_stream(messages)
+            self._request_count += 1
+            try:
+                from app.core.metrics import record_llm_call
+                record_llm_call(
+                    model=self._model_name,
+                    provider=self._provider_type,
+                    duration=time.time() - start,
+                    tokens=0,
+                    status="success",
+                )
+            except Exception:
+                pass
         except Exception as e:
             logger.error("LLM stream error: %s, falling back to mock", str(e))
+            try:
+                from app.core.metrics import record_llm_call
+                record_llm_call(
+                    model=self._model_name,
+                    provider=self._provider_type,
+                    duration=0,
+                    tokens=0,
+                    status="error",
+                )
+            except Exception:
+                pass
             yield from self._mock_stream(messages)
-
-    def _call_dashscope(
-        self, messages: List[Dict], temperature: float, max_tokens: int, stream: bool = False
-    ) -> Dict[str, Any]:
-        try:
-            import dashscope
-            dashscope.api_key = self._api_key
-
-            response = dashscope.Generation.call(
-                model=self._model_name,
-                messages=messages,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                result_format="message",
-                stream=stream,
-            )
-
-            if response.status_code == 200:
-                content = response.output.choices[0].message.content
-                usage = response.usage
-                total_tokens = usage.total_tokens if usage else 0
-                self._request_count += 1
-                self._total_tokens += total_tokens
-                return {"content": content or "", "total_tokens": total_tokens}
-            else:
-                logger.error("DashScope API error: %s", response.message)
-                return {"content": "", "total_tokens": 0, "error": response.message}
-
-        except ImportError:
-            logger.warning("DashScope not installed, using mock response")
-            return self._mock_response(messages)
-        except Exception as e:
-            logger.error("DashScope call failed: %s", str(e))
-            raise
-
-    def _call_dashscope_stream(
-        self, messages: List[Dict], temperature: float, max_tokens: int
-    ) -> Generator[str, None, None]:
-        try:
-            import dashscope
-            dashscope.api_key = self._api_key
-
-            responses = dashscope.Generation.call(
-                model=self._model_name,
-                messages=messages,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                result_format="message",
-                stream=True,
-            )
-
-            previous_content = ""
-            for response in responses:
-                if response.status_code == 200:
-                    content = response.output.choices[0].message.content or ""
-                    if content and len(content) > len(previous_content):
-                        delta = content[len(previous_content):]
-                        previous_content = content
-                        yield delta
-                    usage = getattr(response, 'usage', None)
-                    if usage:
-                        self._total_tokens += usage.total_tokens
-                else:
-                    logger.error("DashScope stream error: %s", response.message)
-                    break
-
-            self._request_count += 1
-
-        except ImportError:
-            logger.warning("DashScope not installed, using mock stream")
-            yield from self._mock_stream(messages)
-        except Exception as e:
-            logger.error("DashScope stream call failed: %s", str(e))
-            raise
 
     def _mock_response(self, messages: List[Dict]) -> Dict[str, Any]:
         last_message = messages[-1]["content"] if messages else ""
@@ -217,13 +318,13 @@ class LLMClient(SingletonService):
         if any(kw in real_query for kw in ["天气", "气温", "温度"]):
             return (
                 f"关于您查询的「{real_query}」：\n\n"
-                "当前为模拟模式，无法获取实时天气数据。如需真实天气信息，请配置DASHSCOPE_API_KEY和TAVILY_API_KEY。\n\n"
+                "当前为模拟模式，无法获取实时天气数据。如需真实天气信息，请配置API_KEY和TAVILY_API_KEY。\n\n"
                 "示例回复：今天天气晴朗，气温约25°C，适合户外活动。明天预计多云转晴，气温20-28°C。"
             )
         elif any(kw in real_query for kw in ["订单", "销售额", "客户", "业绩"]):
             return (
                 f"关于您查询的「{real_query}」：\n\n"
-                "当前为模拟模式，无法连接企业数据系统。如需真实数据，请配置DASHSCOPE_API_KEY。\n\n"
+                "当前为模拟模式，无法连接企业数据系统。如需真实数据，请配置API_KEY。\n\n"
                 "示例回复：本月销售额为¥1,250,000，较上月增长12%。"
             )
         elif any(kw in real_query for kw in ["总结", "核心", "概要"]):
@@ -233,15 +334,15 @@ class LLMClient(SingletonService):
                 "1. 文档主要讨论了相关领域的核心概念和方法论\n"
                 "2. 提出了若干关键技术和实施路径\n"
                 "3. 对未来发展趋势进行了展望和预测\n\n"
-                "（当前为模拟模式，请配置DASHSCOPE_API_KEY获取基于真实文档的回答）"
+                "（当前为模拟模式，请配置API_KEY获取基于真实文档的回答）"
             )
         elif any(kw in real_query for kw in ["你好", "嗨", "hi", "hello", "在吗"]):
             return "你好！我是智能文档助手，可以帮你查询文档内容、搜索实时信息、分析数据等。请问有什么可以帮你的？"
         else:
             return (
                 f"收到您的问题：「{real_query}」\n\n"
-                "这是一个模拟回复。当前系统未配置DASHSCOPE_API_KEY，无法调用大语言模型。\n\n"
-                "配置方法：在环境变量中设置 DASHSCOPE_API_KEY=your_api_key，然后重启服务即可。\n\n"
+                "这是一个模拟回复。当前系统未配置API_KEY，无法调用大语言模型。\n\n"
+                "配置方法：在环境变量中设置对应供应商的API_KEY，然后重启服务即可。\n\n"
                 "在真实模式下，我将基于知识库和实时信息为您提供准确、详细的回答。"
             )
 
@@ -265,7 +366,7 @@ class LLMClient(SingletonService):
     def get_stats(self) -> Dict[str, Any]:
         total_lookups = self._cache_hits + self._cache_misses
         cache_hit_rate = round((self._cache_hits / total_lookups) * 100, 1) if total_lookups > 0 else 0.0
-        return {
+        stats = {
             "request_count": self._request_count,
             "total_tokens": self._total_tokens,
             "cache_size": self._cache.size(),
@@ -273,4 +374,9 @@ class LLMClient(SingletonService):
             "cache_misses": self._cache_misses,
             "cache_hit_rate": cache_hit_rate,
             "mock_mode": self._mock_mode,
+            "provider_type": self._provider_type,
+            "model_name": self._model_name,
         }
+        if self._provider:
+            stats["provider_stats"] = self._provider.get_stats()
+        return stats

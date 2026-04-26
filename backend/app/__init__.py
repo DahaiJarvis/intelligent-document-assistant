@@ -1,7 +1,7 @@
 from flask import Flask
 from flask_cors import CORS
 from app.config import config_map
-from app.extensions import db, limiter
+from app.extensions import db, limiter, celery, init_celery
 
 
 def create_app(config_name="development"):
@@ -12,6 +12,7 @@ def create_app(config_name="development"):
 
     db.init_app(app)
     limiter.init_app(app)
+    init_celery(app)
 
     with app.app_context():
         from app.api import register_blueprints
@@ -43,8 +44,17 @@ def _migrate_email_nullable():
 def _migrate_folder_path():
     try:
         with db.engine.connect() as conn:
-            result = conn.execute(db.text("PRAGMA table_info(documents)"))
-            columns = {row[1] for row in result.fetchall()}
+            dialect = db.engine.dialect.name
+            if dialect == "sqlite":
+                result = conn.execute(db.text("PRAGMA table_info(documents)"))
+                columns = {row[1] for row in result.fetchall()}
+            else:
+                result = conn.execute(db.text(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_name = 'documents'"
+                ))
+                columns = {row[0] for row in result.fetchall()}
+
             if "folder_path" not in columns:
                 conn.execute(db.text("ALTER TABLE documents ADD COLUMN folder_path VARCHAR(500) DEFAULT ''"))
                 conn.commit()

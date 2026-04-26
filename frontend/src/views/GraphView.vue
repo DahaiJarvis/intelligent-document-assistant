@@ -85,9 +85,8 @@ async function loadGraph() {
 
   loading.value = true
   try {
-    const token = localStorage.getItem('token')
     const res = await fetch(`/api/graph/${selectedKB.value}`, {
-      headers: { 'Authorization': `Bearer ${token}` },
+      credentials: 'include',
     })
     const data = await res.json()
     if (data.code === 200) {

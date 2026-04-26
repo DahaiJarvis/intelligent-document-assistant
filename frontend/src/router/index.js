@@ -51,11 +51,21 @@ const routes = [
         component: () => import('../views/GraphView.vue'),
       },
       {
+        path: 'workflow',
+        name: 'WorkflowList',
+        component: () => import('../views/WorkflowListView.vue'),
+      },
+      {
         path: 'profile',
         name: 'Profile',
         component: () => import('../views/ProfileView.vue'),
       },
     ],
+  },
+  {
+    path: '/workflow/editor/:id?',
+    name: 'WorkflowEditor',
+    component: () => import('../views/WorkflowEditorView.vue'),
   },
 ]
 
@@ -64,22 +74,24 @@ const router = createRouter({
   routes,
 })
 
-router.beforeEach((to, from, next) => {
-  const token = localStorage.getItem('access_token')
-  if (to.name !== 'Login' && !token) {
+router.beforeEach(async (to, from, next) => {
+  const { useAuthStore } = await import('../stores/auth')
+  const authStore = useAuthStore()
+
+  const isAuthenticated = await authStore.checkAuth()
+
+  if (to.name !== 'Login' && !isAuthenticated) {
     next({ name: 'Login' })
-  } else if (to.name === 'Login' && token) {
+  } else if (to.name === 'Login' && isAuthenticated) {
     next({ name: 'QA' })
   } else if (to.meta?.requiresSuperAdmin) {
-    const user = JSON.parse(localStorage.getItem('user') || '{}')
-    if (user.role !== 'super_admin') {
+    if (!authStore.isSuperAdmin) {
       next({ name: 'QA' })
     } else {
       next()
     }
   } else if (to.meta?.requiresAdmin) {
-    const user = JSON.parse(localStorage.getItem('user') || '{}')
-    if (user.role !== 'super_admin' && user.role !== 'admin') {
+    if (!authStore.isAdmin) {
       next({ name: 'QA' })
     } else {
       next()

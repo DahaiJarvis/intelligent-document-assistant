@@ -15,6 +15,7 @@ from app.core.deep_fusion_retriever import DeepFusionRetriever
 from app.core.tool_registry import AgentToolRegistry, ToolAdapter, ToolMetadata
 from app.core.intent_detector import IntentType
 from app.security.prompt_injection import PromptInjectionDetector
+from app.security.injection_defense import InjectionDefensePipeline
 from app.security.xss_protection import XSSProtector
 from app.utils.logger import logger
 
@@ -34,6 +35,7 @@ class QAService:
     def __init__(self):
         self._llm = LLMClient.get_instance()
         self._retriever = DeepFusionRetriever.get_instance()
+        self._defense_pipeline = InjectionDefensePipeline()
         self._tool_registry = self._init_tool_registry()
         self._smart_router = SmartRouter(
             llm=self._llm,
@@ -212,6 +214,19 @@ class QAService:
             logger.warning("Prompt injection blocked: %s", injection_reason)
             query = PromptInjectionDetector.sanitize(query)
 
+        defense_result = self._defense_pipeline.check_input(query)
+        if not defense_result["is_safe"]:
+            logger.warning("High-risk input blocked: risk_level=%s, semantic_score=%.3f",
+                           defense_result["risk_level"], defense_result["semantic_score"])
+            return {
+                "response": "您的问题包含不安全的内容，请重新表述。",
+                "sources": [],
+                "route_type": "blocked",
+                "session_id": session_id,
+                "token_count": 0,
+            }
+        query = defense_result["sanitized_input"]
+
         sanitized_query = XSSProtector.sanitize(query)
 
         if session_id is None:
@@ -268,8 +283,13 @@ class QAService:
 
         db.session.commit()
 
+        response_text = result.get("response", "")
+        filtered_response, filter_stats = self._defense_pipeline.filter_output(response_text)
+        if any(filter_stats.values()):
+            logger.info("Output filtered: %s", filter_stats)
+
         return {
-            "response": result.get("response", ""),
+            "response": filtered_response,
             "sources": result.get("sources", []),
             "route_type": result.get("route_type", "rag"),
             "session_id": session_id,
@@ -288,6 +308,14 @@ class QAService:
         injection_detected, injection_reason = PromptInjectionDetector.detect(query)
         if injection_detected:
             query = PromptInjectionDetector.sanitize(query)
+
+        defense_result = self._defense_pipeline.check_input(query)
+        if not defense_result["is_safe"]:
+            logger.warning("High-risk input blocked in stream: risk_level=%s", defense_result["risk_level"])
+            yield {"type": "content", "data": {"text": "您的问题包含不安全的内容，请重新表述。"}}
+            yield {"type": "done", "data": {"route_type": "blocked"}}
+            return
+        query = defense_result["sanitized_input"]
 
         sanitized_query = XSSProtector.sanitize(query)
 
@@ -343,11 +371,15 @@ class QAService:
             else:
                 yield event
 
+        filtered_full_response, filter_stats = self._defense_pipeline.filter_output(full_response)
+        if any(filter_stats.values()):
+            logger.info("Stream output filtered: %s", filter_stats)
+
         sources_json = json.dumps(sources, ensure_ascii=False)
         assistant_message = ChatMessage(
             session_id=session_id,
             role="assistant",
-            content=full_response,
+            content=filtered_full_response,
             sources=sources_json,
             route_type=route_type,
         )

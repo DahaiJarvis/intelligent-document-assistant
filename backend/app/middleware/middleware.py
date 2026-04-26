@@ -151,26 +151,103 @@ class SecurityHeadersMiddleware:
     安全响应头中间件 - 为每个HTTP响应添加安全相关的响应头
 
     安全头说明：
+    - Strict-Transport-Security: 强制浏览器使用HTTPS连接（HSTS）
     - X-Content-Type-Options: nosniff 防止MIME类型嗅探
     - X-Frame-Options: DENY 防止点击劫持
-    - X-XSS-Protection: 1; mode=block 启用浏览器XSS过滤器
-    - Content-Security-Policy 限制资源加载来源
-    - Strict-Transport-Security 强制HTTPS连接
+    - X-XSS-Protection: 0 禁用旧版XSS过滤器（现代浏览器已弃用，避免误报）
+    - Content-Security-Policy: 限制资源加载来源，防止XSS和数据泄露
+    - Referrer-Policy: 控制Referer头泄露
+    - Permissions-Policy: 禁用不需要的浏览器API
     """
 
     SECURITY_HEADERS = {
         "X-Content-Type-Options": "nosniff",
         "X-Frame-Options": "DENY",
-        "X-XSS-Protection": "1; mode=block",
+        "X-XSS-Protection": "0",
         "Referrer-Policy": "strict-origin-when-cross-origin",
         "Permissions-Policy": "geolocation=(), microphone=(), camera=()",
     }
 
+    CSP_POLICY = (
+        "default-src 'self'; "
+        "script-src 'self' 'unsafe-inline' 'unsafe-eval'; "
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+        "font-src 'self' https://fonts.gstatic.com; "
+        "img-src 'self' data: blob:; "
+        "connect-src 'self' https://dashscope.aliyuncs.com; "
+        "frame-ancestors 'none'; "
+        "base-uri 'self'; "
+        "form-action 'self'"
+    )
+
+    HSTS_MAX_AGE = 31536000
+    HSTS_INCLUDE_SUBDOMAINS = True
+    HSTS_PRELOAD = False
+
     def __init__(self, app):
         self.app = app
+        app.before_request(self._enforce_https)
         app.after_request(self._add_security_headers)
+
+    def _enforce_https(self):
+        """
+        HTTPS强制重定向 - 生产环境下将HTTP请求重定向到HTTPS
+
+        检测逻辑：
+        1. 优先检查X-Forwarded-Proto头（反向代理场景）
+        2. 回退检查request.is_secure（直连场景）
+
+        仅在生产环境生效，开发和测试环境跳过。
+        健康检查端点（/api/monitoring/health）跳过重定向，
+        避免负载均衡器健康检查失败。
+        """
+        if not self.app.config.get("FORCE_HTTPS", False):
+            return None
+
+        if request.path.startswith("/api/monitoring/health"):
+            return None
+
+        forwarded_proto = request.headers.get("X-Forwarded-Proto", "").lower()
+        is_secure = forwarded_proto == "https" or request.is_secure
+
+        if not is_secure:
+            from flask import redirect, url_for
+
+            https_url = request.url.replace("http://", "https://", 1)
+            return redirect(https_url, code=301)
+
+        return None
 
     def _add_security_headers(self, response):
         for header, value in self.SECURITY_HEADERS.items():
-            response.headers[header] = value
+            response.headers.setdefault(header, value)
+
+        response.headers.setdefault("Content-Security-Policy", self.CSP_POLICY)
+
+        if self._should_add_hsts():
+            hsts_value = f"max-age={self.HSTS_MAX_AGE}"
+            if self.HSTS_INCLUDE_SUBDOMAINS:
+                hsts_value += "; includeSubDomains"
+            if self.HSTS_PRELOAD:
+                hsts_value += "; preload"
+            response.headers.setdefault("Strict-Transport-Security", hsts_value)
+
         return response
+
+    def _should_add_hsts(self):
+        """
+        判断是否添加HSTS头
+
+        HSTS仅在以下条件同时满足时启用：
+        1. 生产环境或FORCE_HTTPS配置为True
+        2. 当前请求通过HTTPS到达
+
+        注意：在HTTP响应中添加HSTS头无意义且违反规范，
+        浏览器会忽略非HTTPS响应中的HSTS头。
+        """
+        force_https = self.app.config.get("FORCE_HTTPS", False)
+        if not force_https:
+            return False
+
+        forwarded_proto = request.headers.get("X-Forwarded-Proto", "").lower()
+        return forwarded_proto == "https" or request.is_secure

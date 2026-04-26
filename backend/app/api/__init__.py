@@ -7,6 +7,8 @@ from app.api.auth import auth_bp
 from app.api.monitoring import monitoring_bp
 from app.api.graph import graph_bp
 from app.api.admin import admin_bp
+from app.api.workflow import workflow_bp
+from app.api.multimodal import multimodal_bp
 
 
 def register_blueprints(app):
@@ -17,3 +19,5 @@ def register_blueprints(app):
     app.register_blueprint(monitoring_bp)
     app.register_blueprint(graph_bp)
     app.register_blueprint(admin_bp)
+    app.register_blueprint(workflow_bp)
+    app.register_blueprint(multimodal_bp)

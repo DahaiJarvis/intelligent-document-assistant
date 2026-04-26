@@ -1,0 +1,166 @@
+{
+  "uid": "ida-main-dashboard",
+  "annotations": {
+    "list": []
+  },
+  "description": "IDA 智能文档助手监控仪表盘",
+  "panels": [
+    {
+      "title": "HTTP请求速率",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 0},
+      "targets": [
+        {
+          "expr": "rate(ida_http_requests_total[5m])",
+          "legendFormat": "{{method}} {{endpoint}} {{status}}"
+        }
+      ]
+    },
+    {
+      "title": "HTTP请求延迟 (P95)",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 0},
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, rate(ida_http_request_duration_seconds_bucket[5m]))",
+          "legendFormat": "{{method}} {{endpoint}}"
+        }
+      ]
+    },
+    {
+      "title": "LLM调用速率",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 8},
+      "targets": [
+        {
+          "expr": "rate(ida_llm_calls_total[5m])",
+          "legendFormat": "{{model}} {{provider}} {{status}}"
+        }
+      ]
+    },
+    {
+      "title": "LLM Token消耗速率",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 8},
+      "targets": [
+        {
+          "expr": "rate(ida_llm_tokens_total[5m])",
+          "legendFormat": "{{model}} {{type}}"
+        }
+      ]
+    },
+    {
+      "title": "LLM调用延迟 (P95)",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 16},
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, rate(ida_llm_call_duration_seconds_bucket[5m]))",
+          "legendFormat": "{{model}} {{provider}}"
+        }
+      ]
+    },
+    {
+      "title": "文档处理速率",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 16},
+      "targets": [
+        {
+          "expr": "rate(ida_documents_processed_total[5m])",
+          "legendFormat": "{{file_type}} {{status}}"
+        }
+      ]
+    },
+    {
+      "title": "知识库总数",
+      "type": "stat",
+      "gridPos": {"h": 4, "w": 6, "x": 0, "y": 24},
+      "targets": [
+        {
+          "expr": "ida_knowledge_bases_total",
+          "legendFormat": "知识库"
+        }
+      ]
+    },
+    {
+      "title": "文档总数",
+      "type": "stat",
+      "gridPos": {"h": 4, "w": 6, "x": 6, "y": 24},
+      "targets": [
+        {
+          "expr": "ida_documents_total",
+          "legendFormat": "文档"
+        }
+      ]
+    },
+    {
+      "title": "LLM调用总数",
+      "type": "stat",
+      "gridPos": {"h": 4, "w": 6, "x": 12, "y": 24},
+      "targets": [
+        {
+          "expr": "ida_llm_calls_total",
+          "legendFormat": "调用"
+        }
+      ]
+    },
+    {
+      "title": "HTTP错误率",
+      "type": "stat",
+      "gridPos": {"h": 4, "w": 6, "x": 18, "y": 24},
+      "targets": [
+        {
+          "expr": "rate(ida_http_requests_total{status=~\"5..\"}[5m]) / rate(ida_http_requests_total[5m])",
+          "legendFormat": "错误率"
+        }
+      ]
+    },
+    {
+      "title": "文档解析延迟 (P95)",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 28},
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, rate(ida_document_parse_duration_seconds_bucket[5m]))",
+          "legendFormat": "{{file_type}} {{parser}}"
+        }
+      ]
+    },
+    {
+      "title": "工作流执行速率",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 28},
+      "targets": [
+        {
+          "expr": "rate(ida_workflow_executions_total[5m])",
+          "legendFormat": "{{workflow_id}} {{status}}"
+        }
+      ]
+    }
+  ],
+  "refresh": "30s",
+  "schemaVersion": 38,
+  "tags": ["ida", "monitoring"],
+  "templating": {
+    "list": [
+      {
+        "name": "datasource",
+        "type": "datasource",
+        "query": "prometheus",
+        "current": {
+          "selected": true,
+          "text": "Prometheus",
+          "value": "Prometheus"
+        },
+        "hide": 0,
+        "includeAll": false,
+        "label": "数据源"
+      }
+    ]
+  },
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "title": "IDA 智能文档助手监控"
+}

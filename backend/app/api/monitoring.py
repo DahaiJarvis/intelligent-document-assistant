@@ -16,6 +16,7 @@ from app.core.embedding_manager import EmbeddingManager
 from app.services.audit_service import AuditService
 from app.extensions import db
 from app.models.chat import TokenUsage
+from app.utils.logger import logger
 
 monitoring_bp = Blueprint("monitoring", __name__, url_prefix="/api/monitoring")
 
@@ -41,7 +42,6 @@ def system_stats():
 
     if HAS_PSUTIL:
         psutil.cpu_percent(interval=0)
-        import time
         time.sleep(0.1)
         system_info = {
             "platform": platform.platform(),
@@ -103,6 +103,68 @@ def list_audit_logs():
         per_page=per_page,
     )
     return jsonify({"code": 200, "data": result})
+
+
+@monitoring_bp.route("/metrics", methods=["GET"])
+def prometheus_metrics():
+    """
+    Prometheus指标端点
+
+    暴露Prometheus格式的指标数据，供Prometheus Server抓取。
+    此端点不需要认证，因为Prometheus通常无法携带认证信息。
+    建议通过网络策略限制仅Prometheus Server可访问。
+
+    指标包括：
+    - HTTP请求计数和延迟
+    - LLM调用计数、Token消耗和延迟
+    - 文档处理计数和延迟
+    - 知识库和文档总数
+    - 工作流执行计数和延迟
+    """
+    from app.core.metrics import MetricsRegistry, update_system_gauges
+
+    update_system_gauges()
+
+    registry = MetricsRegistry()
+    output = registry.collect()
+
+    from flask import Response
+    return Response(output, mimetype="text/plain; version=0.0.4; charset=utf-8")
+
+
+@monitoring_bp.route("/task-status/<task_id>", methods=["GET"])
+def task_status(task_id: str):
+    """
+    查询Celery异步任务状态
+
+    前端轮询此接口获取文档处理/索引重建等异步任务的进度。
+    任务状态流转：PENDING -> STARTED -> SUCCESS/FAILURE/RETRY
+
+    Args:
+        task_id: Celery任务ID
+
+    Returns:
+        任务状态和结果信息
+    """
+    from app.extensions import celery
+
+    result = celery.AsyncResult(task_id)
+
+    response = {
+        "task_id": task_id,
+        "state": result.state,
+    }
+
+    if result.state == "SUCCESS":
+        response["result"] = result.result
+    elif result.state == "FAILURE":
+        response["error"] = str(result.result)
+    elif result.state == "PROGRESS":
+        response["progress"] = result.info
+    elif result.state == "STARTED":
+        response["info"] = "任务已开始执行"
+
+    return jsonify({"code": 200, "data": response})
 
 
 @monitoring_bp.route("/audit-stats", methods=["GET"])

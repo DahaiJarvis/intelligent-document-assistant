@@ -1,8 +1,16 @@
 import axios from 'axios'
 
+function _getCsrfTokenFromCookie() {
+  const match = document.cookie.match(/(?:^|;\s*)csrf_token=([^;]*)/)
+  if (!match) return ''
+  const cookieValue = decodeURIComponent(match[1])
+  return cookieValue.split('.')[0]
+}
+
 const api = axios.create({
   baseURL: '/api',
   timeout: 60000,
+  withCredentials: true,
   headers: {
     'Content-Type': 'application/json',
   },
@@ -10,25 +18,65 @@ const api = axios.create({
 
 api.interceptors.request.use(
   (config) => {
-    const token = localStorage.getItem('access_token')
-    if (token) {
-      config.headers.Authorization = `Bearer ${token}`
+    const csrfToken = _getCsrfTokenFromCookie()
+    if (csrfToken && ['post', 'put', 'delete', 'patch'].includes(config.method?.toLowerCase())) {
+      config.headers['X-CSRF-Token'] = csrfToken
     }
     return config
   },
   (error) => Promise.reject(error)
 )
 
+let _isRefreshing = false
+let _refreshSubscribers = []
+
+function _onTokenRefreshed() {
+  _refreshSubscribers.forEach((cb) => cb())
+  _refreshSubscribers = []
+}
+
+function _addRefreshSubscriber(cb) {
+  _refreshSubscribers.push(cb)
+}
+
 api.interceptors.response.use(
   (response) => response.data,
-  (error) => {
-    if (error.response && error.response.status === 401) {
-      localStorage.removeItem('access_token')
-      localStorage.removeItem('refresh_token')
-      if (window.location.pathname !== '/login') {
-        window.location.href = '/login'
+  async (error) => {
+    const originalRequest = error.config
+
+    if (error.response?.status === 401 && !originalRequest._retry) {
+      if (originalRequest.url?.includes('/auth/refresh') || originalRequest.url?.includes('/auth/login')) {
+        if (window.location.pathname !== '/login') {
+          window.location.href = '/login'
+        }
+        return Promise.reject(error)
+      }
+
+      if (_isRefreshing) {
+        return new Promise((resolve) => {
+          _addRefreshSubscriber(() => {
+            resolve(api(originalRequest))
+          })
+        })
+      }
+
+      originalRequest._retry = true
+      _isRefreshing = true
+
+      try {
+        await api.post('/auth/refresh')
+        _onTokenRefreshed()
+        return api(originalRequest)
+      } catch {
+        if (window.location.pathname !== '/login') {
+          window.location.href = '/login'
+        }
+        return Promise.reject(error)
+      } finally {
+        _isRefreshing = false
       }
     }
+
     const msg = error.response?.data?.message || error.response?.data?.msg || error.message || '请求失败'
     return Promise.reject(new Error(msg))
   }
@@ -37,7 +85,8 @@ api.interceptors.response.use(
 export const authApi = {
   register: (data) => api.post('/auth/register', data),
   login: (data) => api.post('/auth/login', data),
-  refresh: (refreshToken) => api.post('/auth/refresh', { refresh_token: refreshToken }),
+  refresh: () => api.post('/auth/refresh'),
+  logout: () => api.post('/auth/logout'),
   getMe: () => api.get('/auth/me'),
 }
 
@@ -52,13 +101,17 @@ export const qaApi = {
     })
   },
   askStream: (data) => {
-    const token = localStorage.getItem('access_token')
+    const csrfToken = _getCsrfTokenFromCookie()
+    const headers = {
+      'Content-Type': 'application/json',
+    }
+    if (csrfToken) {
+      headers['X-CSRF-Token'] = csrfToken
+    }
     return fetch('/api/qa/ask/stream', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${token}`,
-      },
+      headers,
+      credentials: 'include',
       body: JSON.stringify(data),
     })
   },
@@ -146,6 +199,30 @@ export const monitoringApi = {
   stats: () => api.get('/monitoring/stats'),
   auditLogs: (params) => api.get('/monitoring/audit-logs', { params }),
   auditStats: (params) => api.get('/monitoring/audit-stats', { params }),
+  taskStatus: (taskId) => api.get(`/monitoring/task-status/${taskId}`),
+  tokenReport: (params) => api.get('/monitoring/token-usage', { params }),
+}
+
+export const workflowApi = {
+  list: (page = 1, perPage = 20) => api.get('/workflows', { params: { page, per_page: perPage } }),
+  create: (data) => api.post('/workflows', data),
+  get: (id) => api.get(`/workflows/${id}`),
+  update: (id, data) => api.put(`/workflows/${id}`, data),
+  delete: (id) => api.delete(`/workflows/${id}`),
+  execute: (id, input = {}) => api.post(`/workflows/${id}/execute`, { input }),
+  listExecutions: (id, page = 1, perPage = 20) => api.get(`/workflows/${id}/executions`, { params: { page, per_page: perPage } }),
+  nodeTypes: () => api.get('/workflows/node-types'),
+}
+
+export const multimodalApi = {
+  analyzeImage: (formData) => api.post('/multimodal/analyze-image', formData, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+  }),
+  transcribeAudio: (formData) => api.post('/multimodal/transcribe-audio', formData, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+    timeout: 120000,
+  }),
+  supportedFormats: () => api.get('/multimodal/supported-formats'),
 }
 
 export default api

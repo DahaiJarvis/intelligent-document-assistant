@@ -1,3 +1,5 @@
+import os
+
 from flask import Blueprint, request, jsonify
 
 from app.security.auth import login_required, admin_required, kb_permission_required
@@ -577,3 +579,65 @@ def revoke_kb_permission(kb_id, user_id):
     )
 
     return jsonify({"code": 200, "message": "权限已撤销"})
+
+
+@kb_bp.route("/parser-engines", methods=["GET"])
+@login_required
+def get_parser_engines():
+    """获取可用文档解析引擎列表"""
+    from app.core.advanced_parser import AdvancedDocumentParser
+
+    parser = AdvancedDocumentParser()
+    engines = parser.get_available_engines()
+    return jsonify({"code": 200, "data": engines})
+
+
+@kb_bp.route("/<kb_id>/documents/<doc_id>/advanced-parse", methods=["POST"])
+@kb_permission_required("admin")
+def advanced_parse_document(kb_id, doc_id):
+    """
+    使用高级解析引擎重新解析文档
+
+    请求体：
+    {
+        "engine": "mineru|unstructured|builtin",
+        "extract_tables": true,
+        "extract_images": true
+    }
+    """
+    from app.models.document import Document
+    from app.core.advanced_parser import AdvancedDocumentParser
+
+    doc = Document.query.get(doc_id)
+    if not doc or doc.knowledge_base_id != kb_id:
+        return jsonify({"code": 404, "message": "文档不存在"}), 404
+
+    data = request.get_json() or {}
+    engine = data.get("engine")
+
+    file_path = doc.file_path
+    if not file_path or not os.path.exists(file_path):
+        return jsonify({"code": 400, "message": "文档文件不存在"}), 400
+
+    try:
+        parser = AdvancedDocumentParser()
+        result = parser.parse(file_path, engine=engine)
+
+        extract_tables = data.get("extract_tables", True)
+        extract_images = data.get("extract_images", True)
+
+        response_data = {
+            "text": result.get("text", ""),
+            "metadata": result.get("metadata", {}),
+            "sections": result.get("sections", []),
+        }
+
+        if extract_tables:
+            response_data["tables"] = result.get("tables", [])
+        if extract_images:
+            response_data["images"] = result.get("images", [])
+
+        return jsonify({"code": 200, "data": response_data})
+
+    except Exception as e:
+        return jsonify({"code": 500, "message": f"解析失败: {str(e)}"}), 500

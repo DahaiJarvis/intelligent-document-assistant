@@ -3,6 +3,18 @@ import vue from '@vitejs/plugin-vue'
 
 export default defineConfig({
   plugins: [vue()],
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          'vendor-vue': ['vue', 'vue-router', 'pinia', 'vue-i18n'],
+          'vendor-element': ['element-plus', '@element-plus/icons-vue'],
+          'vendor-vueflow': ['@vue-flow/core', '@vue-flow/background', '@vue-flow/controls', '@vue-flow/minimap'],
+          'vendor-echarts': ['echarts'],
+        },
+      },
+    },
+  },
   server: {
     port: 5173,
     proxy: {

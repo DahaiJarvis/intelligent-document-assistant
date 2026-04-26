@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import re
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.services.base import SingletonService
@@ -73,7 +74,24 @@ class DocumentProcessor(SingletonService):
         }
 
         parser = parsers.get(file_type, self._parse_text)
-        text = parser(file_path)
+        start_time = time.time()
+        parse_status = "success"
+        try:
+            text = parser(file_path)
+        except Exception as e:
+            parse_status = "error"
+            raise
+        finally:
+            try:
+                from app.core.metrics import record_document_parse
+                record_document_parse(
+                    file_type=file_type,
+                    parser=parser.__name__,
+                    duration=time.time() - start_time,
+                    status=parse_status,
+                )
+            except Exception:
+                pass
         text = self._clean_text(text)
         content_hash = generate_hash(text)
 

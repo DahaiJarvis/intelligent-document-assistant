@@ -47,12 +47,35 @@ class Config:
         f"sqlite:///{os.path.join(DATA_DIR, 'intelligent_doc_assistant.db')}",
     )
     SQLALCHEMY_TRACK_MODIFICATIONS = False
+    SQLALCHEMY_ENGINE_OPTIONS = {
+        "pool_size": int(os.environ.get("DB_POOL_SIZE", 10)),
+        "max_overflow": int(os.environ.get("DB_MAX_OVERFLOW", 20)),
+        "pool_timeout": int(os.environ.get("DB_POOL_TIMEOUT", 30)),
+        "pool_recycle": int(os.environ.get("DB_POOL_RECYCLE", 3600)),
+        "pool_pre_ping": True,
+        "echo": os.environ.get("DB_ECHO", "false").lower() == "true",
+    }
 
     DASHSCOPE_API_KEY = os.environ.get("DASHSCOPE_API_KEY", "")
     DASHSCOPE_MODEL_NAME = os.environ.get("DASHSCOPE_MODEL_NAME", "qwen-plus")
     DASHSCOPE_EMBEDDING_MODEL = os.environ.get(
         "DASHSCOPE_EMBEDDING_MODEL", "text-embedding-v2"
     )
+
+    LLM_PROVIDER = os.environ.get("LLM_PROVIDER", "dashscope")
+    LLM_FALLBACK_PROVIDERS = os.environ.get("LLM_FALLBACK_PROVIDERS", "")
+
+    OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
+    OPENAI_MODEL_NAME = os.environ.get("OPENAI_MODEL_NAME", "gpt-4")
+    OPENAI_API_BASE = os.environ.get("OPENAI_API_BASE", "https://api.openai.com/v1")
+
+    CLAUDE_API_KEY = os.environ.get("CLAUDE_API_KEY", "")
+    CLAUDE_MODEL_NAME = os.environ.get("CLAUDE_MODEL_NAME", "claude-3-sonnet-20240229")
+    CLAUDE_API_BASE = os.environ.get("CLAUDE_API_BASE", "https://api.anthropic.com")
+
+    OLLAMA_API_KEY = os.environ.get("OLLAMA_API_KEY", "")
+    OLLAMA_MODEL_NAME = os.environ.get("OLLAMA_MODEL_NAME", "qwen2")
+    OLLAMA_API_BASE = os.environ.get("OLLAMA_API_BASE", "http://localhost:11434")
 
     TAVILY_API_KEY = os.environ.get("TAVILY_API_KEY", "")
 
@@ -74,6 +97,19 @@ class Config:
     REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
     CACHE_TYPE = os.environ.get("CACHE_TYPE", "simple")
     CACHE_DEFAULT_TIMEOUT = int(os.environ.get("CACHE_DEFAULT_TIMEOUT", 300))
+
+    CELERY_BROKER_URL = os.environ.get("CELERY_BROKER_URL", os.environ.get("REDIS_URL", "redis://localhost:6379/0"))
+    CELERY_RESULT_BACKEND = os.environ.get("CELERY_RESULT_BACKEND", os.environ.get("REDIS_URL", "redis://localhost:6379/1"))
+    CELERY_TASK_SERIALIZER = "json"
+    CELERY_RESULT_SERIALIZER = "json"
+    CELERY_ACCEPT_CONTENT = ["json"]
+    CELERY_TIMEZONE = "Asia/Shanghai"
+    CELERY_ENABLE_UTC = True
+    CELERY_TASK_TRACK_STARTED = True
+    CELERY_TASK_TIME_LIMIT = int(os.environ.get("CELERY_TASK_TIME_LIMIT", 600))
+    CELERY_TASK_SOFT_TIME_LIMIT = int(os.environ.get("CELERY_TASK_SOFT_TIME_LIMIT", 540))
+    CELERY_WORKER_MAX_TASKS_PER_CHILD = int(os.environ.get("CELERY_WORKER_MAX_TASKS_PER_CHILD", 1000))
+    CELERY_WORKER_PREFETCH_MULTIPLIER = int(os.environ.get("CELERY_WORKER_PREFETCH_MULTIPLIER", 1))
 
     RATE_LIMIT_DEFAULT = os.environ.get("RATE_LIMIT_DEFAULT", "60/minute")
     RATE_LIMIT_LOGIN = os.environ.get("RATE_LIMIT_LOGIN", "5/minute")
@@ -98,15 +134,31 @@ class Config:
 
 class DevelopmentConfig(Config):
     DEBUG = True
+    SQLALCHEMY_ENGINE_OPTIONS = {}
 
 
 class ProductionConfig(Config):
     DEBUG = False
+    FORCE_HTTPS = True
+    SQLALCHEMY_DATABASE_URI = os.environ.get(
+        "DATABASE_URI",
+        "postgresql://ida:ida_password@localhost:5432/intelligent_doc_assistant",
+    )
+    SQLALCHEMY_ENGINE_OPTIONS = {
+        "pool_size": int(os.environ.get("DB_POOL_SIZE", 20)),
+        "max_overflow": int(os.environ.get("DB_MAX_OVERFLOW", 40)),
+        "pool_timeout": int(os.environ.get("DB_POOL_TIMEOUT", 30)),
+        "pool_recycle": int(os.environ.get("DB_POOL_RECYCLE", 1800)),
+        "pool_pre_ping": True,
+        "echo": False,
+    }
 
 
 class TestingConfig(Config):
+    DEBUG = True
     TESTING = True
-    SQLALCHEMY_DATABASE_URI = "sqlite:///data/test.db"
+    SQLALCHEMY_DATABASE_URI = "sqlite://"
+    SQLALCHEMY_ENGINE_OPTIONS = {}
 
 
 config_map = {

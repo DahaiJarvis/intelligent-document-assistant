@@ -6,6 +6,7 @@ from app.models.audit_log import AuditLog
 from app.models.chunk_registry import ChunkRegistry
 from app.models.department import Department, department_members
 from app.models.kb_permission import KBPermission
+from app.models.workflow import Workflow, WorkflowExecution
 
 __all__ = [
     "User",
@@ -21,4 +22,6 @@ __all__ = [
     "Department",
     "department_members",
     "KBPermission",
+    "Workflow",
+    "WorkflowExecution",
 ]

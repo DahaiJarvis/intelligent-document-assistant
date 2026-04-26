@@ -256,60 +256,18 @@ class KnowledgeBaseService:
         db.session.add(doc)
         db.session.commit()
 
-        try:
-            parsed = self._processor.parse_document(file_path, file_ext)
-
-            chunks = self._processor.chunk_text(
-                parsed["text"],
-                strategy=kb.chunk_strategy,
-                chunk_size=kb.chunk_size,
-                chunk_overlap=kb.chunk_overlap,
-                metadata={"document_id": doc.id, "knowledge_base_id": kb_id, "filename": original_filename},
-            )
-
-            doc.chunk_count = len(chunks)
-            doc.status = "completed"
-            doc.index_version += 1
-
-            kb.document_count += 1
-            kb.total_chunks += len(chunks)
-
-            chunk_docs = [
-                {
-                    "id": f"{doc.id}_chunk_{i}",
-                    "content": chunk["content"],
-                    "metadata": chunk["metadata"],
-                }
-                for i, chunk in enumerate(chunks)
-            ]
-
-            self._retriever.build_index(kb_id, chunk_docs)
-
-            from app.models.chunk_registry import ChunkRegistry as CR
-            for i, chunk in enumerate(chunks):
-                ch = chunk.get("content_hash") or generate_hash(chunk.get("content", ""))
-                reg = CR(
-                    id=str(uuid.uuid4()),
-                    document_id=doc.id,
-                    knowledge_base_id=kb_id,
-                    chunk_index=i,
-                    content_hash=ch,
-                    chunk_strategy=kb.chunk_strategy,
-                    index_status="indexed",
-                    vector_id=f"{doc.id}_chunk_{i}",
-                    bm25_indexed=True,
-                    kg_indexed=True,
-                )
-                db.session.add(reg)
-
-            db.session.commit()
-            logger.info("Document processed: %s (%d chunks)", original_filename, len(chunks))
-
-        except Exception as e:
-            doc.status = "failed"
-            doc.error_message = str(e)
-            db.session.commit()
-            logger.error("Document processing failed: %s - %s", original_filename, str(e))
+        from app.tasks import process_document
+        process_document.delay(
+            document_id=doc.id,
+            knowledge_base_id=kb_id,
+            file_path=file_path,
+            file_type=file_ext,
+            original_filename=original_filename,
+            chunk_strategy=kb.chunk_strategy,
+            chunk_size=kb.chunk_size,
+            chunk_overlap=kb.chunk_overlap,
+        )
+        logger.info("Document submitted for async processing: %s (task queued)", original_filename)
 
         return doc.to_dict()
 
@@ -456,31 +414,10 @@ class KnowledgeBaseService:
         if kb is None:
             return {"error": "Knowledge base not found"}
 
-        documents = Document.query.filter_by(knowledge_base_id=kb_id, status="completed").all()
-
-        all_chunks = []
-        for doc in documents:
-            try:
-                parsed = self._processor.parse_document(doc.file_path, doc.file_type)
-                chunks = self._processor.chunk_text(
-                    parsed["text"],
-                    strategy=kb.chunk_strategy,
-                    chunk_size=kb.chunk_size,
-                    chunk_overlap=kb.chunk_overlap,
-                    metadata={"document_id": doc.id, "knowledge_base_id": kb_id, "filename": doc.original_filename},
-                )
-                for i, chunk in enumerate(chunks):
-                    all_chunks.append({
-                        "id": f"{doc.id}_chunk_{i}",
-                        "content": chunk["content"],
-                        "metadata": chunk["metadata"],
-                    })
-            except Exception as e:
-                logger.error("Failed to process doc %s: %s", doc.id, str(e))
-
-        stats = self._retriever.build_index(kb_id, all_chunks)
-        logger.info("Rebuilt index for kb_%s: %d chunks", kb_id, len(all_chunks))
-        return stats
+        from app.tasks import rebuild_index as rebuild_index_task
+        result = rebuild_index_task.delay(kb_id)
+        logger.info("Index rebuild task submitted for kb_%s (task_id=%s)", kb_id, result.id)
+        return {"status": "processing", "task_id": result.id, "knowledge_base_id": kb_id}
 
     def admin_list_knowledge_bases(
         self,
