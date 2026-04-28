@@ -59,8 +59,8 @@ def parse_files():
             results.append({"filename": f.filename, "success": False, "error": str(e)})
         finally:
             try:
-                os.remove(tmp_path)
-                os.rmdir(tmp_dir)
+                import shutil
+                shutil.rmtree(tmp_dir, ignore_errors=True)
             except OSError:
                 pass
 

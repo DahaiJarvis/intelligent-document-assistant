@@ -1,9 +1,11 @@
 import os
+import time
 import jwt
 from datetime import datetime, timedelta, timezone
 from functools import wraps
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
+import requests
 from flask import current_app, request, jsonify
 
 from app.security.csrf import CSRFProtector
@@ -34,10 +36,169 @@ PLATFORM_JWT_AUDIENCE = os.environ.get("PLATFORM_JWT_AUDIENCE", "ida-service")
 """平台JWT受众标识，验证Token的aud字段，确保Token是签发给本系统的"""
 
 PLATFORM_ROLE_MAPPING = {
+    "admin": "super_admin",
+    "manager": "admin",
+    "employee": "user",
+    "hr_specialist": "user",
+    "finance": "user",
+    "viewer": "viewer",
     "platform_admin": "super_admin",
     "platform_user": "user",
     "platform_viewer": "viewer",
 }
+"""平台角色到本地角色的映射表
+
+包含新旧两种角色映射：
+- 新映射（无platform_前缀）：与主平台OIDC Token中的角色对齐
+- 旧映射（platform_前缀）：兼容legacy模式下的映射Token
+"""
+
+
+class JWKSManager:
+    """
+    JWKS公钥管理器 - 从主平台JWKS Endpoint动态获取公钥
+
+    工作流程：
+    1. 首次请求时从JWKS Endpoint拉取公钥集合
+    2. 根据Token头部的kid字段匹配对应的公钥
+    3. 缓存JWKS响应，避免频繁网络请求
+    4. 缓存过期后自动刷新，支持主平台密钥轮换
+
+    安全设计：
+    - 使用HTTPS获取JWKS（生产环境强制）
+    - 缓存TTL可配置，默认3600秒
+    - 网络异常时使用缓存的旧数据，避免服务中断
+    """
+
+    _jwks_cache: Dict[str, Any] = {}
+    _cache_timestamp: float = 0.0
+
+    @classmethod
+    def get_public_key(cls, kid: str) -> Optional[str]:
+        """根据kid获取对应的RSA公钥（PEM格式）
+
+        优先从缓存读取，缓存过期则从JWKS Endpoint重新拉取。
+
+        Args:
+            kid: JWT头部中的Key ID，用于匹配JWKS中的公钥
+
+        Returns:
+            PEM格式的RSA公钥字符串，未找到返回None
+        """
+        jwks = cls._get_jwks()
+        if not jwks:
+            return None
+
+        for key_data in jwks.get("keys", []):
+            if key_data.get("kid") == kid:
+                return cls._jwk_to_pem(key_data)
+
+        logger.warning("JWKS中未找到kid=%s对应的公钥", kid)
+        return None
+
+    @classmethod
+    def _get_jwks(cls) -> Optional[Dict[str, Any]]:
+        """获取JWKS（JSON Web Key Set）
+
+        优先从缓存读取，缓存过期则从JWKS Endpoint拉取。
+        网络异常时返回缓存的旧数据，保证服务可用性。
+
+        Returns:
+            JWKS字典，包含keys列表
+        """
+        now = time.time()
+        cache_ttl = 3600
+        try:
+            cache_ttl = current_app.config.get("PLATFORM_JWKS_CACHE_TTL", 3600)
+        except RuntimeError:
+            pass
+
+        if cls._jwks_cache and (now - cls._cache_timestamp) < cache_ttl:
+            return cls._jwks_cache
+
+        jwks_uri = ""
+        try:
+            jwks_uri = current_app.config.get("PLATFORM_JWKS_URI", "")
+        except RuntimeError:
+            pass
+
+        if not jwks_uri:
+            return cls._jwks_cache or None
+
+        try:
+            resp = requests.get(jwks_uri, timeout=10)
+            resp.raise_for_status()
+            cls._jwks_cache = resp.json()
+            cls._cache_timestamp = now
+            logger.info("JWKS刷新成功，共%d个公钥", len(cls._jwks_cache.get("keys", [])))
+            return cls._jwks_cache
+        except requests.RequestException as e:
+            logger.warning("JWKS获取失败: %s，使用缓存数据", str(e))
+            return cls._jwks_cache or None
+
+    @classmethod
+    def _jwk_to_pem(cls, jwk_data: Dict[str, Any]) -> Optional[str]:
+        """将JWK格式的RSA公钥转换为PEM格式
+
+        支持RS256算法的RSA公钥，从JWK的n和e参数重建公钥。
+
+        Args:
+            jwk_data: JWK格式的公钥数据，包含n、e、kty等字段
+
+        Returns:
+            PEM格式的RSA公钥字符串，转换失败返回None
+        """
+        try:
+            if jwk_data.get("kty") != "RSA":
+                logger.warning("JWK类型不是RSA: %s", jwk_data.get("kty"))
+                return None
+
+            import base64
+
+            n_bytes = cls._base64url_decode(jwk_data["n"])
+            e_bytes = cls._base64url_decode(jwk_data["e"])
+
+            from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicNumbers
+            from cryptography.hazmat.primitives import serialization
+
+            n_int = int.from_bytes(n_bytes, byteorder="big")
+            e_int = int.from_bytes(e_bytes, byteorder="big")
+
+            public_numbers = RSAPublicNumbers(e_int, n_int)
+            public_key = public_numbers.public_key()
+
+            pem = public_key.public_bytes(
+                encoding=serialization.Encoding.PEM,
+                format=serialization.PublicFormat.SubjectPublicKeyInfo,
+            )
+            return pem.decode("utf-8")
+        except Exception as e:
+            logger.error("JWK转PEM失败: %s", str(e))
+            return None
+
+    @staticmethod
+    def _base64url_decode(data: str) -> bytes:
+        """Base64URL解码（JWK规范使用Base64URL编码）
+
+        补齐Base64填充字符后解码。
+
+        Args:
+            data: Base64URL编码的字符串
+
+        Returns:
+            解码后的字节串
+        """
+        import base64
+        padding = 4 - len(data) % 4
+        if padding != 4:
+            data += "=" * padding
+        return base64.urlsafe_b64decode(data)
+
+    @classmethod
+    def clear_cache(cls):
+        """清除JWKS缓存，用于测试或强制刷新"""
+        cls._jwks_cache = {}
+        cls._cache_timestamp = 0.0
 
 
 class JWTManager:
@@ -119,14 +280,40 @@ class JWTManager:
 
     @staticmethod
     def _verify_platform_jwt(token: str) -> Optional[Dict[str, Any]]:
-        """平台映射Token验证（RS256算法）
+        """平台OIDC Token验证（RS256算法）
 
-        主平台使用RSA私钥签发Token，本系统使用RSA公钥验证。
-        验证aud(受众)和iss(签发者)，防止Token滥用。
-        将平台角色映射为本地角色。
+        支持两种公钥获取方式：
+        1. JWKS动态获取：从主平台JWKS Endpoint获取公钥（优先）
+        2. 静态公钥：从环境变量/配置文件读取公钥（fallback）
+
+        验证流程：
+        1. 解码Token头部获取kid
+        2. 优先通过JWKS获取公钥
+        3. JWKS不可用时回退到静态公钥
+        4. 验证签名、aud(受众)、iss(签发者)
+        5. 构建本地用户信息（自动注册/关联平台用户）
         """
-        public_key = _get_platform_jwt_public_key()
+        public_key = None
+        kid = None
+
+        try:
+            header = jwt.get_unverified_header(token)
+            kid = header.get("kid")
+        except jwt.InvalidTokenError:
+            pass
+
+        if kid:
+            public_key = JWKSManager.get_public_key(kid)
+            if public_key:
+                logger.debug("通过JWKS获取公钥成功，kid=%s", kid)
+
         if not public_key:
+            public_key = _get_platform_jwt_public_key()
+            if public_key:
+                logger.debug("使用静态公钥验证平台Token")
+
+        if not public_key:
+            logger.debug("无可用公钥验证平台Token")
             return None
 
         try:
@@ -139,17 +326,26 @@ class JWTManager:
             )
             return JWTManager._build_platform_payload(payload)
         except jwt.ExpiredSignatureError:
-            logger.debug("Platform RS256 token expired")
+            logger.debug("平台Token已过期")
             return None
         except jwt.InvalidTokenError as e:
-            logger.debug("Platform RS256 token invalid: %s", str(e))
+            logger.debug("平台Token无效: %s", str(e))
             return None
 
     @staticmethod
     def _build_platform_payload(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """从平台Token的payload构建本地用户信息
 
-        将平台角色映射为本地角色，统一返回格式。
+        改造要点：
+        1. 不再添加platform_前缀，直接使用sub作为platform_uid
+        2. 通过UserService自动注册/关联平台用户，获取IDA内部UUID
+        3. user_id使用IDA内部UUID，确保与知识库owner_id匹配
+        4. 保留platform_uid和platform_role用于追踪
+
+        角色提取逻辑：
+        - 优先读取roles字段（数组，OIDC标准），取第一个角色
+        - 回退到role字段（字符串，兼容旧格式）
+        - 都不存在时默认为employee
 
         Args:
             payload: 平台Token解码后的payload
@@ -157,22 +353,40 @@ class JWTManager:
         Returns:
             本地用户信息字典，或None（缺少sub字段时）
         """
-        platform_role = payload.get("role", "platform_user")
+        roles_list = payload.get("roles")
+        if isinstance(roles_list, list) and roles_list:
+            platform_role = roles_list[0]
+        else:
+            platform_role = payload.get("role", "employee")
+
         mapped_role = PLATFORM_ROLE_MAPPING.get(platform_role, "user")
 
         sub = payload.get("sub")
         if not sub:
-            logger.warning("Platform token missing 'sub' claim")
+            logger.warning("平台Token缺少sub字段")
             return None
 
-        return {
-            "user_id": f"platform_{sub}",
-            "role": mapped_role,
-            "type": "access",
-            "source": "platform_proxy",
-            "platform_sub": sub,
-            "platform_role": platform_role,
-        }
+        try:
+            from app.services.user_service import UserService
+            user = UserService.get_or_create_by_platform_uid(sub, mapped_role)
+            return {
+                "user_id": user.id,
+                "role": user.role,
+                "type": "access",
+                "source": "platform_proxy",
+                "platform_uid": sub,
+                "platform_role": platform_role,
+            }
+        except Exception as e:
+            logger.error("平台用户自动注册/关联失败: %s", str(e))
+            return {
+                "user_id": sub,
+                "role": mapped_role,
+                "type": "access",
+                "source": "platform_proxy",
+                "platform_uid": sub,
+                "platform_role": platform_role,
+            }
 
     @staticmethod
     def extract_token_from_header() -> Optional[str]:
@@ -234,10 +448,9 @@ class JWTManager:
             logger.warning("CSRF header signature invalid")
             return False
 
-        if token_part != csrf_header.split(".")[0] if "." in csrf_header else csrf_header:
-            if token_part != csrf_header:
-                logger.warning("CSRF token mismatch between cookie and header")
-                return False
+        if token_part != (csrf_header.split(".")[0] if "." in csrf_header else csrf_header):
+            logger.warning("CSRF token mismatch between cookie and header")
+            return False
 
         return True
 

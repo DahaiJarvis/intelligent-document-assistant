@@ -188,6 +188,14 @@ class Config:
     )
     # 平台Token受众标识，验证aud字段，确保Token是签发给本系统
     PLATFORM_JWT_AUDIENCE = os.environ.get("PLATFORM_JWT_AUDIENCE", "ida-service")
+    # 主平台JWKS Endpoint，用于动态获取公钥验证OIDC Token
+    # 优先使用JWKS动态获取公钥，PLATFORM_JWT_PUBLIC_KEY作为fallback
+    PLATFORM_JWKS_URI = os.environ.get(
+        "PLATFORM_JWKS_URI",
+        "http://localhost:8000/.well-known/jwks.json",
+    )
+    # JWKS缓存时间（秒），过期后重新从Endpoint拉取
+    PLATFORM_JWKS_CACHE_TTL = int(os.environ.get("PLATFORM_JWKS_CACHE_TTL", 3600))
 
 
 class DevelopmentConfig(Config):

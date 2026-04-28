@@ -81,18 +81,22 @@ class KnowledgeBaseService:
                 ).all()
                 dept_ids = [d.department_id for d in user_depts]
 
-                query = query.filter(
-                    or_(
-                        KnowledgeBase.owner_id == owner_id,
-                        KnowledgeBase.access_level == "company",
-                        KnowledgeBase.access_level == "department",
-                        KnowledgeBase.id.in_(
-                            db.session.query(KBPermission.knowledge_base_id).filter_by(
-                                user_id=owner_id
-                            )
-                        ),
+                conditions = [
+                    KnowledgeBase.owner_id == owner_id,
+                    KnowledgeBase.access_level == "company",
+                    KnowledgeBase.id.in_(
+                        db.session.query(KBPermission.knowledge_base_id).filter_by(
+                            user_id=owner_id
+                        )
+                    ),
+                ]
+                if dept_ids:
+                    conditions.append(
+                        KnowledgeBase.department_id.in_(dept_ids)
                     )
-                )
+                else:
+                    conditions.append(KnowledgeBase.access_level == "department")
+                query = query.filter(or_(*conditions))
             else:
                 query = query.filter(
                     or_(
@@ -167,17 +171,60 @@ class KnowledgeBaseService:
         return kb.to_dict()
 
     def delete_knowledge_base(self, kb_id: str) -> bool:
+        """删除知识库及其关联的所有资源
+
+        删除顺序：
+        1. 删除知识库权限记录
+        2. 删除关联文档的ChunkRegistry、向量索引、BM25索引
+        3. 删除关联文档的文件和数据库记录
+        4. 删除向量集合、BM25索引、知识图谱
+        5. 删除知识库本身
+        """
         kb = KnowledgeBase.query.get(kb_id)
         if kb is None:
             return False
 
         KBPermission.query.filter_by(knowledge_base_id=kb_id).delete()
 
-        self._retriever.delete_index(kb_id) if hasattr(self._retriever, 'delete_index') else None
+        from app.models.chunk_registry import ChunkRegistry
+        from app.core.vector_store import VectorStore
+        from app.core.bm25_index import BM25Index
+        from app.core.knowledge_graph import KnowledgeGraph
+
+        vector_store = VectorStore.get_instance()
+        bm25_index = BM25Index.get_instance()
+        kg = KnowledgeGraph.get_instance()
+
+        documents = Document.query.filter_by(knowledge_base_id=kb_id).all()
+        for doc in documents:
+            chunk_registries = ChunkRegistry.query.filter_by(document_id=doc.id).all()
+            for cr in chunk_registries:
+                if cr.vector_id:
+                    try:
+                        vector_store.delete_documents(kb_id, [cr.vector_id])
+                    except Exception as e:
+                        logger.warning("删除向量索引失败 doc=%s chunk=%s: %s", doc.id, cr.id, str(e))
+                db.session.delete(cr)
+
+            if doc.file_path and os.path.exists(doc.file_path):
+                try:
+                    os.remove(doc.file_path)
+                except OSError as e:
+                    logger.warning("删除文档文件失败 %s: %s", doc.file_path, str(e))
+
+            db.session.delete(doc)
+
+        try:
+            vector_store.delete_collection(kb_id)
+        except Exception as e:
+            logger.warning("删除向量集合失败 kb=%s: %s", kb_id, str(e))
+
+        bm25_index.delete_index(kb_id)
+        kg.delete_graph(kb_id)
 
         db.session.delete(kb)
         db.session.commit()
-        logger.info("Deleted knowledge base: %s", kb_id)
+        logger.info("Deleted knowledge base: %s (including %d documents)", kb_id, len(documents))
         return True
 
     def upload_document(
@@ -285,11 +332,39 @@ class KnowledgeBaseService:
         return doc.to_dict()
 
     def delete_document(self, doc_id: str) -> bool:
+        """删除文档及其关联的所有索引资源
+
+        删除顺序：
+        1. 删除ChunkRegistry记录及对应的向量索引
+        2. 删除文档文件
+        3. 更新知识库统计信息
+        4. 删除文档数据库记录
+        """
         doc = Document.query.get(doc_id)
         if doc is None:
             return False
 
-        kb = KnowledgeBase.query.get(doc.knowledge_base_id)
+        kb_id = doc.knowledge_base_id
+        kb = KnowledgeBase.query.get(kb_id)
+
+        from app.models.chunk_registry import ChunkRegistry
+        from app.core.vector_store import VectorStore
+
+        vector_store = VectorStore.get_instance()
+
+        chunk_registries = ChunkRegistry.query.filter_by(document_id=doc_id).all()
+        vector_ids_to_delete = []
+        for cr in chunk_registries:
+            if cr.vector_id:
+                vector_ids_to_delete.append(cr.vector_id)
+            db.session.delete(cr)
+
+        if vector_ids_to_delete:
+            try:
+                vector_store.delete_documents(kb_id, vector_ids_to_delete)
+            except Exception as e:
+                logger.warning("删除文档向量索引失败 doc=%s: %s", doc_id, str(e))
+
         if kb:
             kb.document_count = max(0, kb.document_count - 1)
             kb.total_chunks = max(0, kb.total_chunks - doc.chunk_count)
@@ -299,6 +374,7 @@ class KnowledgeBaseService:
 
         db.session.delete(doc)
         db.session.commit()
+        logger.info("Deleted document: %s (including %d chunks)", doc_id, len(chunk_registries))
         return True
 
     def reprocess_document(self, kb_id: str, doc_id: str) -> Dict:

@@ -17,6 +17,21 @@
       </div>
     </div>
 
+    <div class="docs-toolbar" v-if="docTreeData.length > 0">
+      <el-input
+        v-model="filterText"
+        placeholder="搜索文档名称..."
+        clearable
+        prefix-icon="Search"
+        class="filter-input"
+      />
+      <div class="toolbar-actions">
+        <el-button text size="small" @click="expandAll">全部展开</el-button>
+        <el-button text size="small" @click="collapseAll">全部折叠</el-button>
+        <span class="doc-stats">共 {{ totalDocCount }} 个文档</span>
+      </div>
+    </div>
+
     <div class="docs-content">
       <div v-if="loading" class="loading-state">
         <el-icon class="is-loading" :size="24"><Loading /></el-icon>
@@ -31,40 +46,120 @@
         ref="treeRef"
         v-else
         :data="docTreeData"
-        :props="{ children: 'children', label: 'label' }"
+        :props="treeProps"
         node-key="id"
-        default-expand-all
+        :default-expanded-keys="defaultExpandedKeys"
         :expand-on-click-node="false"
+        :filter-node-method="filterNode"
         show-checkbox
         :check-strictly="true"
         @check="handleTreeCheck"
+        @node-click="handleNodeClick"
+        @node-contextmenu="handleContextMenu"
+        highlight-current
         class="doc-tree"
+        :indent="20"
       >
         <template #default="{ node, data }">
-          <div class="doc-tree-node" :class="{ 'is-folder': data.is_folder }">
+          <div
+            class="doc-tree-node"
+            :class="{
+              'is-folder': data.is_folder,
+              'is-file': !data.is_folder,
+              [`status-${data.status}`]: !data.is_folder && data.status,
+            }"
+          >
             <div class="node-left">
-              <el-icon v-if="data.is_folder" class="folder-icon"><Folder /></el-icon>
-              <el-icon v-else class="file-icon"><Document /></el-icon>
+              <el-icon v-if="data.is_folder" class="node-icon folder-icon" :class="{ 'is-expanded': node.expanded }">
+                <Folder />
+              </el-icon>
+              <el-icon v-else class="node-icon" :class="fileIconClass(data.file_type)">
+                <component :is="fileIconComponent(data.file_type)" />
+              </el-icon>
               <span class="node-label" :title="data.label">{{ data.short_name || data.label }}</span>
+              <el-tag v-if="data.is_folder" size="small" type="info" class="folder-count">
+                {{ countFolderDocs(data) }}
+              </el-tag>
             </div>
             <div v-if="!data.is_folder" class="node-right">
               <el-tag
                 :type="statusTagType(data.status)"
                 size="small"
                 class="status-tag"
+                effect="light"
               >
                 {{ statusLabel(data.status) }}
               </el-tag>
+              <span class="node-meta">{{ formatFileSize(data.file_size) }}</span>
               <span class="node-meta">{{ data.chunk_count || 0 }} 切片</span>
               <span class="node-meta">{{ formatTime(data.created_at) }}</span>
-              <el-button text size="small" type="primary" @click.stop="viewChunks(data)">切片详情</el-button>
-              <el-button text size="small" type="warning" @click.stop="reprocessDoc(data)">处理</el-button>
-              <el-button text size="small" type="danger" @click.stop="deleteDoc(data)">删除</el-button>
+              <div class="node-actions">
+                <el-tooltip content="切片详情" placement="top" :show-after="500">
+                  <el-button text size="small" type="primary" @click.stop="viewChunks(data)">
+                    <el-icon><View /></el-icon>
+                  </el-button>
+                </el-tooltip>
+                <el-tooltip content="重新处理" placement="top" :show-after="500">
+                  <el-button text size="small" type="warning" @click.stop="reprocessDoc(data)">
+                    <el-icon><RefreshRight /></el-icon>
+                  </el-button>
+                </el-tooltip>
+                <el-tooltip content="删除" placement="top" :show-after="500">
+                  <el-button text size="small" type="danger" @click.stop="deleteDoc(data)">
+                    <el-icon><Delete /></el-icon>
+                  </el-button>
+                </el-tooltip>
+              </div>
+            </div>
+            <div v-else class="node-right folder-right">
+              <span class="node-meta">{{ formatTime(data.created_at) }}</span>
+              <div class="node-actions">
+                <el-tooltip content="删除文件夹" placement="top" :show-after="500">
+                  <el-button text size="small" type="danger" @click.stop="deleteFolder(data)">
+                    <el-icon><Delete /></el-icon>
+                  </el-button>
+                </el-tooltip>
+              </div>
             </div>
           </div>
         </template>
       </el-tree>
     </div>
+
+    <teleport to="body">
+      <div
+        v-if="contextMenu.visible"
+        class="context-menu"
+        :style="{ left: contextMenu.x + 'px', top: contextMenu.y + 'px' }"
+        @click="contextMenu.visible = false"
+      >
+        <template v-if="contextMenu.data?.is_folder">
+          <div class="context-menu-item" @click="expandFolder(contextMenu.data)">
+            <el-icon><FolderOpened /></el-icon>
+            <span>展开文件夹</span>
+          </div>
+          <div class="context-menu-item danger" @click="deleteFolder(contextMenu.data)">
+            <el-icon><Delete /></el-icon>
+            <span>删除文件夹</span>
+          </div>
+        </template>
+        <template v-else-if="contextMenu.data">
+          <div class="context-menu-item" @click="viewChunks(contextMenu.data)">
+            <el-icon><View /></el-icon>
+            <span>查看切片</span>
+          </div>
+          <div class="context-menu-item" @click="reprocessDoc(contextMenu.data)">
+            <el-icon><RefreshRight /></el-icon>
+            <span>重新处理</span>
+          </div>
+          <div class="context-menu-divider"></div>
+          <div class="context-menu-item danger" @click="deleteDoc(contextMenu.data)">
+            <el-icon><Delete /></el-icon>
+            <span>删除文档</span>
+          </div>
+        </template>
+      </div>
+    </teleport>
 
     <el-dialog v-model="showUploadDialog" title="上传文档" width="520px" @close="resetUpload">
       <el-radio-group v-model="uploadMode" style="margin-bottom: 16px">
@@ -136,11 +231,14 @@
 </template>
 
 <script setup>
-import { ref, onMounted } from 'vue'
+import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { kbApi } from '../api'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { ArrowLeft, Folder, Document, Close, UploadFilled, Loading } from '@element-plus/icons-vue'
+import {
+  ArrowLeft, Folder, FolderOpened, Document, Close, UploadFilled, Loading,
+  View, Delete, RefreshRight, Search,
+} from '@element-plus/icons-vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -153,6 +251,7 @@ const rebuilding = ref(false)
 const selectedDocIds = ref([])
 const batchDeleting = ref(false)
 const treeRef = ref(null)
+const filterText = ref('')
 
 const showUploadDialog = ref(false)
 const uploading = ref(false)
@@ -170,10 +269,70 @@ const chunksTotal = ref(0)
 const chunksPage = ref(1)
 const chunksPerPage = 20
 
+const contextMenu = ref({
+  visible: false,
+  x: 0,
+  y: 0,
+  data: null,
+})
+
+const treeProps = {
+  children: 'children',
+  label: 'label',
+  isLeaf: (data) => !data.is_folder,
+}
+
+const defaultExpandedKeys = computed(() => {
+  const keys = []
+  function collectFolderKeys(nodes) {
+    for (const node of nodes) {
+      if (node.is_folder) {
+        keys.push(node.id)
+        if (node.children) collectFolderKeys(node.children)
+      }
+    }
+  }
+  collectFolderKeys(docTreeData.value)
+  return keys.slice(0, 3)
+})
+
+const totalDocCount = computed(() => {
+  let count = 0
+  function countDocs(nodes) {
+    for (const node of nodes) {
+      if (!node.is_folder) count++
+      if (node.children) countDocs(node.children)
+    }
+  }
+  countDocs(docTreeData.value)
+  return count
+})
+
+watch(filterText, (val) => {
+  treeRef.value?.filter(val)
+})
+
 onMounted(async () => {
   await loadKbInfo()
   await loadDocs()
+  document.addEventListener('click', hideContextMenu)
+  document.addEventListener('contextmenu', hideContextMenuOnOthers)
 })
+
+onBeforeUnmount(() => {
+  document.removeEventListener('click', hideContextMenu)
+  document.removeEventListener('contextmenu', hideContextMenuOnOthers)
+})
+
+function hideContextMenu() {
+  contextMenu.value.visible = false
+}
+
+function hideContextMenuOnOthers(e) {
+  if (contextMenu.value.visible) {
+    contextMenu.value.visible = false
+  }
+}
 
 async function loadKbInfo() {
   try {
@@ -199,6 +358,79 @@ async function loadDocs() {
   }
 }
 
+function filterNode(value, data) {
+  if (!value) return true
+  const keyword = value.toLowerCase()
+  if (data.label?.toLowerCase().includes(keyword)) return true
+  if (data.short_name?.toLowerCase().includes(keyword)) return true
+  return false
+}
+
+function expandAll() {
+  const tree = treeRef.value
+  if (!tree) return
+  const nodes = tree.store._getAllNodes()
+  nodes.forEach(node => { node.expanded = true })
+}
+
+function collapseAll() {
+  const tree = treeRef.value
+  if (!tree) return
+  const nodes = tree.store._getAllNodes()
+  nodes.forEach(node => { node.expanded = false })
+}
+
+function handleNodeClick(data) {
+  if (!data.is_folder) {
+    treeRef.value?.setCurrentKey(data.id)
+  }
+}
+
+function handleContextMenu(event, data) {
+  event.preventDefault()
+  contextMenu.value = {
+    visible: true,
+    x: event.clientX,
+    y: event.clientY,
+    data,
+  }
+}
+
+function expandFolder(data) {
+  const tree = treeRef.value
+  if (!tree) return
+  const node = tree.getNode(data.id)
+  if (node) node.expanded = true
+}
+
+function countFolderDocs(data) {
+  if (!data.children) return 0
+  let count = 0
+  function walk(nodes) {
+    for (const n of nodes) {
+      if (!n.is_folder) count++
+      if (n.children) walk(n.children)
+    }
+  }
+  walk(data.children)
+  return count
+}
+
+function fileIconClass(fileType) {
+  const typeMap = {
+    pdf: 'file-pdf',
+    docx: 'file-word', doc: 'file-word',
+    xlsx: 'file-excel', xls: 'file-excel',
+    pptx: 'file-ppt', ppt: 'file-ppt',
+    txt: 'file-text', md: 'file-text', csv: 'file-text',
+  }
+  return typeMap[fileType] || 'file-default'
+}
+
+function fileIconComponent() {
+  return Document
+}
+
 function statusTagType(status) {
   const map = { completed: 'success', processing: 'warning', pending: 'info', failed: 'danger' }
   return map[status] || 'info'
@@ -207,6 +439,13 @@ function statusTagType(status) {
 function statusLabel(status) {
   const map = { completed: '已完成', processing: '处理中', pending: '待处理', failed: '失败' }
   return map[status] || status
+}
+
+function formatFileSize(bytes) {
+  if (!bytes || bytes <= 0) return ''
+  if (bytes < 1024) return bytes + ' B'
+  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB'
+  return (bytes / (1024 * 1024)).toFixed(1) + ' MB'
 }
 
 function formatTime(isoStr) {
@@ -222,6 +461,38 @@ async function deleteDoc(data) {
     await kbApi.deleteDocument(kbId, data.id)
     ElMessage.success('删除成功')
     await loadDocs()
+  } catch (e) {
+    if (e !== 'cancel') {
+      ElMessage.error('删除失败: ' + (e.message || ''))
+    }
+  }
+}
+
+async function deleteFolder(data) {
+  const docIds = []
+  function collectIds(nodes) {
+    for (const n of nodes) {
+      if (!n.is_folder) docIds.push(n.id)
+      if (n.children) collectIds(n.children)
+    }
+  }
+  collectIds(data.children || [])
+  if (docIds.length === 0) {
+    ElMessage.info('该文件夹下没有文档')
+    return
+  }
+  try {
+    await ElMessageBox.confirm(
+      `将删除文件夹"${data.label}"下的所有 ${docIds.length} 个文档，是否继续？`,
+      '删除文件夹',
+      { type: 'warning' }
+    )
+    const res = await kbApi.batchDeleteDocuments(kbId, docIds)
+    if (res.code === 200) {
+      const d = res.data
+      ElMessage.success(`删除完成：成功${d.success_count}个${d.fail_count > 0 ? '，失败' + d.fail_count + '个' : ''}`)
+      await loadDocs()
+    }
   } catch (e) {
     if (e !== 'cancel') {
       ElMessage.error('删除失败: ' + (e.message || ''))
@@ -413,7 +684,7 @@ async function handleUpload() {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  margin-bottom: 20px;
+  margin-bottom: 16px;
   flex-shrink: 0;
 }
 
@@ -433,6 +704,30 @@ async function handleUpload() {
 .header-right {
   display: flex;
   gap: 8px;
+}
+
+.docs-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 12px;
+  flex-shrink: 0;
+}
+
+.filter-input {
+  width: 280px;
+}
+
+.toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.doc-stats {
+  font-size: 13px;
+  color: #6b7280;
+  margin-left: 8px;
 }
 
 .docs-content {
@@ -461,6 +756,26 @@ async function handleUpload() {
   width: 100%;
 }
 
+.doc-tree :deep(.el-tree-node__content) {
+  height: auto;
+  min-height: 36px;
+  padding: 2px 0;
+  border-radius: 4px;
+  transition: background-color 0.2s ease;
+}
+
+.doc-tree :deep(.el-tree-node__content:hover) {
+  background-color: #f5f7fa;
+}
+
+.doc-tree :deep(.el-tree-node.is-current > .el-tree-node__content) {
+  background-color: #ecf5ff;
+}
+
+.doc-tree :deep(.el-tree-node__expand-icon) {
+  transition: transform 0.25s ease-in-out;
+}
+
 .doc-tree-node {
   display: flex;
   align-items: center;
@@ -474,6 +789,10 @@ async function handleUpload() {
   font-weight: 500;
 }
 
+.doc-tree-node.is-file {
+  font-weight: 400;
+}
+
 .node-left {
   display: flex;
   align-items: center;
@@ -482,21 +801,42 @@ async function handleUpload() {
   flex-shrink: 1;
 }
 
-.folder-icon {
-  color: #e6a23c;
+.node-icon {
   flex-shrink: 0;
+  font-size: 16px;
+  transition: color 0.2s ease, transform 0.25s ease;
 }
 
-.file-icon {
-  color: #409eff;
-  flex-shrink: 0;
+.folder-icon {
+  color: #e6a23c;
 }
+
+.folder-icon.is-expanded {
+  color: #f5a623;
+  transform: rotate(0deg);
+}
+
+.file-pdf { color: #f56c6c; }
+.file-word { color: #409eff; }
+.file-excel { color: #67c23a; }
+.file-ppt { color: #e6a23c; }
+.file-text { color: #909399; }
+.file-default { color: #409eff; }
 
 .node-label {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 280px;
+  max-width: 320px;
+  font-size: 14px;
+}
+
+.folder-count {
+  margin-left: 4px;
+  font-size: 11px;
+  padding: 0 4px;
+  height: 18px;
+  line-height: 18px;
 }
 
 .node-right {
@@ -504,6 +844,22 @@ async function handleUpload() {
   align-items: center;
   gap: 8px;
   flex-shrink: 0;
+  opacity: 0;
+  transition: opacity 0.2s ease;
+}
+
+.doc-tree-node:hover .node-right,
+.doc-tree-node.is-folder .folder-right {
+  opacity: 1;
+}
+
+.folder-right {
+  opacity: 0;
+  transition: opacity 0.2s ease;
+}
+
+.doc-tree-node:hover .folder-right {
+  opacity: 1;
 }
 
 .status-tag {
@@ -515,6 +871,52 @@ async function handleUpload() {
   font-size: 12px;
   color: #9ca3af;
   white-space: nowrap;
+}
+
+.node-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.context-menu {
+  position: fixed;
+  z-index: 9999;
+  background: #fff;
+  border: 1px solid #e5e7eb;
+  border-radius: 6px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.12);
+  padding: 4px 0;
+  min-width: 160px;
+}
+
+.context-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  font-size: 13px;
+  color: #374151;
+  cursor: pointer;
+  transition: background-color 0.15s ease;
+}
+
+.context-menu-item:hover {
+  background-color: #f5f7fa;
+}
+
+.context-menu-item.danger {
+  color: #f56c6c;
+}
+
+.context-menu-item.danger:hover {
+  background-color: #fef0f0;
+}
+
+.context-menu-divider {
+  height: 1px;
+  background: #e5e7eb;
+  margin: 4px 0;
 }
 
 .upload-file-list {
@@ -562,6 +964,11 @@ async function handleUpload() {
   border: 1px solid #e5e7eb;
   border-radius: 6px;
   padding: 10px 12px;
+  transition: border-color 0.2s ease;
+}
+
+.chunk-item:hover {
+  border-color: #c0c4cc;
 }
 
 .chunk-header {
@@ -594,5 +1001,13 @@ async function handleUpload() {
   background: #f9fafb;
   padding: 8px;
   border-radius: 4px;
+}
+
+.doc-tree-node.status-failed .node-label {
+  color: #f56c6c;
+}
+
+.doc-tree-node.status-processing .node-label {
+  color: #e6a23c;
 }
 </style>

@@ -19,6 +19,7 @@ class User(db.Model):
     - email: 邮箱，唯一索引
     - password_hash: bcrypt加密的密码哈希
     - role: 角色（super_admin/admin/user），用于RBAC权限判断
+    - platform_uid: 主平台用户标识（如飞书uid），用于统一身份源关联
     - is_active: 账户是否激活
     - login_attempts: 连续登录失败次数，用于账户锁定
     - locked_until: 账户锁定截止时间
@@ -31,6 +32,7 @@ class User(db.Model):
     email = db.Column(db.String(120), unique=True, nullable=True, index=True)
     password_hash = db.Column(db.String(128), nullable=False)
     role = db.Column(db.String(20), nullable=False, default="user")
+    platform_uid = db.Column(db.String(64), unique=True, nullable=True, index=True)
     is_active = db.Column(db.Boolean, default=True)
     login_attempts = db.Column(db.Integer, default=0)
     locked_until = db.Column(db.DateTime, nullable=True)
@@ -56,6 +58,7 @@ class User(db.Model):
             "username": self.username,
             "email": self.email,
             "role": self.role,
+            "platform_uid": self.platform_uid,
             "is_active": self.is_active,
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
