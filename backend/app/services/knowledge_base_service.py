@@ -75,45 +75,58 @@ class KnowledgeBaseService:
         if user_role == "super_admin":
             pass
         elif user_role == "admin":
-            user_depts = db.session.query(department_members).filter_by(
-                user_id=owner_id
-            ).all()
-            dept_ids = [d.department_id for d in user_depts]
+            if owner_id:
+                user_depts = db.session.query(department_members).filter_by(
+                    user_id=owner_id
+                ).all()
+                dept_ids = [d.department_id for d in user_depts]
 
-            query = query.filter(
-                or_(
+                query = query.filter(
+                    or_(
+                        KnowledgeBase.owner_id == owner_id,
+                        KnowledgeBase.access_level == "company",
+                        KnowledgeBase.access_level == "department",
+                        KnowledgeBase.id.in_(
+                            db.session.query(KBPermission.knowledge_base_id).filter_by(
+                                user_id=owner_id
+                            )
+                        ),
+                    )
+                )
+            else:
+                query = query.filter(
+                    or_(
+                        KnowledgeBase.access_level == "company",
+                        KnowledgeBase.access_level == "department",
+                    )
+                )
+        else:
+            if owner_id:
+                user_depts = db.session.query(department_members).filter_by(
+                    user_id=owner_id
+                ).all()
+                dept_ids = [d.department_id for d in user_depts]
+
+                conditions = [
                     KnowledgeBase.owner_id == owner_id,
                     KnowledgeBase.access_level == "company",
-                    KnowledgeBase.access_level == "department",
+                ]
+                if dept_ids:
+                    conditions.append(
+                        KnowledgeBase.department_id.in_(dept_ids)
+                    )
+                conditions.append(
                     KnowledgeBase.id.in_(
                         db.session.query(KBPermission.knowledge_base_id).filter_by(
                             user_id=owner_id
                         )
-                    ),
-                )
-            )
-        else:
-            user_depts = db.session.query(department_members).filter_by(
-                user_id=owner_id
-            ).all()
-            dept_ids = [d.department_id for d in user_depts]
-
-            conditions = [
-                KnowledgeBase.owner_id == owner_id,
-                KnowledgeBase.access_level == "company",
-            ]
-            if dept_ids:
-                conditions.append(
-                    KnowledgeBase.department_id.in_(dept_ids)
-                )
-            conditions.append(
-                KnowledgeBase.id.in_(
-                    db.session.query(KBPermission.knowledge_base_id).filter_by(
-                        user_id=owner_id
                     )
                 )
-            )
-            query = query.filter(or_(*conditions))
+                query = query.filter(or_(*conditions))
+            else:
+                query = query.filter(
+                    KnowledgeBase.access_level == "company"
+                )
 
         query = query.order_by(desc(KnowledgeBase.updated_at))
         pagination = query.paginate(page=page, per_page=per_page, error_out=False)
@@ -125,7 +138,7 @@ class KnowledgeBaseService:
                 knowledge_base_id=kb.id, user_id=owner_id
             ).first() if owner_id else None
             kb_dict["user_permission"] = perm.permission if perm else (
-                "admin" if kb.owner_id == owner_id or user_role == "super_admin" else "viewer"
+                "admin" if kb.owner_id == owner_id or user_role in ("super_admin", "admin") else "viewer"
             )
             result_kbs.append(kb_dict)
 
@@ -418,6 +431,144 @@ class KnowledgeBaseService:
         result = rebuild_index_task.delay(kb_id)
         logger.info("Index rebuild task submitted for kb_%s (task_id=%s)", kb_id, result.id)
         return {"status": "processing", "task_id": result.id, "knowledge_base_id": kb_id}
+
+    def upload_document_from_path(
+        self, kb_id: str, file_path: str, user_id: str = "mcp_system"
+    ) -> Optional[Dict]:
+        """从文件路径上传文档到知识库（MCP Server专用）
+
+        与upload_document不同，此方法直接接收文件路径而非Flask FileStorage对象，
+        适用于MCP Server等非HTTP场景的文档上传。
+
+        Args:
+            kb_id: 知识库ID
+            file_path: 文档文件路径
+            user_id: 上传用户ID
+
+        Returns:
+            上传结果字典，失败返回None
+        """
+        kb = KnowledgeBase.query.get(kb_id)
+        if kb is None:
+            return None
+
+        if not os.path.exists(file_path):
+            logger.error("upload_document_from_path: file not found: %s", file_path)
+            return None
+
+        original_filename = os.path.basename(file_path)
+        file_ext = original_filename.rsplit(".", 1)[-1].lower() if "." in original_filename else "txt"
+
+        if not is_allowed_file(original_filename, current_app.config["ALLOWED_EXTENSIONS"]):
+            logger.warning(
+                "upload_document_from_path: unsupported file type: %s",
+                original_filename,
+            )
+            return None
+
+        safe_name = sanitize_filename(original_filename)
+        stored_filename = f"{uuid.uuid4().hex}.{file_ext}"
+
+        upload_dir = current_app.config["UPLOAD_DIR"]
+        os.makedirs(upload_dir, exist_ok=True)
+        dest_path = os.path.join(upload_dir, stored_filename)
+
+        import shutil
+        shutil.copy2(file_path, dest_path)
+
+        new_content_hash = generate_hash(dest_path)
+
+        existing_doc = Document.query.filter_by(
+            knowledge_base_id=kb_id,
+            original_filename=original_filename,
+        ).first()
+
+        if existing_doc:
+            if existing_doc.content_hash == new_content_hash:
+                if os.path.exists(dest_path):
+                    os.remove(dest_path)
+                return {
+                    "id": existing_doc.id,
+                    "status": "duplicate",
+                    "message": f"文档 '{original_filename}' 已存在且内容未变化",
+                    "original_filename": original_filename,
+                }
+
+            if existing_doc.file_path and os.path.exists(existing_doc.file_path):
+                os.remove(existing_doc.file_path)
+
+            existing_doc.file_path = dest_path
+            existing_doc.filename = stored_filename
+            existing_doc.file_size = os.path.getsize(dest_path)
+            existing_doc.content_hash = new_content_hash
+            existing_doc.status = "processing"
+            existing_doc.error_message = None
+            existing_doc.index_version += 1
+
+            try:
+                from app.core.incremental_index_updater import IncrementalIndexUpdater
+                updater = IncrementalIndexUpdater.get_instance()
+                stats = updater.update_document_index(
+                    knowledge_base_id=kb_id,
+                    document_id=existing_doc.id,
+                    file_path=dest_path,
+                    file_type=file_ext,
+                    metadata={
+                        "document_id": existing_doc.id,
+                        "knowledge_base_id": kb_id,
+                        "filename": original_filename,
+                    },
+                )
+                existing_doc.status = "completed"
+                from app.models.chunk import ChunkRegistry
+                existing_doc.chunk_count = ChunkRegistry.query.filter_by(
+                    document_id=existing_doc.id
+                ).count()
+                kb.total_chunks = (
+                    max(0, kb.total_chunks - existing_doc.chunk_count)
+                    + existing_doc.chunk_count
+                )
+                db.session.commit()
+                logger.info(
+                    "MCP document incrementally updated: %s", original_filename
+                )
+            except Exception as e:
+                existing_doc.status = "failed"
+                existing_doc.error_message = str(e)
+                db.session.commit()
+                logger.error(
+                    "MCP document update failed: %s - %s", original_filename, str(e)
+                )
+
+            return existing_doc.to_dict()
+
+        doc = Document(
+            knowledge_base_id=kb_id,
+            filename=stored_filename,
+            original_filename=original_filename,
+            file_type=file_ext,
+            file_size=os.path.getsize(dest_path),
+            file_path=dest_path,
+            content_hash=new_content_hash,
+            status="processing",
+        )
+        db.session.add(doc)
+        db.session.commit()
+
+        from app.tasks import process_document
+        process_document.delay(
+            document_id=doc.id,
+            knowledge_base_id=kb_id,
+            file_path=dest_path,
+            file_type=file_ext,
+            original_filename=original_filename,
+            chunk_strategy=kb.chunk_strategy,
+            chunk_size=kb.chunk_size,
+            chunk_overlap=kb.chunk_overlap,
+        )
+        logger.info("MCP document submitted for processing: %s", original_filename)
+
+        return doc.to_dict()
 
     def admin_list_knowledge_bases(
         self,

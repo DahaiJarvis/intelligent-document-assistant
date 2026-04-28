@@ -1,3 +1,4 @@
+import os
 import jwt
 from datetime import datetime, timedelta, timezone
 from functools import wraps
@@ -9,16 +10,47 @@ from app.security.csrf import CSRFProtector
 from app.utils.logger import logger
 
 
+def _get_platform_jwt_public_key() -> str:
+    """延迟获取平台JWT RSA公钥
+
+    优先从Flask应用配置读取（Config类已加载），
+    回退到环境变量（支持dotenv动态加载）。
+    避免模块导入时环境变量尚未加载的问题。
+    """
+    try:
+        from flask import current_app
+        key = current_app.config.get("PLATFORM_JWT_PUBLIC_KEY", "")
+        if key:
+            return key
+    except RuntimeError:
+        pass
+    return os.environ.get("PLATFORM_JWT_PUBLIC_KEY", "")
+
+
+PLATFORM_JWT_ISSUER = os.environ.get("PLATFORM_JWT_ISSUER", "multi-agent-platform")
+"""平台JWT签发者标识，验证Token的iss字段，防止Token跨系统滥用"""
+
+PLATFORM_JWT_AUDIENCE = os.environ.get("PLATFORM_JWT_AUDIENCE", "ida-service")
+"""平台JWT受众标识，验证Token的aud字段，确保Token是签发给本系统的"""
+
+PLATFORM_ROLE_MAPPING = {
+    "platform_admin": "super_admin",
+    "platform_user": "user",
+    "platform_viewer": "viewer",
+}
+
+
 class JWTManager:
     """
     JWT令牌管理器 - 处理令牌的生成、验证和刷新
 
     安全设计要点：
-    1. Access Token短有效期（默认1小时），降低泄露风险
-    2. Refresh Token长有效期（默认7天），用于无感刷新
-    3. 令牌中包含用户ID和角色信息，避免每次查库
-    4. 支持从HttpOnly Cookie和Authorization头两种方式提取Token
-    5. 写操作需验证CSRF Token（双重提交Cookie模式）
+    1. 全部使用RS256非对称密钥算法，私钥签发、公钥验证
+    2. Access Token短有效期（默认1小时），降低泄露风险
+    3. Refresh Token长有效期（默认7天），用于无感刷新
+    4. 令牌中包含用户ID和角色信息，避免每次查库
+    5. 支持从HttpOnly Cookie和Authorization头两种方式提取Token
+    6. 写操作需验证CSRF Token（双重提交Cookie模式）
     """
 
     @staticmethod
@@ -31,7 +63,7 @@ class JWTManager:
             "exp": now + timedelta(seconds=current_app.config["JWT_ACCESS_TOKEN_EXPIRES"]),
             "iat": now,
         }
-        return jwt.encode(payload, current_app.config["JWT_SECRET_KEY"], algorithm="HS256")
+        return jwt.encode(payload, current_app.config["JWT_PRIVATE_KEY"], algorithm="RS256")
 
     @staticmethod
     def generate_refresh_token(user_id: str) -> str:
@@ -42,7 +74,7 @@ class JWTManager:
             "exp": now + timedelta(seconds=current_app.config["JWT_REFRESH_TOKEN_EXPIRES"]),
             "iat": now,
         }
-        return jwt.encode(payload, current_app.config["JWT_SECRET_KEY"], algorithm="HS256")
+        return jwt.encode(payload, current_app.config["JWT_PRIVATE_KEY"], algorithm="RS256")
 
     @staticmethod
     def generate_token_pair(user_id: str, role: str = "user") -> Dict[str, str]:
@@ -53,20 +85,94 @@ class JWTManager:
 
     @staticmethod
     def verify_token(token: str, token_type: str = "access") -> Optional[Dict[str, Any]]:
+        """验证JWT Token - 先尝试本地验证，再尝试平台Token验证"""
+        payload = JWTManager._verify_local_jwt(token, token_type)
+        if payload:
+            return payload
+
+        payload = JWTManager._verify_platform_jwt(token)
+        if payload:
+            return payload
+
+        return None
+
+    @staticmethod
+    def _verify_local_jwt(token: str, token_type: str = "access") -> Optional[Dict[str, Any]]:
+        """本地JWT验证（RS256算法）
+
+        使用RSA公钥验证本地签发的Token签名。
+        """
         try:
             payload = jwt.decode(
-                token, current_app.config["JWT_SECRET_KEY"], algorithms=["HS256"]
+                token, current_app.config["JWT_PUBLIC_KEY"], algorithms=["RS256"]
             )
             if payload.get("type") != token_type:
                 logger.warning("Token type mismatch: expected %s, got %s", token_type, payload.get("type"))
                 return None
             return payload
         except jwt.ExpiredSignatureError:
-            logger.debug("Token expired")
+            logger.debug("Local token expired")
             return None
         except jwt.InvalidTokenError as e:
-            logger.warning("Invalid token: %s", str(e))
+            logger.debug("Local token invalid: %s", str(e))
             return None
+
+    @staticmethod
+    def _verify_platform_jwt(token: str) -> Optional[Dict[str, Any]]:
+        """平台映射Token验证（RS256算法）
+
+        主平台使用RSA私钥签发Token，本系统使用RSA公钥验证。
+        验证aud(受众)和iss(签发者)，防止Token滥用。
+        将平台角色映射为本地角色。
+        """
+        public_key = _get_platform_jwt_public_key()
+        if not public_key:
+            return None
+
+        try:
+            payload = jwt.decode(
+                token,
+                public_key,
+                algorithms=["RS256"],
+                audience=PLATFORM_JWT_AUDIENCE,
+                issuer=PLATFORM_JWT_ISSUER,
+            )
+            return JWTManager._build_platform_payload(payload)
+        except jwt.ExpiredSignatureError:
+            logger.debug("Platform RS256 token expired")
+            return None
+        except jwt.InvalidTokenError as e:
+            logger.debug("Platform RS256 token invalid: %s", str(e))
+            return None
+
+    @staticmethod
+    def _build_platform_payload(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """从平台Token的payload构建本地用户信息
+
+        将平台角色映射为本地角色，统一返回格式。
+
+        Args:
+            payload: 平台Token解码后的payload
+
+        Returns:
+            本地用户信息字典，或None（缺少sub字段时）
+        """
+        platform_role = payload.get("role", "platform_user")
+        mapped_role = PLATFORM_ROLE_MAPPING.get(platform_role, "user")
+
+        sub = payload.get("sub")
+        if not sub:
+            logger.warning("Platform token missing 'sub' claim")
+            return None
+
+        return {
+            "user_id": f"platform_{sub}",
+            "role": mapped_role,
+            "type": "access",
+            "source": "platform_proxy",
+            "platform_sub": sub,
+            "platform_role": platform_role,
+        }
 
     @staticmethod
     def extract_token_from_header() -> Optional[str]:

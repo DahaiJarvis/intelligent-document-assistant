@@ -1,10 +1,20 @@
+import os
+
 from flask import Flask
 from flask_cors import CORS
 from app.config import config_map
 from app.extensions import db, limiter, celery, init_celery
 
 
-def create_app(config_name="development"):
+def create_app(config_name=None):
+    """创建Flask应用实例
+
+    Args:
+        config_name: 配置名称，可选值：development/production/testing
+            若为None，从FLASK_ENV环境变量读取，未设置时默认development
+    """
+    if config_name is None:
+        config_name = os.environ.get("FLASK_ENV", "development")
     app = Flask(__name__)
     app.config.from_object(config_map[config_name])
 

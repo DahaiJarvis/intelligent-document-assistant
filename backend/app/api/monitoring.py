@@ -1,3 +1,4 @@
+import os
 import platform
 import time
 from datetime import datetime, timedelta, timezone
@@ -23,11 +24,78 @@ monitoring_bp = Blueprint("monitoring", __name__, url_prefix="/api/monitoring")
 
 @monitoring_bp.route("/health", methods=["GET"])
 def health_check():
+    """增强型健康检查端点
+
+    检查数据库、向量存储、LLM客户端三个核心依赖的连通性，
+    任一依赖不可用则整体状态为degraded。
+    """
+    checks = {
+        "database": "unhealthy",
+        "vector_store": "unhealthy",
+        "llm_client": "unhealthy",
+    }
+
+    try:
+        db.session.execute(db.text("SELECT 1"))
+        checks["database"] = "healthy"
+    except Exception as e:
+        logger.warning("Health check: database unhealthy - %s", str(e))
+
+    try:
+        from app.core.deep_fusion_retriever import DeepFusionRetriever
+        retriever = DeepFusionRetriever.get_instance()
+        if retriever is not None:
+            checks["vector_store"] = "healthy"
+    except Exception as e:
+        logger.warning("Health check: vector_store unhealthy - %s", str(e))
+
+    try:
+        llm = LLMClient.get_instance()
+        if llm is not None:
+            checks["llm_client"] = "healthy"
+    except Exception as e:
+        logger.warning("Health check: llm_client unhealthy - %s", str(e))
+
+    all_healthy = all(v == "healthy" for v in checks.values())
+    status = "healthy" if all_healthy else "degraded"
+
     return jsonify({
         "code": 200,
         "data": {
-            "status": "healthy",
+            "status": status,
+            "service": "intelligent-document-assistant",
+            "version": os.environ.get("APP_VERSION", "1.0.0"),
+            "checks": checks,
             "timestamp": datetime.now(timezone.utc).isoformat(),
+        },
+    })
+
+
+@monitoring_bp.route("/compatibility", methods=["GET"])
+def compatibility_check():
+    """兼容性检查端点
+
+    供主平台探测本系统支持的API版本、认证方式、MCP工具清单等，
+    用于平台侧自动适配和版本兼容性判断。
+    """
+    try:
+        from app.mcp_server.tools import get_tool_manifest
+        mcp_tools = get_tool_manifest()
+    except ImportError:
+        mcp_tools = []
+    except Exception as e:
+        logger.warning("Failed to get MCP tool manifest: %s", str(e))
+        mcp_tools = []
+
+    return jsonify({
+        "code": 200,
+        "data": {
+            "service": "intelligent-document-assistant",
+            "api_versions": ["v1"],
+            "min_platform_version": "1.0.0",
+            "mcp_tools": mcp_tools,
+            "auth_methods": ["RS256-local", "RS256-platform"],
+            "breaking_changes": [],
         },
     })
 

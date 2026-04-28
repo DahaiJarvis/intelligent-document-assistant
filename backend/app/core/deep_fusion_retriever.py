@@ -37,7 +37,7 @@ class DeepFusionRetriever(SingletonService):
         self._embedding_manager = EmbeddingManager.get_instance()
         self._query_rewriter = QueryRewriter.get_instance()
         self._result_reranker = ResultReranker.get_instance()
-        self._cache = LRUCache(capacity=256, ttl=120)
+        self._cache = LRUCache(capacity=1024, ttl=180)
         self._rrf_k = 60
         self._enable_rewrite = True
         self._enable_rerank = True

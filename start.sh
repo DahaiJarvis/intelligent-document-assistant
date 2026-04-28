@@ -15,9 +15,11 @@ FRONTEND_DIR="${SCRIPT_DIR}/frontend"
 
 BACKEND_PORT=5000
 FRONTEND_PORT=5173
+MCP_PORT=${MCP_PORT:-9010}
 
 BACKEND_PID_FILE="${SCRIPT_DIR}/.backend.pid"
 FRONTEND_PID_FILE="${SCRIPT_DIR}/.frontend.pid"
+MCP_PID_FILE="${SCRIPT_DIR}/.mcp.pid"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -93,14 +95,16 @@ start_backend() {
         python_cmd=".venv/bin/python"
     fi
 
-    nohup ${python_cmd} run.py > "${SCRIPT_DIR}/backend.log" 2>&1 &
+    local run_mode="${2:-api}"
+
+    nohup ${python_cmd} run.py "${run_mode}" > "${SCRIPT_DIR}/backend.log" 2>&1 &
     local pid=$!
     echo "$pid" > "${BACKEND_PID_FILE}"
 
     local retries=15
     while [ $retries -gt 0 ]; do
         if curl -s "http://localhost:${BACKEND_PORT}/api/monitoring/health" >/dev/null 2>&1; then
-            log_info "后端服务启动成功 (PID: ${pid}, 端口: ${BACKEND_PORT})"
+            log_info "后端服务启动成功 (PID: ${pid}, 端口: ${BACKEND_PORT}, 模式: ${run_mode})"
             return 0
         fi
         retries=$((retries - 1))
@@ -109,6 +113,37 @@ start_backend() {
 
     log_error "后端服务启动超时，请查看 ${SCRIPT_DIR}/backend.log"
     return 1
+}
+
+start_mcp() {
+    log_step "启动MCP Server (端口: ${MCP_PORT})..."
+    kill_port "${MCP_PORT}"
+
+    cd "${BACKEND_DIR}"
+
+    local python_cmd="python3"
+    if [ -d "venv" ]; then
+        python_cmd="venv/bin/python"
+    elif [ -d ".venv" ]; then
+        python_cmd=".venv/bin/python"
+    fi
+
+    nohup ${python_cmd} run.py mcp > "${SCRIPT_DIR}/mcp.log" 2>&1 &
+    local pid=$!
+    echo "$pid" > "${MCP_PID_FILE}"
+
+    local retries=15
+    while [ $retries -gt 0 ]; do
+        if lsof -ti :"${MCP_PORT}" >/dev/null 2>&1; then
+            log_info "MCP Server启动成功 (PID: ${pid}, 端口: ${MCP_PORT})"
+            return 0
+        fi
+        retries=$((retries - 1))
+        sleep 1
+    done
+
+    log_warn "MCP Server启动超时，请查看 ${SCRIPT_DIR}/mcp.log（可能需要配置MCP_API_KEY）"
+    return 0
 }
 
 start_frontend() {
@@ -148,6 +183,16 @@ stop_services() {
         rm -f "${BACKEND_PID_FILE}"
     fi
 
+    if [ -f "${MCP_PID_FILE}" ]; then
+        local pid
+        pid=$(cat "${MCP_PID_FILE}")
+        if kill -0 "$pid" 2>/dev/null; then
+            kill "$pid" 2>/dev/null || true
+            log_info "MCP Server进程 (PID: ${pid}) 已停止"
+        fi
+        rm -f "${MCP_PID_FILE}"
+    fi
+
     if [ -f "${FRONTEND_PID_FILE}" ]; then
         local pid
         pid=$(cat "${FRONTEND_PID_FILE}")
@@ -159,6 +204,7 @@ stop_services() {
     fi
 
     kill_port "${BACKEND_PORT}"
+    kill_port "${MCP_PORT}"
     kill_port "${FRONTEND_PORT}"
 
     log_info "所有服务已停止"
@@ -172,12 +218,20 @@ show_status() {
 
     local backend_ok=false
     local frontend_ok=false
+    local mcp_ok=false
 
     if curl -s "http://localhost:${BACKEND_PORT}/api/monitoring/health" >/dev/null 2>&1; then
         echo -e "  后端服务:  ${GREEN}运行中${NC}  http://localhost:${BACKEND_PORT}"
         backend_ok=true
     else
         echo -e "  后端服务:  ${RED}未运行${NC}"
+    fi
+
+    if lsof -ti :"${MCP_PORT}" >/dev/null 2>&1; then
+        echo -e "  MCP Server: ${GREEN}运行中${NC}  http://localhost:${MCP_PORT}"
+        mcp_ok=true
+    else
+        echo -e "  MCP Server: ${RED}未运行${NC}"
     fi
 
     if curl -s "http://localhost:${FRONTEND_PORT}" >/dev/null 2>&1; then
@@ -204,7 +258,8 @@ start_all() {
     echo ""
 
     check_dependencies
-    start_backend
+    start_backend "$@"
+    start_mcp
     start_frontend
 
     echo ""
@@ -218,12 +273,16 @@ case "${1:-}" in
     restart)
         stop_services
         sleep 2
-        start_all
+        start_all "$@"
         ;;
     status)
         show_status
         ;;
+    mcp)
+        check_dependencies
+        start_mcp
+        ;;
     *)
-        start_all
+        start_all "$@"
         ;;
 esac
