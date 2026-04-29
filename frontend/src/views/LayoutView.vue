@@ -49,6 +49,10 @@
           <el-icon><Operation /></el-icon>
           <span>跨文档协同</span>
         </el-menu-item>
+        <el-menu-item index="/gov-medical">
+          <el-icon><FirstAidKit /></el-icon>
+          <span>政务/医疗</span>
+        </el-menu-item>
         <el-menu-item v-if="authStore.isSuperAdmin" index="/users">
           <el-icon><UserFilled /></el-icon>
           <span>{{ t('nav.users') }}</span>
@@ -134,7 +138,7 @@ import ThemeSettings from '../components/common/ThemeSettings.vue'
 import {
   ChatDotRound, Folder, User, UserFilled, DataAnalysis,
   Share, Setting, Connection, Fold, Expand, Sunny, Moon,
-  Brush, SwitchButton, Operation, Money, Briefcase, Lock,
+  Brush, SwitchButton, Operation, Money, Briefcase, Lock, FirstAidKit,
 } from '@element-plus/icons-vue'
 
 const route = useRoute()
