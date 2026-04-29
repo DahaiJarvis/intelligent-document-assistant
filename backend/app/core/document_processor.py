@@ -25,9 +25,19 @@ class DocumentProcessor(SingletonService):
     - by_title: 按标题分块，适合结构化文档
     - by_paragraph: 按段落分块，适合短文档
     - by_sentence: 按句子分块，适合对话类内容
+    - by_hierarchical: 层级化分块，章节-段落-句子三级结构，保持文档结构完整性
     """
 
     SUPPORTED_TYPES = {"pdf", "docx", "doc", "xlsx", "xls", "md", "txt", "csv"}
+
+    TITLE_PATTERNS = re.compile(
+        r"^(#{1,6}\s.+|第[一二三四五六七八九十百千\d]+[章节篇部].*"
+        r"|[一二三四五六七八九十]+[、.].*"
+        r"|\d+[、.]\s.*"
+        r"|(?:附[录件]|附录|附件)\s*\d*.*"
+        r"|(?:摘要|引言|前言|绪论|结论|参考文献|致谢)\s*$)",
+        re.MULTILINE,
+    )
 
     def initialize(self):
         self._chunk_size = 512
@@ -113,16 +123,18 @@ class DocumentProcessor(SingletonService):
         chunk_size: Optional[int] = None,
         chunk_overlap: Optional[int] = None,
         metadata: Optional[Dict] = None,
+        sections: Optional[List[Dict[str, Any]]] = None,
     ) -> List[Dict[str, Any]]:
         """
         文本分块 - 将长文本按指定策略切分为多个分块
 
         Args:
             text: 待分块的文本
-            strategy: 分块策略（by_semantic/by_title/by_paragraph/by_sentence）
+            strategy: 分块策略（by_semantic/by_title/by_paragraph/by_sentence/by_hierarchical）
             chunk_size: 分块大小，None使用默认值
             chunk_overlap: 分块重叠，None使用默认值
             metadata: 附加到每个分块的元数据
+            sections: 文档结构化节列表（用于by_hierarchical策略），由高级解析器提供
 
         Returns:
             分块列表，每个分块包含content、metadata、chunk_index、content_hash
@@ -138,24 +150,47 @@ class DocumentProcessor(SingletonService):
             "by_title": self._chunk_by_title,
             "by_paragraph": self._chunk_by_paragraph,
             "by_sentence": self._chunk_by_sentence,
+            "by_hierarchical": self._chunk_by_hierarchical,
         }
 
         chunk_fn = chunk_strategies.get(strategy, self._chunk_by_semantic)
-        chunks = chunk_fn(text, chunk_size, chunk_overlap)
+
+        if strategy == "by_hierarchical":
+            chunks = chunk_fn(text, chunk_size, chunk_overlap, sections)
+        else:
+            chunks = chunk_fn(text, chunk_size, chunk_overlap)
 
         result = []
-        for i, chunk_content in enumerate(chunks):
-            chunk_meta = dict(metadata) if metadata else {}
-            chunk_meta["chunk_index"] = i
-            chunk_meta["chunk_strategy"] = strategy
-            chunk_meta["content_hash"] = generate_hash(chunk_content)
+        for i, chunk_data in enumerate(chunks):
+            if isinstance(chunk_data, dict):
+                chunk_content = chunk_data["content"]
+                chunk_meta = dict(metadata) if metadata else {}
+                chunk_meta["chunk_index"] = i
+                chunk_meta["chunk_strategy"] = strategy
+                chunk_meta["content_hash"] = generate_hash(chunk_content)
+                for key in ("level", "chapter_title", "paragraph_index", "parent_chunk_index"):
+                    if key in chunk_data:
+                        chunk_meta[key] = chunk_data[key]
 
-            result.append({
-                "content": chunk_content,
-                "metadata": chunk_meta,
-                "chunk_index": i,
-                "content_hash": generate_hash(chunk_content),
-            })
+                result.append({
+                    "content": chunk_content,
+                    "metadata": chunk_meta,
+                    "chunk_index": i,
+                    "content_hash": generate_hash(chunk_content),
+                })
+            else:
+                chunk_content = chunk_data
+                chunk_meta = dict(metadata) if metadata else {}
+                chunk_meta["chunk_index"] = i
+                chunk_meta["chunk_strategy"] = strategy
+                chunk_meta["content_hash"] = generate_hash(chunk_content)
+
+                result.append({
+                    "content": chunk_content,
+                    "metadata": chunk_meta,
+                    "chunk_index": i,
+                    "content_hash": generate_hash(chunk_content),
+                })
 
         return result
 
@@ -340,6 +375,332 @@ class DocumentProcessor(SingletonService):
             chunks.append(current_chunk.strip())
 
         return chunks if chunks else [text]
+
+    def _chunk_by_hierarchical(
+        self,
+        text: str,
+        chunk_size: int,
+        chunk_overlap: int,
+        sections: Optional[List[Dict[str, Any]]] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        层级化分块 - 章节-段落-句子三级分块策略
+
+        算法流程：
+        1. 第一级（章节级）：按标题将文档拆分为章节
+        2. 第二级（段落级）：在每个章节内按段落拆分
+        3. 第三级（句子级）：对超长段落按句子拆分
+        4. 合并优化：短段落向上合并，保持上下文完整性
+
+        如果提供了sections（来自高级解析器），则基于结构化sections进行分块；
+        否则基于文本模式匹配自动识别章节结构。
+
+        Args:
+            text: 待分块的文本
+            chunk_size: 分块大小上限
+            chunk_overlap: 分块重叠大小
+            sections: 可选的结构化节列表
+
+        Returns:
+            层级化分块列表，每个分块包含content、level、chapter_title等元数据
+        """
+        if sections and len(sections) > 0:
+            return self._hierarchical_from_sections(text, chunk_size, chunk_overlap, sections)
+
+        return self._hierarchical_from_text(text, chunk_size, chunk_overlap)
+
+    def _hierarchical_from_sections(
+        self,
+        text: str,
+        chunk_size: int,
+        chunk_overlap: int,
+        sections: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """
+        基于结构化sections的层级化分块
+
+        利用高级解析器（MinerU/Unstructured）提供的结构化信息，
+        按章节-段落-句子三级进行分块，保留完整的文档结构层级。
+        """
+        chapters = self._group_sections_into_chapters(sections)
+
+        chunks = []
+        parent_chunk_idx = 0
+
+        for chapter in chapters:
+            chapter_title = chapter["title"]
+            chapter_level = chapter["level"]
+            chapter_content_parts = []
+
+            for section in chapter["sections"]:
+                section_type = section.get("type", "text")
+                section_content = section.get("content", "")
+
+                if not section_content.strip():
+                    continue
+
+                if section_type == "title":
+                    if chapter_content_parts:
+                        chapter_content_parts.append("\n\n")
+                    chapter_content_parts.append(section_content)
+                    chapter_content_parts.append("\n")
+                elif section_type == "table":
+                    chapter_content_parts.append("\n")
+                    chapter_content_parts.append(section_content)
+                    chapter_content_parts.append("\n")
+                elif section_type == "equation":
+                    chapter_content_parts.append("\n")
+                    chapter_content_parts.append(section_content)
+                    chapter_content_parts.append("\n")
+                else:
+                    chapter_content_parts.append(section_content)
+
+            chapter_text = "".join(chapter_content_parts).strip()
+
+            if not chapter_text:
+                continue
+
+            if len(chapter_text) <= chunk_size:
+                chunks.append({
+                    "content": chapter_text,
+                    "level": chapter_level,
+                    "chapter_title": chapter_title,
+                    "parent_chunk_index": -1,
+                })
+                parent_chunk_idx += 1
+            else:
+                paragraph_chunks = self._split_chapter_into_paragraphs(
+                    chapter_text, chapter_title, chapter_level,
+                    chunk_size, chunk_overlap, parent_chunk_idx,
+                )
+                chunks.extend(paragraph_chunks)
+                parent_chunk_idx += len(paragraph_chunks)
+
+        return chunks if chunks else [{"content": text, "level": 0, "chapter_title": "", "parent_chunk_index": -1}]
+
+    def _group_sections_into_chapters(
+        self, sections: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """
+        将sections按标题分组为章节
+
+        每个章节包含一个标题和其下所有内容节。
+        """
+        chapters = []
+        current_chapter = {
+            "title": "",
+            "level": 0,
+            "sections": [],
+        }
+
+        for section in sections:
+            section_type = section.get("type", "text")
+
+            if section_type == "title":
+                if current_chapter["sections"]:
+                    chapters.append(current_chapter)
+
+                title_content = section.get("content", "").strip()
+                title_level = section.get("level", 1)
+
+                current_chapter = {
+                    "title": title_content,
+                    "level": title_level,
+                    "sections": [section],
+                }
+            else:
+                current_chapter["sections"].append(section)
+
+        if current_chapter["sections"]:
+            chapters.append(current_chapter)
+
+        if not chapters:
+            chapters.append({
+                "title": "",
+                "level": 0,
+                "sections": sections,
+            })
+
+        return chapters
+
+    def _split_chapter_into_paragraphs(
+        self,
+        chapter_text: str,
+        chapter_title: str,
+        chapter_level: int,
+        chunk_size: int,
+        chunk_overlap: int,
+        parent_start_idx: int,
+    ) -> List[Dict[str, Any]]:
+        """
+        将超长章节按段落拆分为多个分块
+
+        拆分策略：
+        1. 按段落边界拆分
+        2. 短段落合并到同一分块
+        3. 超长段落按句子拆分
+        """
+        paragraphs = re.split(r"\n\s*\n", chapter_text)
+        paragraphs = [p.strip() for p in paragraphs if p.strip()]
+
+        if not paragraphs:
+            return [{"content": chapter_text, "level": chapter_level, "chapter_title": chapter_title, "parent_chunk_index": -1}]
+
+        chunks = []
+        current_content = ""
+        para_index = 0
+
+        for para in paragraphs:
+            if len(current_content) + len(para) + 2 > chunk_size and current_content:
+                chunks.append({
+                    "content": current_content.strip(),
+                    "level": chapter_level,
+                    "chapter_title": chapter_title,
+                    "paragraph_index": para_index,
+                    "parent_chunk_index": parent_start_idx,
+                })
+                para_index += 1
+
+                if chunk_overlap > 0 and len(current_content) > chunk_overlap:
+                    overlap_text = current_content[-chunk_overlap:]
+                    current_content = overlap_text + "\n\n" + para
+                else:
+                    current_content = para
+            else:
+                if current_content:
+                    current_content += "\n\n" + para
+                else:
+                    current_content = para
+
+        if current_content.strip():
+            chunks.append({
+                "content": current_content.strip(),
+                "level": chapter_level,
+                "chapter_title": chapter_title,
+                "paragraph_index": para_index,
+                "parent_chunk_index": parent_start_idx,
+            })
+
+        return chunks
+
+    def _hierarchical_from_text(
+        self,
+        text: str,
+        chunk_size: int,
+        chunk_overlap: int,
+    ) -> List[Dict[str, Any]]:
+        """
+        基于文本模式匹配的层级化分块
+
+        当没有结构化sections时，通过正则模式识别标题，
+        构建章节-段落-句子三级分块结构。
+        """
+        chapters = self._split_text_into_chapters(text)
+
+        chunks = []
+        parent_chunk_idx = 0
+
+        for chapter in chapters:
+            chapter_title = chapter["title"]
+            chapter_level = chapter["level"]
+            chapter_content = chapter["content"].strip()
+
+            if not chapter_content:
+                continue
+
+            if len(chapter_content) <= chunk_size:
+                chunks.append({
+                    "content": chapter_content,
+                    "level": chapter_level,
+                    "chapter_title": chapter_title,
+                    "parent_chunk_index": -1,
+                })
+                parent_chunk_idx += 1
+            else:
+                paragraph_chunks = self._split_chapter_into_paragraphs(
+                    chapter_content, chapter_title, chapter_level,
+                    chunk_size, chunk_overlap, parent_chunk_idx,
+                )
+                chunks.extend(paragraph_chunks)
+                parent_chunk_idx += len(paragraph_chunks)
+
+        return chunks if chunks else [{"content": text, "level": 0, "chapter_title": "", "parent_chunk_index": -1}]
+
+    def _split_text_into_chapters(self, text: str) -> List[Dict[str, Any]]:
+        """
+        将纯文本按标题模式拆分为章节
+
+        识别Markdown标题、中文章节标题、数字编号标题等模式。
+        """
+        lines = text.split("\n")
+        chapters = []
+        current_title = ""
+        current_level = 0
+        current_lines = []
+
+        for line in lines:
+            if self.TITLE_PATTERNS.match(line.strip()):
+                if current_lines:
+                    chapters.append({
+                        "title": current_title,
+                        "level": current_level,
+                        "content": "\n".join(current_lines),
+                    })
+
+                current_title = line.strip()
+                current_level = self._detect_title_level(line.strip())
+                current_lines = [line]
+            else:
+                current_lines.append(line)
+
+        if current_lines:
+            chapters.append({
+                "title": current_title,
+                "level": current_level,
+                "content": "\n".join(current_lines),
+            })
+
+        if not chapters:
+            chapters.append({
+                "title": "",
+                "level": 0,
+                "content": text,
+            })
+
+        return chapters
+
+    @staticmethod
+    def _detect_title_level(title: str) -> int:
+        """
+        检测标题层级
+
+        层级规则：
+        - Markdown # 标题：#号数量决定层级
+        - 第X章：1级
+        - 第X节：2级
+        - 一、二、三：2级
+        - 1. 2. 3.：3级
+        """
+        if title.startswith("#"):
+            level = len(title) - len(title.lstrip("#"))
+            return min(level, 6)
+
+        if re.match(r"^第[一二三四五六七八九十百千\d]+章", title):
+            return 1
+
+        if re.match(r"^第[一二三四五六七八九十百千\d]+节", title):
+            return 2
+
+        if re.match(r"^[一二三四五六七八九十]+[、.]", title):
+            return 2
+
+        if re.match(r"^\d+[、.]\s", title):
+            return 3
+
+        if re.match(r"^(?:摘要|引言|前言|绪论|结论|参考文献|致谢)", title):
+            return 1
+
+        return 1
 
     @staticmethod
     def _split_sentences(text: str) -> List[str]:

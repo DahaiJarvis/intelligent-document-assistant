@@ -79,6 +79,7 @@ def transcribe_audio():
     - audio: 音频文件
     - language: 语言代码（zh/en/ja等，可选）
     - prompt: 提示词（可选）
+    - enable_speaker_diarization: 是否启用说话人分离（可选，默认false）
     """
     from app.core.audio_service import AudioTranscriptionService
 
@@ -98,6 +99,7 @@ def transcribe_audio():
 
     language = request.form.get("language")
     prompt = request.form.get("prompt")
+    enable_speaker_diarization = request.form.get("enable_speaker_diarization", "false").lower() == "true"
 
     upload_dir = os.environ.get("UPLOAD_DIR", "data/uploads")
     os.makedirs(upload_dir, exist_ok=True)
@@ -107,7 +109,12 @@ def transcribe_audio():
         file.save(temp_path)
 
         service = AudioTranscriptionService.get_instance()
-        result = service.transcribe(temp_path, language=language, prompt=prompt)
+        result = service.transcribe(
+            temp_path,
+            language=language,
+            prompt=prompt,
+            enable_speaker_diarization=enable_speaker_diarization,
+        )
 
         if result.get("success"):
             return jsonify({"code": 200, "data": result})
@@ -129,6 +136,8 @@ def get_supported_formats():
     from app.core.multimodal_service import MultiModalService
     from app.core.audio_service import AudioTranscriptionService
 
+    service = AudioTranscriptionService.get_instance()
+
     return jsonify({
         "code": 200,
         "data": {
@@ -139,6 +148,7 @@ def get_supported_formats():
             "audio": {
                 "formats": list(AudioTranscriptionService.SUPPORTED_FORMATS),
                 "max_size": AudioTranscriptionService.MAX_FILE_SIZE,
+                "engines": service.get_available_engines(),
             },
         },
     })
