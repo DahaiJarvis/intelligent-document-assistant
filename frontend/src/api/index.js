@@ -260,4 +260,15 @@ export const financialApi = {
   getRiskRules: (params) => api.get('/financial/risk-rules', { params }),
 }
 
+export const legalApi = {
+  compareVersions: (data) => api.post('/legal/contract/compare', data),
+  matchCases: (data) => api.post('/legal/case/match', data),
+  annotateRisks: (data) => api.post('/legal/contract/annotate', data),
+  getOntology: (params) => api.get('/legal/ontology', { params }),
+  getContractTypes: () => api.get('/legal/contract-types'),
+  getRiskRules: (params) => api.get('/legal/risk-rules', { params }),
+  getCaseCauses: () => api.get('/legal/case-causes'),
+  getCases: () => api.get('/legal/cases'),
+}
+
 export default api

@@ -56,6 +56,11 @@ const routes = [
         component: () => import('../views/FinanceView.vue'),
       },
       {
+        path: 'legal',
+        name: 'Legal',
+        component: () => import('../views/LegalView.vue'),
+      },
+      {
         path: 'workflow',
         name: 'WorkflowList',
         component: () => import('../views/WorkflowListView.vue'),

@@ -37,6 +37,10 @@
           <el-icon><Money /></el-icon>
           <span>金融模块</span>
         </el-menu-item>
+        <el-menu-item index="/legal">
+          <el-icon><Briefcase /></el-icon>
+          <span>法律模块</span>
+        </el-menu-item>
         <el-menu-item v-if="authStore.isSuperAdmin" index="/users">
           <el-icon><UserFilled /></el-icon>
           <span>{{ t('nav.users') }}</span>
@@ -122,7 +126,7 @@ import ThemeSettings from '../components/common/ThemeSettings.vue'
 import {
   ChatDotRound, Folder, User, UserFilled, DataAnalysis,
   Share, Setting, Connection, Fold, Expand, Sunny, Moon,
-  Brush, SwitchButton, Operation, Money,
+  Brush, SwitchButton, Operation, Money, Briefcase,
 } from '@element-plus/icons-vue'
 
 const route = useRoute()
