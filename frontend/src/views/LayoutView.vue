@@ -45,6 +45,10 @@
           <el-icon><Lock /></el-icon>
           <span>合规与安全</span>
         </el-menu-item>
+        <el-menu-item index="/collaboration">
+          <el-icon><Operation /></el-icon>
+          <span>跨文档协同</span>
+        </el-menu-item>
         <el-menu-item v-if="authStore.isSuperAdmin" index="/users">
           <el-icon><UserFilled /></el-icon>
           <span>{{ t('nav.users') }}</span>

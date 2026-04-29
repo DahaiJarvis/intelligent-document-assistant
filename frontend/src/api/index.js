@@ -291,4 +291,30 @@ export const complianceApi = {
   getDjcp2Items: (params) => api.get('/compliance/security-report/djcp2/items', { params }),
 }
 
+export const collaborationApi = {
+  integrateDocuments: (data) => api.post('/collaboration/integrate', data),
+  extractFields: (data) => api.post('/collaboration/extract-fields', data),
+  compareDocuments: (data) => api.post('/collaboration/compare', data),
+  getTemplates: () => api.get('/collaboration/templates'),
+  getTemplateFields: (templateType) => api.get(`/collaboration/templates/${templateType}/fields`),
+  findRelatedDocs: (data) => api.post('/collaboration/related-docs', data),
+  multiDocQuery: (data) => api.post('/collaboration/multi-doc-query', data),
+  detectConflicts: (data) => api.post('/collaboration/conflicts', data),
+  getEntityRelations: (params) => api.get('/collaboration/entity-relations', { params }),
+  detectExpiry: (data) => api.post('/collaboration/expiry/detect', data),
+  batchDetectExpiry: (data) => api.post('/collaboration/expiry/batch-detect', data),
+  generateReminders: (data) => api.post('/collaboration/expiry/reminders', data),
+  getExpiryDocTypes: () => api.get('/collaboration/expiry/doc-types'),
+  createApprovalFlow: (data) => api.post('/collaboration/approval/flow/create', data),
+  startApproval: (data) => api.post('/collaboration/approval/start', data),
+  processApprovalAction: (data) => api.post('/collaboration/approval/action', data),
+  getApprovalInstance: (instanceId) => api.get(`/collaboration/approval/instance/${instanceId}`),
+  listApprovalInstances: (params) => api.get('/collaboration/approval/instances', { params }),
+  getPendingApprovals: (params) => api.get('/collaboration/approval/pending', { params }),
+  getApprovalFlows: () => api.get('/collaboration/approval/flows'),
+  getApprovalFlow: (flowId) => api.get(`/collaboration/approval/flows/${flowId}`),
+  cancelApproval: (data) => api.post('/collaboration/approval/cancel', data),
+  checkApprovalTimeouts: () => api.post('/collaboration/approval/check-timeouts'),
+}
+
 export default api

@@ -12,6 +12,7 @@ from app.api.multimodal import multimodal_bp
 from app.api.financial import financial_bp
 from app.api.legal import legal_bp
 from app.api.compliance import compliance_bp
+from app.api.collaboration import collaboration_bp
 
 
 def register_blueprints(app):
@@ -27,3 +28,4 @@ def register_blueprints(app):
     app.register_blueprint(financial_bp)
     app.register_blueprint(legal_bp)
     app.register_blueprint(compliance_bp)
+    app.register_blueprint(collaboration_bp)
