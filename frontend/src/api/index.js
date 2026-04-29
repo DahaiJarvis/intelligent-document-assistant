@@ -251,4 +251,13 @@ export const multimodalApi = {
   supportedFormats: () => api.get('/multimodal/supported-formats'),
 }
 
+export const financialApi = {
+  analyzeContract: (data) => api.post('/financial/contract/analyze', data),
+  parseReport: (data) => api.post('/financial/report/parse', data),
+  parseCreditReport: (data) => api.post('/financial/credit/parse', data),
+  getOntology: (params) => api.get('/financial/ontology', { params }),
+  getContractTypes: () => api.get('/financial/contract-types'),
+  getRiskRules: (params) => api.get('/financial/risk-rules', { params }),
+}
+
 export default api

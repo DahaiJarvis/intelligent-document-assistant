@@ -9,6 +9,7 @@ from app.api.graph import graph_bp
 from app.api.admin import admin_bp
 from app.api.workflow import workflow_bp
 from app.api.multimodal import multimodal_bp
+from app.api.financial import financial_bp
 
 
 def register_blueprints(app):
@@ -21,3 +22,4 @@ def register_blueprints(app):
     app.register_blueprint(admin_bp)
     app.register_blueprint(workflow_bp)
     app.register_blueprint(multimodal_bp)
+    app.register_blueprint(financial_bp)
