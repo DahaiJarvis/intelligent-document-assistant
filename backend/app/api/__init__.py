@@ -14,6 +14,7 @@ from app.api.legal import legal_bp
 from app.api.compliance import compliance_bp
 from app.api.collaboration import collaboration_bp
 from app.api.gov_medical import gov_medical_bp
+from app.api.platform import platform_bp
 
 
 def register_blueprints(app):
@@ -31,3 +32,4 @@ def register_blueprints(app):
     app.register_blueprint(compliance_bp)
     app.register_blueprint(collaboration_bp)
     app.register_blueprint(gov_medical_bp)
+    app.register_blueprint(platform_bp)

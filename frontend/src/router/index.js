@@ -76,6 +76,11 @@ const routes = [
         component: () => import('../views/GovMedicalView.vue'),
       },
       {
+        path: 'platform',
+        name: 'Platform',
+        component: () => import('../views/PlatformView.vue'),
+      },
+      {
         path: 'workflow',
         name: 'WorkflowList',
         component: () => import('../views/WorkflowListView.vue'),
