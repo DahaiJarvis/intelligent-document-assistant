@@ -31,7 +31,7 @@ def create_app(config_name=None):
         register_middleware(app)
         register_blueprints(app)
 
-        from app.models import user, knowledge_base, document, chat, audit_log, chunk_registry, department, kb_permission
+        from app.models import user, knowledge_base, document, chat, audit_log, chunk_registry, department, kb_permission, platform
         db.create_all()
 
         _migrate_email_nullable()

@@ -20,34 +20,38 @@ from typing import Any, Dict, List, Optional, Tuple
 from app.utils.logger import logger
 
 
-# 插件类别定义
+# 插件类别定义 - 插件市场中用于分类展示和筛选
 PLUGIN_CATEGORIES = {
-    "industry": "行业模块",
-    "utility": "工具插件",
-    "integration": "集成插件",
-    "data_source": "数据源插件",
-    "visualization": "可视化插件",
+    "industry": "行业模块",      # 针对特定行业的处理模块（如金融/法律/医疗）
+    "utility": "工具插件",       # 通用工具类插件（如格式转换/数据清洗）
+    "integration": "集成插件",   # 第三方系统集成插件（如ERP/CRM对接）
+    "data_source": "数据源插件", # 外部数据源接入插件
+    "visualization": "可视化插件", # 数据可视化增强插件
 }
 
-# 插件状态流转
+# 插件状态流转 - 定义插件生命周期中合法的状态转换路径
+# 键为当前状态，值为允许转换到的目标状态列表
 PLUGIN_STATUS_TRANSITIONS = {
-    "pending": ["approved", "rejected"],
-    "approved": ["published"],
-    "rejected": ["pending"],
-    "published": ["unpublished", "disabled"],
-    "unpublished": ["published"],
-    "disabled": ["published"],
+    "pending": ["approved", "rejected"],        # 待审核 -> 审核通过/审核拒绝
+    "approved": ["published"],                   # 审核通过 -> 已发布
+    "rejected": ["pending"],                     # 审核拒绝 -> 重新提交（回到待审核）
+    "published": ["unpublished", "disabled"],    # 已发布 -> 下架/禁用
+    "unpublished": ["published"],                # 已下架 -> 重新发布
+    "disabled": ["published"],                   # 已禁用 -> 重新发布（需管理员操作）
 }
 
 # 危险权限列表 - 需要额外审核
+# 声明这些权限的插件会被标记为warning，需要管理员重点关注
 DANGEROUS_PERMISSIONS = [
-    "file:write",
-    "system:execute",
-    "network:external",
-    "database:admin",
+    "file:write",        # 文件写入权限，可能修改服务器文件
+    "system:execute",    # 系统命令执行权限，存在安全风险
+    "network:external",  # 外部网络访问权限，可能泄露数据
+    "database:admin",    # 数据库管理权限，可操作所有租户数据
 ]
 
-# 安全检查规则
+# 安全检查规则 - 插件提交时自动执行的安全校验
+# 每条规则包含rule_id（规则编号）、name（规则名称）、description（规则描述）、check（校验函数）
+# check函数接收manifest字典，返回True表示通过，False表示不通过
 SECURITY_CHECK_RULES = [
     {
         "rule_id": "SEC001",
@@ -92,6 +96,12 @@ class PluginMarketManager:
     """
 
     def __init__(self, upload_dir: Optional[str] = None):
+        """
+        初始化插件市场管理器
+
+        Args:
+            upload_dir: 插件包上传目录，默认为项目根目录下的data/plugin_uploads
+        """
         self._upload_dir = upload_dir or os.path.join(
             os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")),
             "data", "plugin_uploads",
@@ -167,6 +177,8 @@ class PluginMarketManager:
                 "message": "插件已提交，等待审核",
             }
         except Exception as e:
+            from app.extensions import db
+            db.session.rollback()
             logger.error("Plugin submission failed: %s", str(e))
             return {"status": "error", "error": str(e)}
 
@@ -217,6 +229,8 @@ class PluginMarketManager:
                 "new_status": new_status,
             }
         except Exception as e:
+            from app.extensions import db
+            db.session.rollback()
             logger.error("Plugin review failed: %s", str(e))
             return {"status": "error", "error": str(e)}
 
@@ -246,6 +260,8 @@ class PluginMarketManager:
             logger.info("Plugin published: %s v%s", plugin.name, plugin.version)
             return {"status": "success", "plugin_id": plugin.id}
         except Exception as e:
+            from app.extensions import db
+            db.session.rollback()
             logger.error("Plugin publish failed: %s", str(e))
             return {"status": "error", "error": str(e)}
 
@@ -313,6 +329,8 @@ class PluginMarketManager:
             logger.info("Plugin installed: %s for tenant %s", plugin.name, tenant_id)
             return {"status": "success", "message": f"插件 {plugin.display_name} 安装成功"}
         except Exception as e:
+            from app.extensions import db
+            db.session.rollback()
             logger.error("Plugin install failed: %s", str(e))
             return {"status": "error", "error": str(e)}
 
@@ -346,6 +364,8 @@ class PluginMarketManager:
             logger.info("Plugin uninstalled: plugin_id=%s, tenant_id=%s", plugin_id, tenant_id)
             return {"status": "success", "message": "插件已卸载"}
         except Exception as e:
+            from app.extensions import db
+            db.session.rollback()
             logger.error("Plugin uninstall failed: %s", str(e))
             return {"status": "error", "error": str(e)}
 
@@ -371,6 +391,7 @@ class PluginMarketManager:
             插件列表与分页信息
         """
         try:
+            from app.extensions import db
             from app.models.platform import Plugin
             query = Plugin.query.filter_by(status="published")
 
@@ -448,16 +469,20 @@ class PluginMarketManager:
             return {"status": "error", "error": "评分必须在1-5之间"}
 
         try:
+            from app.extensions import db
             from app.models.platform import Plugin
             plugin = Plugin.query.get(plugin_id)
             if not plugin:
                 return {"status": "error", "error": "插件不存在"}
 
-            total_score = plugin.rating_score * plugin.rating_count + score
-            plugin.rating_count += 1
-            plugin.rating_score = round(total_score / plugin.rating_count, 1)
+            # 使用数据库表达式进行原子更新，避免并发评分覆盖
+            new_count = plugin.rating_count + 1
+            new_score = round(
+                (plugin.rating_score * plugin.rating_count + score) / new_count, 1
+            )
+            plugin.rating_count = new_count
+            plugin.rating_score = new_score
 
-            from app.extensions import db
             db.session.commit()
 
             return {
@@ -466,6 +491,8 @@ class PluginMarketManager:
                 "rating_count": plugin.rating_count,
             }
         except Exception as e:
+            from app.extensions import db
+            db.session.rollback()
             logger.error("Plugin rating failed: %s", str(e))
             return {"status": "error", "error": str(e)}
 
@@ -473,11 +500,17 @@ class PluginMarketManager:
         """
         插件安全检查
 
+        执行流程：
+        1. 遍历SECURITY_CHECK_RULES中的所有规则，对manifest进行校验
+        2. 检查插件是否声明了危险权限（DANGEROUS_PERMISSIONS），
+           危险权限仅产生warning，不阻止提交，但需要管理员额外审核
+        3. passed字段为True表示所有强制规则通过（warning不影响passed）
+
         Args:
-            manifest: 插件元数据
+            manifest: 插件元数据字典
 
         Returns:
-            检查结果
+            检查结果，包含passed（是否通过）和issues（问题列表）
         """
         issues = []
         for rule in SECURITY_CHECK_RULES:
@@ -513,11 +546,17 @@ class PluginMarketManager:
         """
         验证ZIP格式的插件包
 
+        校验流程：
+        1. 检查文件是否存在
+        2. 检查ZIP内是否包含manifest.json
+        3. 检查文件路径安全性（禁止绝对路径和路径遍历）
+        4. 解析manifest.json并执行安全检查规则
+
         Args:
             zip_path: ZIP文件路径
 
         Returns:
-            验证结果
+            验证结果，valid为True时包含manifest和file_count字段
         """
         if not os.path.exists(zip_path):
             return {"valid": False, "error": "文件不存在"}

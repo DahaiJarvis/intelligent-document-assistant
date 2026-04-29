@@ -11,7 +11,6 @@ API开放平台引擎 - API密钥管理、调用频率限制、API文档自动�
 
 import time
 import threading
-from collections import defaultdict
 from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -19,6 +18,7 @@ from app.utils.logger import logger
 
 
 # API文档定义 - OpenAPI 3.0规范
+# 定义开放平台对外暴露的所有API端点元信息，用于自动生成API文档和端点列表
 API_SPEC = {
     "openapi": "3.0.3",
     "info": {
@@ -26,10 +26,12 @@ API_SPEC = {
         "description": "提供文档解析、知识检索、行业模块处理等能力的RESTful API",
         "version": "2.0.0",
     },
+    # API服务器地址，对应后端路由前缀
     "servers": [
         {"url": "/api/v2", "description": "开放平台API"},
     ],
     "paths": {},
+    # 安全方案定义，所有端点默认使用API Key认证
     "components": {
         "securitySchemes": {
             "ApiKeyAuth": {
@@ -42,6 +44,8 @@ API_SPEC = {
 }
 
 # API端点定义
+# 每个端点包含路径、方法、分类、请求参数和响应定义
+# 用于自动生成OpenAPI文档和前端端点列表展示
 API_ENDPOINTS = [
     {
         "path": "/documents/parse",
@@ -149,6 +153,13 @@ class TokenBucket:
     """
 
     def __init__(self, rate: float, capacity: int):
+        """
+        初始化令牌桶
+        
+        Args:
+            rate: 令牌填充速率（个/秒），如rate_limit=100时rate=100/60≈1.67
+            capacity: 桶容量（最大令牌数），等于单次时间窗口内允许的最大请求数
+        """
         self._rate = rate
         self._capacity = capacity
         self._tokens = float(capacity)
@@ -193,9 +204,11 @@ class RateLimiter:
     API调用频率限制器
 
     管理每个API密钥的令牌桶，支持按密钥设置不同的频率限制。
+    每个API密钥对应一个独立的TokenBucket实例，通过key_id进行索引。
     """
 
     def __init__(self):
+        # key_id -> TokenBucket 的映射表
         self._buckets: Dict[str, TokenBucket] = {}
         self._lock = threading.Lock()
 
@@ -203,12 +216,16 @@ class RateLimiter:
         """
         检查API调用频率限制
 
+        如果该密钥尚未创建令牌桶，则自动创建。
+        令牌桶的填充速率 = rate_limit / 60（将每分钟限制转换为每秒速率），
+        桶容量 = rate_limit（允许瞬间突发到上限）。
+
         Args:
-            key_id: API密钥ID
+            key_id: API密钥ID，作为令牌桶的索引键
             rate_limit: 每分钟允许的调用次数
 
         Returns:
-            (是否允许, 限制信息)
+            (是否允许, 限制信息) - 限制信息包含limit/remaining/reset字段
         """
         with self._lock:
             if key_id not in self._buckets:
@@ -244,22 +261,29 @@ class APIPlatformManager:
     5. 配额扣减
     """
 
+    # 模块级共享RateLimiter实例，确保令牌桶状态在请求间持久化
+    # 因为APIPlatformManager不是单例，每次请求会创建新实例，
+    # 但RateLimiter必须是共享的，否则令牌桶状态会在请求间丢失
+    _shared_rate_limiter = RateLimiter()
+
     def __init__(self):
-        self._rate_limiter = RateLimiter()
-        self._call_stats: Dict[str, Dict[str, int]] = defaultdict(
-            lambda: defaultdict(int)
-        )
-        self._stats_lock = threading.Lock()
+        self._rate_limiter = self._shared_rate_limiter
 
     def validate_api_key(self, raw_key: str) -> Optional[Dict[str, Any]]:
         """
         验证API密钥
 
+        验证流程：
+        1. 检查密钥格式（必须以ida_开头）
+        2. 计算密钥的SHA256哈希，在数据库中查找匹配的活跃密钥
+        3. 检查密钥是否过期
+        4. 更新密钥的调用次数和最后使用时间
+
         Args:
             raw_key: 原始API密钥（ida_xxxx格式）
 
         Returns:
-            验证成功返回密钥信息，失败返回None
+            验证成功返回密钥信息字典，失败返回None
         """
         if not raw_key or not raw_key.startswith("ida_"):
             return None
@@ -306,7 +330,7 @@ class APIPlatformManager:
             quota_type: 配额类型
 
         Returns:
-            是否有足够配额
+            是否有足够配额（异常时拒绝请求，采用fail-closed策略）
         """
         try:
             from app.models.platform import TenantQuota
@@ -319,19 +343,22 @@ class APIPlatformManager:
             return not quota.is_exceeded
         except Exception as e:
             logger.error("Quota check failed: %s", str(e))
-            return True
+            return False
 
     def consume_quota(self, tenant_id: str, quota_type: str, amount: int = 1) -> bool:
         """
         消耗租户配额
 
+        在API调用成功后扣减租户的配额使用量。
+        如果配额记录不存在（如企业版无限配额），则直接返回True。
+
         Args:
             tenant_id: 租户ID
-            quota_type: 配额类型
-            amount: 消耗数量
+            quota_type: 配额类型（api_calls/documents/storage等）
+            amount: 消耗数量，默认为1
 
         Returns:
-            是否消耗成功
+            是否消耗成功（配额未超限时返回True）
         """
         try:
             from app.models.platform import TenantQuota
@@ -366,16 +393,19 @@ class APIPlatformManager:
         """
         记录API访问日志
 
+        每次API调用后记录访问日志，用于调用统计、安全审计和计费依据。
+        日志记录失败不影响主流程，仅打印错误日志。
+
         Args:
             api_key_id: API密钥ID
             tenant_id: 租户ID
-            endpoint: API端点
-            method: HTTP方法
-            status_code: 响应状态码
-            response_time: 响应时间(秒)
-            ip_address: 请求IP
-            user_agent: 用户代理
-            error_message: 错误信息
+            endpoint: API端点路径（如/api/platform/v1/qa）
+            method: HTTP方法（GET/POST/PUT/DELETE）
+            status_code: HTTP响应状态码
+            response_time: 响应时间（秒），用于性能分析
+            ip_address: 请求来源IP地址
+            user_agent: 请求的User-Agent头
+            error_message: 错误信息（仅4xx/5xx响应时记录）
         """
         try:
             from app.models.platform import APIAccessLog
@@ -396,12 +426,6 @@ class APIPlatformManager:
         except Exception as e:
             logger.error("Failed to record API access log: %s", str(e))
 
-        with self._stats_lock:
-            stats_key = f"{tenant_id}:{endpoint}"
-            self._call_stats[stats_key]["total"] += 1
-            if status_code >= 400:
-                self._call_stats[stats_key]["errors"] += 1
-
     def get_call_stats(
         self,
         tenant_id: str,
@@ -411,13 +435,19 @@ class APIPlatformManager:
         """
         获取API调用统计
 
+        根据时间范围聚合租户的API调用数据，包括：
+        - 总调用次数和错误次数
+        - 错误率（错误次数/总次数）
+        - 平均响应时间
+        - 按端点分组的调用次数统计
+
         Args:
             tenant_id: 租户ID
-            start_time: 统计开始时间
-            end_time: 统计结束时间
+            start_time: 统计开始时间，为None时不限制起始时间
+            end_time: 统计结束时间，为None时不限制结束时间
 
         Returns:
-            调用统计数据
+            调用统计数据字典
         """
         try:
             from app.models.platform import APIAccessLog
@@ -460,8 +490,11 @@ class APIPlatformManager:
         """
         生成OpenAPI 3.0规范的API文档
 
+        将API_ENDPOINTS中定义的端点信息转换为OpenAPI 3.0格式的文档。
+        每个端点自动添加API Key安全认证要求。
+
         Returns:
-            OpenAPI规范文档
+            符合OpenAPI 3.0规范的API文档字典
         """
         spec = dict(API_SPEC)
         paths = {}

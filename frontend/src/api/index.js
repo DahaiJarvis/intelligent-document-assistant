@@ -317,4 +317,42 @@ export const collaborationApi = {
   checkApprovalTimeouts: () => api.post('/collaboration/approval/check-timeouts'),
 }
 
+export const platformApi = {
+  // ---- API密钥管理 ----
+  listApiKeys: (tenantId) => api.get('/platform/api-keys', { params: { tenant_id: tenantId } }),       // 获取租户的API密钥列表
+  createApiKey: (data) => api.post('/platform/api-keys', data),                                         // 创建API密钥
+  revokeApiKey: (keyId) => api.delete(`/platform/api-keys/${keyId}`),                                   // 吊销API密钥
+  getApiEndpoints: () => api.get('/platform/api-endpoints'),                                            // 获取平台API端点列表
+  getApiDocs: () => api.get('/platform/api-docs'),                                                      // 获取OpenAPI文档
+  getApiStats: (tenantId) => api.get(`/platform/api-stats/${tenantId}`),                                // 获取租户API调用统计
+
+  // ---- 插件市场 ----
+  getMarketPlugins: (params) => api.get('/platform/plugins/market', { params }),                        // 获取市场插件列表（支持category/keyword筛选）
+  submitPlugin: (data) => api.post('/platform/plugins', data),                                          // 提交新插件到市场
+  reviewPlugin: (pluginId, data) => api.post(`/platform/plugins/${pluginId}/review`, data),             // 审核插件（通过/拒绝）
+  publishPlugin: (pluginId) => api.post(`/platform/plugins/${pluginId}/publish`),                       // 发布插件到市场
+  installPlugin: (data) => api.post('/platform/plugins/install', data),                                 // 为租户安装插件
+  uninstallPlugin: (data) => api.post('/platform/plugins/uninstall', data),                             // 卸载租户已安装的插件
+  ratePlugin: (pluginId, data) => api.post(`/platform/plugins/${pluginId}/rate`, data),                 // 为插件评分
+  getTenantPlugins: (tenantId) => api.get(`/platform/plugins/tenant/${tenantId}`),                      // 获取租户已安装的插件列表
+
+  // ---- 租户管理 ----
+  listTenants: (params) => api.get('/platform/tenants', { params }),                                    // 获取租户列表
+  createTenant: (data) => api.post('/platform/tenants', data),                                          // 创建租户
+  getTenant: (tenantId) => api.get(`/platform/tenants/${tenantId}`),                                    // 获取租户详情
+  updateTenant: (tenantId, data) => api.put(`/platform/tenants/${tenantId}`, data),                     // 更新租户信息
+  suspendTenant: (tenantId) => api.post(`/platform/tenants/${tenantId}/suspend`),                       // 暂停租户
+  resumeTenant: (tenantId) => api.post(`/platform/tenants/${tenantId}/resume`),                         // 恢复租户
+  getTenantQuotas: (tenantId) => api.get(`/platform/tenants/${tenantId}/quotas`),                       // 获取租户配额详情
+  generateBilling: (tenantId) => api.post(`/platform/tenants/${tenantId}/billing`),                     // 生成租户账单
+  getBillingHistory: (tenantId, params) => api.get(`/platform/tenants/${tenantId}/billing-history`, { params }), // 获取账单历史
+  getTierInfo: () => api.get('/platform/tiers'),                                                        // 获取租户层级定价信息
+
+  // ---- 行业模块SDK ----
+  listSdkModules: () => api.get('/platform/sdk/modules'),                                               // 获取已注册的行业模块列表
+  getSdkModule: (name) => api.get(`/platform/sdk/modules/${name}`),                                     // 获取模块详情
+  processWithSdkModule: (name, data) => api.post(`/platform/sdk/modules/${name}/process`, data),        // 使用模块处理数据
+  healthCheckModules: () => api.get('/platform/sdk/modules/health'),                                    // 模块健康检查
+}
+
 export default api

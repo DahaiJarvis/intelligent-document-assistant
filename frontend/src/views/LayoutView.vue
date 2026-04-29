@@ -1,5 +1,11 @@
 <template>
   <el-container class="layout-container">
+    <!-- 移动端侧边栏遮罩层，点击可关闭侧边栏 -->
+    <div
+      v-if="themeStore.isMobile && !themeStore.sidebarCollapsed"
+      class="sidebar-overlay"
+      @click="themeStore.toggleSidebar"
+    ></div>
     <el-aside
       :width="themeStore.sidebarCollapsed ? '64px' : '220px'"
       class="layout-aside"
@@ -35,23 +41,27 @@
         </el-menu-item>
         <el-menu-item index="/finance">
           <el-icon><Money /></el-icon>
-          <span>金融模块</span>
+          <span>{{ t('nav.finance') }}</span>
         </el-menu-item>
         <el-menu-item index="/legal">
           <el-icon><Briefcase /></el-icon>
-          <span>法律模块</span>
+          <span>{{ t('nav.legal') }}</span>
         </el-menu-item>
         <el-menu-item index="/compliance">
           <el-icon><Lock /></el-icon>
-          <span>合规与安全</span>
+          <span>{{ t('nav.compliance') }}</span>
         </el-menu-item>
         <el-menu-item index="/collaboration">
           <el-icon><Operation /></el-icon>
-          <span>跨文档协同</span>
+          <span>{{ t('nav.collaboration') }}</span>
         </el-menu-item>
         <el-menu-item index="/gov-medical">
           <el-icon><FirstAidKit /></el-icon>
-          <span>政务/医疗</span>
+          <span>{{ t('nav.govMedical') }}</span>
+        </el-menu-item>
+        <el-menu-item index="/platform">
+          <el-icon><Opportunity /></el-icon>
+          <span>{{ t('nav.platform') }}</span>
         </el-menu-item>
         <el-menu-item v-if="authStore.isSuperAdmin" index="/users">
           <el-icon><UserFilled /></el-icon>
@@ -138,22 +148,26 @@ import ThemeSettings from '../components/common/ThemeSettings.vue'
 import {
   ChatDotRound, Folder, User, UserFilled, DataAnalysis,
   Share, Setting, Connection, Fold, Expand, Sunny, Moon,
-  Brush, SwitchButton, Operation, Money, Briefcase, Lock, FirstAidKit,
+  Brush, SwitchButton, Operation, Money, Briefcase, Lock, FirstAidKit, Opportunity,
 } from '@element-plus/icons-vue'
 
 const route = useRoute()
 const router = useRouter()
-const authStore = useAuthStore()
-const themeStore = useThemeStore()
-const { t } = useI18n()
+const authStore = useAuthStore()       // 认证状态管理（用户信息、角色判断）
+const themeStore = useThemeStore()     // 主题状态管理（暗色模式、侧边栏折叠、移动端适配）
+const { t } = useI18n()                // 国际化翻译函数
 
+// 当前路由路径，用于侧边栏菜单高亮
 const currentRoute = computed(() => route.path)
+// 当前语言标识，用于语言切换下拉框高亮
 const currentLocale = computed(() => getLocale())
 
+/** 切换界面语言 */
 function handleLocaleChange(locale) {
   setLocale(locale)
 }
 
+/** 退出登录，清除认证状态并跳转登录页 */
 function handleLogout() {
   authStore.logout()
   router.push('/login')
@@ -164,6 +178,17 @@ function handleLogout() {
 .layout-container {
   height: 100vh;
   overflow: hidden;
+  position: relative;
+}
+
+.sidebar-overlay {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background: rgba(0, 0, 0, 0.5);
+  z-index: 999;
 }
 
 .layout-aside {

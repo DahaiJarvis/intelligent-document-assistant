@@ -33,16 +33,16 @@ class APIKey(db.Model):
     tenant_id = db.Column(
         db.String(36), db.ForeignKey("tenants.id"), nullable=False, index=True
     )
-    name = db.Column(db.String(100), nullable=False)
-    key_prefix = db.Column(db.String(8), nullable=False, index=True)
-    key_hash = db.Column(db.String(64), nullable=False, unique=True)
-    secret = db.Column(db.String(64), nullable=False)
-    status = db.Column(db.String(20), nullable=False, default="active")
-    scopes = db.Column(db.Text, nullable=True, default="read")
-    rate_limit = db.Column(db.Integer, nullable=False, default=100)
-    total_calls = db.Column(db.Integer, nullable=False, default=0)
-    last_used_at = db.Column(db.DateTime, nullable=True)
-    expires_at = db.Column(db.DateTime, nullable=True)
+    name = db.Column(db.String(100), nullable=False)                # 密钥名称，用户自定义
+    key_prefix = db.Column(db.String(8), nullable=False, index=True)  # 密钥前缀（前8位），用于展示和快速检索
+    key_hash = db.Column(db.String(64), nullable=False, unique=True)  # 密钥SHA256哈希，用于验证（不存储原始密钥）
+    secret = db.Column(db.String(64), nullable=False)                # 随机生成的签名密钥
+    status = db.Column(db.String(20), nullable=False, default="active")  # 状态：active/revoked
+    scopes = db.Column(db.Text, nullable=True, default="read")       # 权限范围：read/write等
+    rate_limit = db.Column(db.Integer, nullable=False, default=100)  # 频率限制（次/分钟）
+    total_calls = db.Column(db.Integer, nullable=False, default=0)   # 累计调用次数
+    last_used_at = db.Column(db.DateTime, nullable=True)             # 最后使用时间
+    expires_at = db.Column(db.DateTime, nullable=True)               # 过期时间，为None表示永不过期
     created_at = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
     updated_at = db.Column(
         db.DateTime,
@@ -121,30 +121,30 @@ class Plugin(db.Model):
     __tablename__ = "plugins"
 
     id = db.Column(db.String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
-    name = db.Column(db.String(100), nullable=False, unique=True)
-    display_name = db.Column(db.String(200), nullable=False)
-    description = db.Column(db.Text, nullable=True)
-    version = db.Column(db.String(20), nullable=False)
-    author = db.Column(db.String(100), nullable=False)
-    author_email = db.Column(db.String(120), nullable=True)
-    category = db.Column(db.String(50), nullable=False, default="industry")
-    industry = db.Column(db.String(50), nullable=True)
-    status = db.Column(db.String(20), nullable=False, default="pending")
-    package_path = db.Column(db.String(500), nullable=True)
-    icon_url = db.Column(db.String(500), nullable=True)
-    homepage_url = db.Column(db.String(500), nullable=True)
-    config_schema = db.Column(db.Text, nullable=True)
-    entry_module = db.Column(db.String(200), nullable=False)
-    permissions = db.Column(db.Text, nullable=True)
-    min_platform_version = db.Column(db.String(20), nullable=True)
-    max_platform_version = db.Column(db.String(20), nullable=True)
-    download_count = db.Column(db.Integer, nullable=False, default=0)
-    rating_score = db.Column(db.Float, nullable=False, default=0.0)
-    rating_count = db.Column(db.Integer, nullable=False, default=0)
-    review_comment = db.Column(db.Text, nullable=True)
-    reviewed_by = db.Column(db.String(36), nullable=True)
-    reviewed_at = db.Column(db.DateTime, nullable=True)
-    submitted_by = db.Column(db.String(36), nullable=False)
+    name = db.Column(db.String(100), nullable=False, unique=True)    # 插件唯一标识名（英文）
+    display_name = db.Column(db.String(200), nullable=False)         # 插件展示名称（中文）
+    description = db.Column(db.Text, nullable=True)                  # 插件描述
+    version = db.Column(db.String(20), nullable=False)               # 版本号（语义化版本，如1.0.0）
+    author = db.Column(db.String(100), nullable=False)               # 作者
+    author_email = db.Column(db.String(120), nullable=True)          # 作者邮箱
+    category = db.Column(db.String(50), nullable=False, default="industry")  # 类别：industry/utility/integration等
+    industry = db.Column(db.String(50), nullable=True)               # 行业标识：financial/legal/medical等
+    status = db.Column(db.String(20), nullable=False, default="pending")  # 状态：pending/approved/rejected/published/unpublished/disabled
+    package_path = db.Column(db.String(500), nullable=True)          # 插件包存储路径
+    icon_url = db.Column(db.String(500), nullable=True)              # 插件图标URL
+    homepage_url = db.Column(db.String(500), nullable=True)          # 插件主页URL
+    config_schema = db.Column(db.Text, nullable=True)                # 配置项JSON Schema
+    entry_module = db.Column(db.String(200), nullable=False)         # 入口模块（格式：module_path:ClassName）
+    permissions = db.Column(db.Text, nullable=True)                  # 所需权限列表（JSON数组）
+    min_platform_version = db.Column(db.String(20), nullable=True)   # 最低平台版本要求
+    max_platform_version = db.Column(db.String(20), nullable=True)   # 最高平台版本要求
+    download_count = db.Column(db.Integer, nullable=False, default=0)  # 下载/安装次数
+    rating_score = db.Column(db.Float, nullable=False, default=0.0)  # 平均评分（1-5）
+    rating_count = db.Column(db.Integer, nullable=False, default=0)  # 评分人数
+    review_comment = db.Column(db.Text, nullable=True)               # 审核意见
+    reviewed_by = db.Column(db.String(36), nullable=True)            # 审核人ID
+    reviewed_at = db.Column(db.DateTime, nullable=True)              # 审核时间
+    submitted_by = db.Column(db.String(36), nullable=False)          # 提交人ID
     tenant_id = db.Column(
         db.String(36), db.ForeignKey("tenants.id"), nullable=True, index=True
     )
@@ -209,17 +209,17 @@ class Tenant(db.Model):
     __tablename__ = "tenants"
 
     id = db.Column(db.String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
-    name = db.Column(db.String(100), nullable=False)
-    code = db.Column(db.String(50), nullable=False, unique=True)
-    tier = db.Column(db.String(20), nullable=False, default="free")
-    status = db.Column(db.String(20), nullable=False, default="active")
-    contact_name = db.Column(db.String(100), nullable=True)
-    contact_email = db.Column(db.String(120), nullable=True)
-    contact_phone = db.Column(db.String(20), nullable=True)
-    config = db.Column(db.Text, nullable=True)
-    max_api_keys = db.Column(db.Integer, nullable=False, default=5)
-    max_plugins = db.Column(db.Integer, nullable=False, default=10)
-    expires_at = db.Column(db.DateTime, nullable=True)
+    name = db.Column(db.String(100), nullable=False)                 # 租户名称
+    code = db.Column(db.String(50), nullable=False, unique=True)     # 租户编码（唯一标识，如company_a）
+    tier = db.Column(db.String(20), nullable=False, default="free")  # 租户层级：free/standard/professional/enterprise
+    status = db.Column(db.String(20), nullable=False, default="active")  # 状态：active/suspended
+    contact_name = db.Column(db.String(100), nullable=True)          # 联系人姓名
+    contact_email = db.Column(db.String(120), nullable=True)         # 联系人邮箱
+    contact_phone = db.Column(db.String(20), nullable=True)          # 联系人电话
+    config = db.Column(db.Text, nullable=True)                       # 租户自定义配置（JSON格式）
+    max_api_keys = db.Column(db.Integer, nullable=False, default=5)  # 最大API密钥数（-1表示无限）
+    max_plugins = db.Column(db.Integer, nullable=False, default=10)  # 最大插件安装数（-1表示无限）
+    expires_at = db.Column(db.DateTime, nullable=True)               # 租户过期时间
     created_at = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
     updated_at = db.Column(
         db.DateTime,
@@ -272,11 +272,11 @@ class TenantQuota(db.Model):
     tenant_id = db.Column(
         db.String(36), db.ForeignKey("tenants.id"), nullable=False, index=True
     )
-    quota_type = db.Column(db.String(50), nullable=False)
-    quota_limit = db.Column(db.Integer, nullable=False, default=0)
-    quota_used = db.Column(db.Integer, nullable=False, default=0)
-    period = db.Column(db.String(20), nullable=False, default="monthly")
-    reset_at = db.Column(db.DateTime, nullable=True)
+    quota_type = db.Column(db.String(50), nullable=False)            # 配额类型：api_calls/documents/storage/knowledge_bases/team_members
+    quota_limit = db.Column(db.Integer, nullable=False, default=0)   # 配额上限（-1表示无限）
+    quota_used = db.Column(db.Integer, nullable=False, default=0)    # 已使用量
+    period = db.Column(db.String(20), nullable=False, default="monthly")  # 配额周期：monthly/yearly
+    reset_at = db.Column(db.DateTime, nullable=True)                 # 配额重置时间
     created_at = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
     updated_at = db.Column(
         db.DateTime,
@@ -286,7 +286,7 @@ class TenantQuota(db.Model):
 
     __table_args__ = (
         db.UniqueConstraint("tenant_id", "quota_type", "period", name="uq_tenant_quota_type_period"),
-    )
+    )  # 同一租户同一配额类型同一周期唯一
 
     tenant = db.relationship("Tenant", backref=db.backref("quotas", lazy="dynamic"))
 
@@ -335,16 +335,16 @@ class BillingRecord(db.Model):
     tenant_id = db.Column(
         db.String(36), db.ForeignKey("tenants.id"), nullable=False, index=True
     )
-    billing_type = db.Column(db.String(50), nullable=False)
-    description = db.Column(db.String(500), nullable=True)
-    quantity = db.Column(db.Integer, nullable=False, default=1)
-    unit_price = db.Column(db.Float, nullable=False, default=0.0)
-    total_amount = db.Column(db.Float, nullable=False, default=0.0)
-    currency = db.Column(db.String(3), nullable=False, default="CNY")
-    status = db.Column(db.String(20), nullable=False, default="pending")
-    period_start = db.Column(db.DateTime, nullable=True)
-    period_end = db.Column(db.DateTime, nullable=True)
-    paid_at = db.Column(db.DateTime, nullable=True)
+    billing_type = db.Column(db.String(50), nullable=False)          # 计费类型：api_call/document/storage/plugin/subscription
+    description = db.Column(db.String(500), nullable=True)            # 费用描述
+    quantity = db.Column(db.Integer, nullable=False, default=1)       # 数量
+    unit_price = db.Column(db.Float, nullable=False, default=0.0)     # 单价（元）
+    total_amount = db.Column(db.Float, nullable=False, default=0.0)   # 总金额（元）= unit_price x quantity
+    currency = db.Column(db.String(3), nullable=False, default="CNY") # 币种
+    status = db.Column(db.String(20), nullable=False, default="pending")  # 状态：pending/paid/cancelled
+    period_start = db.Column(db.DateTime, nullable=True)              # 计费周期开始时间
+    period_end = db.Column(db.DateTime, nullable=True)                # 计费周期结束时间
+    paid_at = db.Column(db.DateTime, nullable=True)                   # 支付时间
     created_at = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
 
     tenant = db.relationship("Tenant", backref=db.backref("billing_records", lazy="dynamic"))
@@ -381,15 +381,15 @@ class PluginInstallation(db.Model):
     plugin_id = db.Column(
         db.String(36), db.ForeignKey("plugins.id"), nullable=False, index=True
     )
-    status = db.Column(db.String(20), nullable=False, default="installed")
-    config = db.Column(db.Text, nullable=True)
-    installed_by = db.Column(db.String(36), nullable=False)
+    status = db.Column(db.String(20), nullable=False, default="installed")  # 状态：installed/uninstalled
+    config = db.Column(db.Text, nullable=True)                    # 插件配置（JSON格式）
+    installed_by = db.Column(db.String(36), nullable=False)       # 安装者用户ID
     installed_at = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
-    uninstalled_at = db.Column(db.DateTime, nullable=True)
+    uninstalled_at = db.Column(db.DateTime, nullable=True)        # 卸载时间
 
     __table_args__ = (
         db.UniqueConstraint("tenant_id", "plugin_id", name="uq_tenant_plugin"),
-    )
+    )  # 同一租户同一插件只能有一条安装记录
 
     tenant = db.relationship("Tenant", backref=db.backref("installations", lazy="dynamic"))
     plugin = db.relationship("Plugin", backref=db.backref("installations", lazy="dynamic"))
@@ -421,16 +421,16 @@ class APIAccessLog(db.Model):
     __tablename__ = "api_access_logs"
 
     id = db.Column(db.String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
-    api_key_id = db.Column(db.String(36), nullable=False, index=True)
-    tenant_id = db.Column(db.String(36), nullable=False, index=True)
-    endpoint = db.Column(db.String(200), nullable=False)
-    method = db.Column(db.String(10), nullable=False)
-    status_code = db.Column(db.Integer, nullable=False)
-    response_time = db.Column(db.Float, nullable=True)
-    ip_address = db.Column(db.String(45), nullable=True)
-    user_agent = db.Column(db.String(500), nullable=True)
-    request_params = db.Column(db.Text, nullable=True)
-    error_message = db.Column(db.String(500), nullable=True)
+    api_key_id = db.Column(db.String(36), nullable=False, index=True)   # API密钥ID
+    tenant_id = db.Column(db.String(36), nullable=False, index=True)     # 租户ID
+    endpoint = db.Column(db.String(200), nullable=False)                 # 请求的API端点路径
+    method = db.Column(db.String(10), nullable=False)                    # HTTP方法（GET/POST/PUT/DELETE）
+    status_code = db.Column(db.Integer, nullable=False)                  # HTTP响应状态码
+    response_time = db.Column(db.Float, nullable=True)                   # 响应时间（秒）
+    ip_address = db.Column(db.String(45), nullable=True)                 # 请求IP地址（兼容IPv6）
+    user_agent = db.Column(db.String(500), nullable=True)                # 浏览器User-Agent
+    request_params = db.Column(db.Text, nullable=True)                   # 请求参数（JSON格式，脱敏后存储）
+    error_message = db.Column(db.String(500), nullable=True)             # 错误信息
     created_at = db.Column(
         db.DateTime, default=lambda: datetime.now(timezone.utc), index=True
     )

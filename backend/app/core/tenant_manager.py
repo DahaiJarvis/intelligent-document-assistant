@@ -17,24 +17,27 @@ from app.utils.logger import logger
 
 
 # 租户层级与默认配额
+# 每个层级定义了：label（展示名称）、description（描述）、max_api_keys（最大密钥数）、
+# max_plugins（最大插件数）、quotas（各维度配额限制）、pricing（定价方案）
+# -1 表示无限制（企业版）
 TENANT_TIERS = {
     "free": {
         "label": "免费版",
         "description": "适合个人用户和小团队试用",
-        "max_api_keys": 2,
-        "max_plugins": 5,
+        "max_api_keys": 2,           # 最多2个API密钥
+        "max_plugins": 5,            # 最多安装5个插件
         "quotas": {
-            "api_calls": {"limit": 1000, "period": "monthly"},
-            "documents": {"limit": 100, "period": "monthly"},
-            "storage": {"limit": 500, "period": "monthly"},
-            "knowledge_bases": {"limit": 3, "period": "yearly"},
-            "team_members": {"limit": 3, "period": "yearly"},
+            "api_calls": {"limit": 1000, "period": "monthly"},       # 每月1000次API调用
+            "documents": {"limit": 100, "period": "monthly"},        # 每月100次文档处理
+            "storage": {"limit": 500, "period": "monthly"},          # 每月500MB存储
+            "knowledge_bases": {"limit": 3, "period": "yearly"},     # 每年3个知识库
+            "team_members": {"limit": 3, "period": "yearly"},        # 每年3个团队成员
         },
         "pricing": {
-            "api_call": 0.0,
+            "api_call": 0.0,          # 免费版不按量计费
             "document": 0.0,
             "storage_per_gb": 0.0,
-            "monthly_fee": 0.0,
+            "monthly_fee": 0.0,       # 月度订阅费
         },
     },
     "standard": {
@@ -45,15 +48,15 @@ TENANT_TIERS = {
         "quotas": {
             "api_calls": {"limit": 50000, "period": "monthly"},
             "documents": {"limit": 5000, "period": "monthly"},
-            "storage": {"limit": 5000, "period": "monthly"},
+            "storage": {"limit": 5000, "period": "monthly"},         # 5000MB = 约5GB
             "knowledge_bases": {"limit": 20, "period": "yearly"},
             "team_members": {"limit": 20, "period": "yearly"},
         },
         "pricing": {
-            "api_call": 0.002,
-            "document": 0.05,
-            "storage_per_gb": 2.0,
-            "monthly_fee": 299.0,
+            "api_call": 0.002,        # 每次API调用0.002元
+            "document": 0.05,         # 每次文档处理0.05元
+            "storage_per_gb": 2.0,    # 每GB存储2元
+            "monthly_fee": 299.0,     # 月度订阅费299元
         },
     },
     "professional": {
@@ -64,12 +67,12 @@ TENANT_TIERS = {
         "quotas": {
             "api_calls": {"limit": 500000, "period": "monthly"},
             "documents": {"limit": 50000, "period": "monthly"},
-            "storage": {"limit": 50000, "period": "monthly"},
+            "storage": {"limit": 50000, "period": "monthly"},        # 50000MB = 约50GB
             "knowledge_bases": {"limit": 100, "period": "yearly"},
             "team_members": {"limit": 100, "period": "yearly"},
         },
         "pricing": {
-            "api_call": 0.001,
+            "api_call": 0.001,        # 单价更低，规模效应
             "document": 0.03,
             "storage_per_gb": 1.5,
             "monthly_fee": 999.0,
@@ -78,7 +81,7 @@ TENANT_TIERS = {
     "enterprise": {
         "label": "企业版",
         "description": "适合大型企业和集团定制化部署",
-        "max_api_keys": -1,
+        "max_api_keys": -1,           # -1 表示无限制
         "max_plugins": -1,
         "quotas": {
             "api_calls": {"limit": -1, "period": "monthly"},
@@ -88,10 +91,10 @@ TENANT_TIERS = {
             "team_members": {"limit": -1, "period": "yearly"},
         },
         "pricing": {
-            "api_call": 0.0005,
+            "api_call": 0.0005,       # 企业版最低单价
             "document": 0.02,
             "storage_per_gb": 1.0,
-            "monthly_fee": 0.0,
+            "monthly_fee": 0.0,       # 企业版按需定制，不设固定月费
         },
     },
 }
@@ -133,6 +136,7 @@ class TenantManager:
             return {"status": "error", "error": f"不支持的租户层级: {tier}"}
 
         try:
+            from app.extensions import db
             from app.models.platform import Tenant
             existing = Tenant.query.filter_by(code=code).first()
             if existing:
@@ -152,7 +156,6 @@ class TenantManager:
                 max_plugins=tier_config["max_plugins"],
             )
 
-            from app.extensions import db
             db.session.add(tenant)
             db.session.flush()
 
@@ -167,6 +170,7 @@ class TenantManager:
                 "message": f"租户 {name} 创建成功",
             }
         except Exception as e:
+            db.session.rollback()
             logger.error("Tenant creation failed: %s", str(e))
             return {"status": "error", "error": str(e)}
 
@@ -174,12 +178,17 @@ class TenantManager:
         """
         初始化租户配额
 
-        根据租户层级设置默认配额限制。
+        根据租户层级设置默认配额限制，并为每个配额计算重置时间：
+        - monthly配额：下月1号重置
+        - yearly配额：明年同月1号重置
+        注意：此方法在db.session.flush()之后调用，tenant_id已可用，
+        但需要在外部方法中统一commit。
 
         Args:
             tenant_id: 租户ID
-            tier: 租户层级
+            tier: 租户层级（free/standard/professional/enterprise）
         """
+        from app.extensions import db
         from app.models.platform import TenantQuota
         tier_config = TENANT_TIERS.get(tier, TENANT_TIERS["free"])
 
@@ -204,7 +213,6 @@ class TenantManager:
                 period=period,
                 reset_at=reset_at,
             )
-            from app.extensions import db
             db.session.add(quota)
 
     def get_tenant(self, tenant_id: str) -> Optional[Dict[str, Any]]:
@@ -291,6 +299,7 @@ class TenantManager:
             更新结果
         """
         try:
+            from app.extensions import db
             from app.models.platform import Tenant
             tenant = Tenant.query.get(tenant_id)
             if not tenant:
@@ -313,11 +322,11 @@ class TenantManager:
                     return {"status": "error", "error": f"不支持的租户层级: {new_tier}"}
                 self._upgrade_tenant_tier(tenant, new_tier)
 
-            from app.extensions import db
             db.session.commit()
 
             return {"status": "success", "tenant_id": tenant_id}
         except Exception as e:
+            db.session.rollback()
             logger.error("Tenant update failed: %s", str(e))
             return {"status": "error", "error": str(e)}
 
@@ -325,11 +334,12 @@ class TenantManager:
         """
         升级租户层级
 
-        更新租户层级和对应的配额限制。
+        更新租户层级和对应的配额限制。仅更新配额上限，不重置已使用量。
+        升级后配额上限变大，已使用量保持不变，租户立即可用更多资源。
 
         Args:
-            tenant: 租户对象
-            new_tier: 新层级
+            tenant: 租户ORM对象（非ID）
+            new_tier: 新层级（free/standard/professional/enterprise）
         """
         tier_config = TENANT_TIERS[new_tier]
         tenant.tier = new_tier
@@ -346,36 +356,38 @@ class TenantManager:
     def suspend_tenant(self, tenant_id: str, reason: Optional[str] = None) -> Dict[str, Any]:
         """暂停租户"""
         try:
+            from app.extensions import db
             from app.models.platform import Tenant
             tenant = Tenant.query.get(tenant_id)
             if not tenant:
                 return {"status": "error", "error": "租户不存在"}
 
             tenant.status = "suspended"
-            from app.extensions import db
             db.session.commit()
 
             logger.info("Tenant suspended: %s, reason: %s", tenant_id, reason)
             return {"status": "success", "message": "租户已暂停"}
         except Exception as e:
+            db.session.rollback()
             logger.error("Tenant suspend failed: %s", str(e))
             return {"status": "error", "error": str(e)}
 
     def resume_tenant(self, tenant_id: str) -> Dict[str, Any]:
         """恢复租户"""
         try:
+            from app.extensions import db
             from app.models.platform import Tenant
             tenant = Tenant.query.get(tenant_id)
             if not tenant:
                 return {"status": "error", "error": "租户不存在"}
 
             tenant.status = "active"
-            from app.extensions import db
             db.session.commit()
 
             logger.info("Tenant resumed: %s", tenant_id)
             return {"status": "success", "message": "租户已恢复"}
         except Exception as e:
+            db.session.rollback()
             logger.error("Tenant resume failed: %s", str(e))
             return {"status": "error", "error": str(e)}
 
@@ -405,6 +417,7 @@ class TenantManager:
             重置结果
         """
         try:
+            from app.extensions import db
             from app.models.platform import TenantQuota
             query = TenantQuota.query.filter_by(period="monthly")
             if tenant_id:
@@ -420,13 +433,90 @@ class TenantManager:
                 quota.reset_at = datetime(next_year, next_month, 1, tzinfo=timezone.utc)
                 reset_count += 1
 
-            from app.extensions import db
             db.session.commit()
 
             logger.info("Monthly quotas reset: %d quotas", reset_count)
             return {"status": "success", "reset_count": reset_count}
         except Exception as e:
+            db.session.rollback()
             logger.error("Quota reset failed: %s", str(e))
+            return {"status": "error", "error": str(e)}
+
+    def record_billing(
+        self,
+        tenant_id: str,
+        billing_type: str,
+        quantity: int,
+        description: Optional[str] = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        """
+        记录租户计费
+
+        根据计费类型和数量记录计费，并同步扣减对应配额的已使用量。
+
+        Args:
+            tenant_id: 租户ID
+            billing_type: 计费类型（api_call/document/storage）
+            quantity: 数量
+            description: 描述
+            **kwargs: 额外参数（如tier）
+
+        Returns:
+            计费记录结果
+        """
+        try:
+            from app.extensions import db
+            from app.models.platform import BillingRecord, TenantQuota
+
+            # 根据计费类型确定单价
+            tier = kwargs.get("tier", "free")
+            pricing = TENANT_TIERS.get(tier, TENANT_TIERS["free"])["pricing"]
+            unit_price = pricing.get(billing_type, 0.0)
+
+            # 计算总金额 = 单价 x 数量
+            total_amount = unit_price * quantity
+
+            # 创建计费记录
+            billing = BillingRecord(
+                tenant_id=tenant_id,
+                billing_type=billing_type,
+                quantity=quantity,
+                unit_price=unit_price,
+                total_amount=total_amount,
+                description=description,
+            )
+            db.session.add(billing)
+
+            # 同步扣减对应配额的已使用量
+            quota_type_map = {
+                "api_call": "api_calls",
+                "document": "documents",
+                "storage": "storage",
+            }
+            quota_type = quota_type_map.get(billing_type)
+            if quota_type:
+                quota = TenantQuota.query.filter_by(
+                    tenant_id=tenant_id,
+                    quota_type=quota_type,
+                ).first()
+                if quota:
+                    quota.quota_used += quantity
+
+            db.session.commit()
+
+            logger.info(
+                "Billing recorded: tenant=%s, type=%s, qty=%d, amount=%.4f",
+                tenant_id, billing_type, quantity, total_amount,
+            )
+            return {
+                "status": "success",
+                "billing_id": billing.id,
+                "total_amount": total_amount,
+            }
+        except Exception as e:
+            db.session.rollback()
+            logger.error("Billing record failed: %s", str(e))
             return {"status": "error", "error": str(e)}
 
     def generate_billing(
@@ -439,16 +529,22 @@ class TenantManager:
         生成租户账单
 
         基于租户层级定价和实际使用量生成账单明细。
+        账单包含两部分：
+        1. 订阅费：固定月费（免费版和企业版无月费）
+        2. 按量计费：根据各配额维度的实际使用量 x 单价计算
+
+        默认计费周期为当月1号到下月1号。
 
         Args:
             tenant_id: 租户ID
-            period_start: 计费周期开始时间
-            period_end: 计费周期结束时间
+            period_start: 计费周期开始时间，默认当月1号
+            period_end: 计费周期结束时间，默认下月1号
 
         Returns:
-            账单生成结果
+            账单生成结果，包含total_amount（总金额）和records（明细列表）
         """
         try:
+            from app.extensions import db
             from app.models.platform import Tenant, TenantQuota, BillingRecord
             tenant = Tenant.query.get(tenant_id)
             if not tenant:
@@ -484,7 +580,6 @@ class TenantManager:
                     period_end=period_end,
                     status="pending",
                 )
-                from app.extensions import db
                 db.session.add(record)
                 records.append(record)
                 total_amount += monthly_fee
@@ -506,7 +601,6 @@ class TenantManager:
                             period_end=period_end,
                             status="pending",
                         )
-                        from app.extensions import db
                         db.session.add(record)
                         records.append(record)
                         total_amount += amount
@@ -526,7 +620,6 @@ class TenantManager:
                             period_end=period_end,
                             status="pending",
                         )
-                        from app.extensions import db
                         db.session.add(record)
                         records.append(record)
                         total_amount += amount
@@ -547,7 +640,6 @@ class TenantManager:
                             period_end=period_end,
                             status="pending",
                         )
-                        from app.extensions import db
                         db.session.add(record)
                         records.append(record)
                         total_amount += amount
@@ -565,6 +657,7 @@ class TenantManager:
                 "record_count": len(records),
             }
         except Exception as e:
+            db.session.rollback()
             logger.error("Billing generation failed: %s", str(e))
             return {"status": "error", "error": str(e)}
 

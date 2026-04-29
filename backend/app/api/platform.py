@@ -8,12 +8,85 @@
 4. 多租户管理 - 租户创建/配额/计费
 """
 
-from flask import Blueprint, request, jsonify
+import functools
+
+from flask import Blueprint, request, jsonify, g
 
 from app.security.auth import login_required, admin_required
 from app.utils.logger import logger
 
 platform_bp = Blueprint("platform", __name__, url_prefix="/api/platform")
+
+
+def _sanitize_error(e: Exception) -> str:
+    """
+    错误信息脱敏，避免在响应中暴露内部实现细节
+    
+    将异常详情记录到日志中，但返回给客户端的是通用错误提示，
+    防止泄露数据库结构、文件路径等敏感信息。
+    """
+    logger.error("Internal error: %s", str(e))
+    return "服务器内部错误，请稍后重试"
+
+
+def _validate_pagination() -> tuple:
+    """
+    校验分页参数，返回(page, page_size)
+    
+    从URL查询参数中提取page和page_size，进行类型转换和边界校验：
+    - page: 最小为1，非数字默认为1
+    - page_size: 范围1-100，非数字默认为20
+    """
+    try:
+        page = max(1, int(request.args.get("page", 1)))
+    except (ValueError, TypeError):
+        page = 1
+    try:
+        page_size = max(1, min(100, int(request.args.get("page_size", 20))))
+    except (ValueError, TypeError):
+        page_size = 20
+    return page, page_size
+
+
+def api_key_required(f):
+    """
+    API Key认证装饰器
+
+    用于外部API端点的认证，从请求头中提取API Key并验证。
+    请求头格式：Authorization: Bearer <api_key>
+    """
+    @functools.wraps(f)
+    def decorated(*args, **kwargs):
+        auth_header = request.headers.get("Authorization", "")
+        if not auth_header.startswith("Bearer "):
+            return jsonify({"code": 401, "message": "缺少API Key认证信息"}), 401
+
+        raw_key = auth_header[7:]
+        if not raw_key:
+            return jsonify({"code": 401, "message": "API Key不能为空"}), 401
+
+        try:
+            from app.core.api_platform import APIPlatformManager
+            manager = APIPlatformManager()
+            key_info = manager.validate_api_key(raw_key)
+            if not key_info:
+                return jsonify({"code": 401, "message": "API Key无效或已过期"}), 401
+
+            # 检查频率限制
+            if not manager.check_rate_limit(key_info["tenant_id"], raw_key):
+                return jsonify({"code": 429, "message": "API调用频率超限，请稍后重试"}), 429
+
+            # 检查配额
+            if not manager.check_quota(key_info["tenant_id"], "api_calls"):
+                return jsonify({"code": 403, "message": "API调用配额已用尽"}), 403
+
+            # 将认证信息存入g对象供后续使用
+            g.api_key_info = key_info
+            return f(*args, **kwargs)
+        except Exception as e:
+            return jsonify({"code": 500, "message": _sanitize_error(e)}), 500
+
+    return decorated
 
 
 # ==================== API密钥管理 ====================
@@ -79,8 +152,7 @@ def create_api_key():
 
         return jsonify({"code": 200, "data": result})
     except Exception as e:
-        logger.error("Create API key failed: %s", str(e))
-        return jsonify({"code": 500, "message": f"创建API密钥失败: {str(e)}"}), 500
+        return jsonify({"code": 500, "message": _sanitize_error(e)}), 500
 
 
 @platform_bp.route("/api-keys", methods=["GET"])
@@ -103,8 +175,7 @@ def list_api_keys():
             "total": len(keys),
         })
     except Exception as e:
-        logger.error("List API keys failed: %s", str(e))
-        return jsonify({"code": 500, "message": f"获取API密钥列表失败: {str(e)}"}), 500
+        return jsonify({"code": 500, "message": _sanitize_error(e)}), 500
 
 
 @platform_bp.route("/api-keys/<key_id>", methods=["DELETE"])
@@ -123,8 +194,7 @@ def revoke_api_key(key_id):
 
         return jsonify({"code": 200, "message": "API密钥已吊销"})
     except Exception as e:
-        logger.error("Revoke API key failed: %s", str(e))
-        return jsonify({"code": 500, "message": f"吊销API密钥失败: {str(e)}"}), 500
+        return jsonify({"code": 500, "message": _sanitize_error(e)}), 500
 
 
 # ==================== API文档与统计 ====================
@@ -139,8 +209,7 @@ def get_api_docs():
         docs = manager.generate_api_docs()
         return jsonify({"code": 200, "data": docs})
     except Exception as e:
-        logger.error("Get API docs failed: %s", str(e))
-        return jsonify({"code": 500, "message": f"获取API文档失败: {str(e)}"}), 500
+        return jsonify({"code": 500, "message": _sanitize_error(e)}), 500
 
 
 @platform_bp.route("/api-endpoints", methods=["GET"])
@@ -153,8 +222,7 @@ def get_api_endpoints():
         endpoints = manager.get_endpoint_list()
         return jsonify({"code": 200, "data": endpoints})
     except Exception as e:
-        logger.error("Get API endpoints failed: %s", str(e))
-        return jsonify({"code": 500, "message": f"获取API端点列表失败: {str(e)}"}), 500
+        return jsonify({"code": 500, "message": _sanitize_error(e)}), 500
 
 
 @platform_bp.route("/api-stats/<tenant_id>", methods=["GET"])
@@ -167,8 +235,7 @@ def get_api_stats(tenant_id):
         stats = manager.get_call_stats(tenant_id)
         return jsonify({"code": 200, "data": stats})
     except Exception as e:
-        logger.error("Get API stats failed: %s", str(e))
-        return jsonify({"code": 500, "message": f"获取API统计失败: {str(e)}"}), 500
+        return jsonify({"code": 500, "message": _sanitize_error(e)}), 500
 
 
 # ==================== 插件市场 ====================
@@ -212,8 +279,7 @@ def submit_plugin():
         else:
             return jsonify({"code": 400, "message": result.get("error", "提交失败"), "data": result}), 400
     except Exception as e:
-        logger.error("Submit plugin failed: %s", str(e))
-        return jsonify({"code": 500, "message": f"提交插件失败: {str(e)}"}), 500
+        return jsonify({"code": 500, "message": _sanitize_error(e)}), 500
 
 
 @platform_bp.route("/plugins/<plugin_id>/review", methods=["POST"])
@@ -248,8 +314,7 @@ def review_plugin(plugin_id):
         else:
             return jsonify({"code": 400, "message": result.get("error", "审核失败")}), 400
     except Exception as e:
-        logger.error("Review plugin failed: %s", str(e))
-        return jsonify({"code": 500, "message": f"审核插件失败: {str(e)}"}), 500
+        return jsonify({"code": 500, "message": _sanitize_error(e)}), 500
 
 
 @platform_bp.route("/plugins/<plugin_id>/publish", methods=["POST"])
@@ -266,8 +331,7 @@ def publish_plugin(plugin_id):
         else:
             return jsonify({"code": 400, "message": result.get("error", "发布失败")}), 400
     except Exception as e:
-        logger.error("Publish plugin failed: %s", str(e))
-        return jsonify({"code": 500, "message": f"发布插件失败: {str(e)}"}), 500
+        return jsonify({"code": 500, "message": _sanitize_error(e)}), 500
 
 
 @platform_bp.route("/plugins/market", methods=["GET"])
@@ -277,8 +341,7 @@ def get_market_plugins():
     category = request.args.get("category")
     industry = request.args.get("industry")
     keyword = request.args.get("keyword")
-    page = int(request.args.get("page", 1))
-    page_size = int(request.args.get("page_size", 20))
+    page, page_size = _validate_pagination()
 
     try:
         from app.core.plugin_market import PluginMarketManager
@@ -292,8 +355,7 @@ def get_market_plugins():
         )
         return jsonify({"code": 200, "data": result})
     except Exception as e:
-        logger.error("Get market plugins failed: %s", str(e))
-        return jsonify({"code": 500, "message": f"获取插件市场列表失败: {str(e)}"}), 500
+        return jsonify({"code": 500, "message": _sanitize_error(e)}), 500
 
 
 @platform_bp.route("/plugins/install", methods=["POST"])
@@ -329,8 +391,7 @@ def install_plugin():
         else:
             return jsonify({"code": 400, "message": result.get("error", "安装失败")}), 400
     except Exception as e:
-        logger.error("Install plugin failed: %s", str(e))
-        return jsonify({"code": 500, "message": f"安装插件失败: {str(e)}"}), 500
+        return jsonify({"code": 500, "message": _sanitize_error(e)}), 500
 
 
 @platform_bp.route("/plugins/uninstall", methods=["POST"])
@@ -362,8 +423,7 @@ def uninstall_plugin():
         else:
             return jsonify({"code": 400, "message": result.get("error", "卸载失败")}), 400
     except Exception as e:
-        logger.error("Uninstall plugin failed: %s", str(e))
-        return jsonify({"code": 500, "message": f"卸载插件失败: {str(e)}"}), 500
+        return jsonify({"code": 500, "message": _sanitize_error(e)}), 500
 
 
 @platform_bp.route("/plugins/<plugin_id>/rate", methods=["POST"])
@@ -391,8 +451,7 @@ def rate_plugin(plugin_id):
         else:
             return jsonify({"code": 400, "message": result.get("error", "评分失败")}), 400
     except Exception as e:
-        logger.error("Rate plugin failed: %s", str(e))
-        return jsonify({"code": 500, "message": f"评分插件失败: {str(e)}"}), 500
+        return jsonify({"code": 500, "message": _sanitize_error(e)}), 500
 
 
 @platform_bp.route("/plugins/tenant/<tenant_id>", methods=["GET"])
@@ -405,8 +464,7 @@ def get_tenant_plugins(tenant_id):
         result = manager.get_tenant_plugins(tenant_id)
         return jsonify({"code": 200, "data": result})
     except Exception as e:
-        logger.error("Get tenant plugins failed: %s", str(e))
-        return jsonify({"code": 500, "message": f"获取租户插件失败: {str(e)}"}), 500
+        return jsonify({"code": 500, "message": _sanitize_error(e)}), 500
 
 
 # ==================== 多租户管理 ====================
@@ -448,8 +506,7 @@ def create_tenant():
         else:
             return jsonify({"code": 400, "message": result.get("error", "创建失败")}), 400
     except Exception as e:
-        logger.error("Create tenant failed: %s", str(e))
-        return jsonify({"code": 500, "message": f"创建租户失败: {str(e)}"}), 500
+        return jsonify({"code": 500, "message": _sanitize_error(e)}), 500
 
 
 @platform_bp.route("/tenants", methods=["GET"])
@@ -458,8 +515,7 @@ def list_tenants():
     """获取租户列表"""
     status = request.args.get("status")
     tier = request.args.get("tier")
-    page = int(request.args.get("page", 1))
-    page_size = int(request.args.get("page_size", 20))
+    page, page_size = _validate_pagination()
 
     try:
         from app.core.tenant_manager import TenantManager
@@ -469,8 +525,7 @@ def list_tenants():
         )
         return jsonify({"code": 200, "data": result})
     except Exception as e:
-        logger.error("List tenants failed: %s", str(e))
-        return jsonify({"code": 500, "message": f"获取租户列表失败: {str(e)}"}), 500
+        return jsonify({"code": 500, "message": _sanitize_error(e)}), 500
 
 
 @platform_bp.route("/tenants/<tenant_id>", methods=["GET"])
@@ -485,8 +540,7 @@ def get_tenant(tenant_id):
             return jsonify({"code": 200, "data": result})
         return jsonify({"code": 404, "message": "租户不存在"}), 404
     except Exception as e:
-        logger.error("Get tenant failed: %s", str(e))
-        return jsonify({"code": 500, "message": f"获取租户详情失败: {str(e)}"}), 500
+        return jsonify({"code": 500, "message": _sanitize_error(e)}), 500
 
 
 @platform_bp.route("/tenants/<tenant_id>", methods=["PUT"])
@@ -507,8 +561,7 @@ def update_tenant(tenant_id):
         else:
             return jsonify({"code": 400, "message": result.get("error", "更新失败")}), 400
     except Exception as e:
-        logger.error("Update tenant failed: %s", str(e))
-        return jsonify({"code": 500, "message": f"更新租户失败: {str(e)}"}), 500
+        return jsonify({"code": 500, "message": _sanitize_error(e)}), 500
 
 
 @platform_bp.route("/tenants/<tenant_id>/suspend", methods=["POST"])
@@ -525,8 +578,7 @@ def suspend_tenant(tenant_id):
         else:
             return jsonify({"code": 400, "message": result.get("error", "暂停失败")}), 400
     except Exception as e:
-        logger.error("Suspend tenant failed: %s", str(e))
-        return jsonify({"code": 500, "message": f"暂停租户失败: {str(e)}"}), 500
+        return jsonify({"code": 500, "message": _sanitize_error(e)}), 500
 
 
 @platform_bp.route("/tenants/<tenant_id>/resume", methods=["POST"])
@@ -543,8 +595,7 @@ def resume_tenant(tenant_id):
         else:
             return jsonify({"code": 400, "message": result.get("error", "恢复失败")}), 400
     except Exception as e:
-        logger.error("Resume tenant failed: %s", str(e))
-        return jsonify({"code": 500, "message": f"恢复租户失败: {str(e)}"}), 500
+        return jsonify({"code": 500, "message": _sanitize_error(e)}), 500
 
 
 @platform_bp.route("/tenants/<tenant_id>/quotas", methods=["GET"])
@@ -557,8 +608,7 @@ def get_tenant_quotas(tenant_id):
         result = manager.get_tenant_quotas(tenant_id)
         return jsonify({"code": 200, "data": result})
     except Exception as e:
-        logger.error("Get tenant quotas failed: %s", str(e))
-        return jsonify({"code": 500, "message": f"获取租户配额失败: {str(e)}"}), 500
+        return jsonify({"code": 500, "message": _sanitize_error(e)}), 500
 
 
 @platform_bp.route("/tenants/<tenant_id>/billing", methods=["POST"])
@@ -575,16 +625,14 @@ def generate_billing(tenant_id):
         else:
             return jsonify({"code": 400, "message": result.get("error", "生成账单失败")}), 400
     except Exception as e:
-        logger.error("Generate billing failed: %s", str(e))
-        return jsonify({"code": 500, "message": f"生成账单失败: {str(e)}"}), 500
+        return jsonify({"code": 500, "message": _sanitize_error(e)}), 500
 
 
 @platform_bp.route("/tenants/<tenant_id>/billing-history", methods=["GET"])
 @login_required
 def get_billing_history(tenant_id):
     """获取租户账单历史"""
-    page = int(request.args.get("page", 1))
-    page_size = int(request.args.get("page_size", 20))
+    page, page_size = _validate_pagination()
 
     try:
         from app.core.tenant_manager import TenantManager
@@ -592,8 +640,7 @@ def get_billing_history(tenant_id):
         result = manager.get_billing_history(tenant_id, page=page, page_size=page_size)
         return jsonify({"code": 200, "data": result})
     except Exception as e:
-        logger.error("Get billing history failed: %s", str(e))
-        return jsonify({"code": 500, "message": f"获取账单历史失败: {str(e)}"}), 500
+        return jsonify({"code": 500, "message": _sanitize_error(e)}), 500
 
 
 @platform_bp.route("/tiers", methods=["GET"])
@@ -606,8 +653,7 @@ def get_tier_info():
         result = manager.get_tier_info()
         return jsonify({"code": 200, "data": result})
     except Exception as e:
-        logger.error("Get tier info failed: %s", str(e))
-        return jsonify({"code": 500, "message": f"获取层级信息失败: {str(e)}"}), 500
+        return jsonify({"code": 500, "message": _sanitize_error(e)}), 500
 
 
 # ==================== 行业模块SDK ====================
@@ -622,8 +668,7 @@ def list_sdk_modules():
         modules = registry.get_all_module_info()
         return jsonify({"code": 200, "data": modules, "total": len(modules)})
     except Exception as e:
-        logger.error("List SDK modules failed: %s", str(e))
-        return jsonify({"code": 500, "message": f"获取模块列表失败: {str(e)}"}), 500
+        return jsonify({"code": 500, "message": _sanitize_error(e)}), 500
 
 
 @platform_bp.route("/sdk/modules/<name>", methods=["GET"])
@@ -638,8 +683,7 @@ def get_sdk_module(name):
             return jsonify({"code": 200, "data": info})
         return jsonify({"code": 404, "message": f"模块不存在: {name}"}), 404
     except Exception as e:
-        logger.error("Get SDK module failed: %s", str(e))
-        return jsonify({"code": 500, "message": f"获取模块详情失败: {str(e)}"}), 500
+        return jsonify({"code": 500, "message": _sanitize_error(e)}), 500
 
 
 @platform_bp.route("/sdk/modules/<name>/process", methods=["POST"])
@@ -666,8 +710,7 @@ def process_with_sdk_module(name):
             return jsonify({"code": 200, "data": result})
         return jsonify({"code": 404, "message": f"模块不存在: {name}"}), 404
     except Exception as e:
-        logger.error("Process with SDK module failed: %s", str(e))
-        return jsonify({"code": 500, "message": f"模块处理失败: {str(e)}"}), 500
+        return jsonify({"code": 500, "message": _sanitize_error(e)}), 500
 
 
 @platform_bp.route("/sdk/modules/health", methods=["GET"])
@@ -680,5 +723,97 @@ def health_check_modules():
         results = registry.health_check_all()
         return jsonify({"code": 200, "data": results})
     except Exception as e:
-        logger.error("Health check modules failed: %s", str(e))
-        return jsonify({"code": 500, "message": f"健康检查失败: {str(e)}"}), 500
+        return jsonify({"code": 500, "message": _sanitize_error(e)}), 500
+
+
+# ==================== 外部API端点（API Key认证） ====================
+
+@platform_bp.route("/v1/qa", methods=["POST"])
+@api_key_required
+def external_qa():
+    """
+    外部智能问答API
+
+    通过API Key认证后可调用，用于第三方集成。
+    请求头：Authorization: Bearer <api_key>
+    请求体：
+    {
+        "query": "问题内容",
+        "knowledge_base_ids": ["kb_id1", "kb_id2"],
+        "options": {}
+    }
+    """
+    data = request.get_json()
+    if not data or "query" not in data:
+        return jsonify({"code": 400, "message": "缺少query参数"}), 400
+
+    key_info = g.api_key_info
+    tenant_id = key_info["tenant_id"]
+
+    try:
+        from app.core.api_platform import APIPlatformManager
+        manager = APIPlatformManager()
+
+        # 消耗配额
+        manager.consume_quota(tenant_id, "api_calls", 1)
+
+        # 记录访问日志
+        manager.record_access_log(
+            tenant_id=tenant_id,
+            api_key_id=key_info.get("key_id"),
+            endpoint="/api/platform/v1/qa",
+            method="POST",
+            status_code=200,
+        )
+
+        # 调用问答引擎
+        from app.core.qa_engine import QAEngine
+        engine = QAEngine()
+        result = engine.ask(
+            query=data["query"],
+            knowledge_base_ids=data.get("knowledge_base_ids"),
+            options=data.get("options"),
+        )
+
+        return jsonify({"code": 200, "data": result})
+    except Exception as e:
+        return jsonify({"code": 500, "message": _sanitize_error(e)}), 500
+
+
+@platform_bp.route("/v1/documents", methods=["POST"])
+@api_key_required
+def external_upload_document():
+    """
+    外部文档上传API
+
+    通过API Key认证后可调用，用于第三方集成。
+    请求头：Authorization: Bearer <api_key>
+    Content-Type: multipart/form-data
+    """
+    key_info = g.api_key_info
+    tenant_id = key_info["tenant_id"]
+
+    try:
+        from app.core.api_platform import APIPlatformManager
+        manager = APIPlatformManager()
+
+        # 消耗配额
+        manager.consume_quota(tenant_id, "documents", 1)
+
+        # 记录访问日志
+        manager.record_access_log(
+            tenant_id=tenant_id,
+            api_key_id=key_info.get("key_id"),
+            endpoint="/api/platform/v1/documents",
+            method="POST",
+            status_code=200,
+        )
+
+        # 调用文档上传
+        from app.services.document_service import DocumentService
+        doc_service = DocumentService()
+        result = doc_service.upload_document(request)
+
+        return jsonify({"code": 200, "data": result})
+    except Exception as e:
+        return jsonify({"code": 500, "message": _sanitize_error(e)}), 500

@@ -16,7 +16,12 @@
     <div v-if="activeTab === 'apiKeys'" class="tab-content">
       <div class="section-header">
         <h3>API密钥管理</h3>
-        <el-button type="primary" size="small" @click="showCreateKeyDialog">创建密钥</el-button>
+        <div class="filter-bar">
+          <el-select v-model="currentTenantId" placeholder="选择租户" size="small" class="tenant-select" @change="onTenantChange">
+            <el-option v-for="t in tenants" :key="t.id" :label="t.name" :value="t.id" />
+          </el-select>
+          <el-button type="primary" size="small" @click="showCreateKeyDialog" :disabled="!currentTenantId">创建密钥</el-button>
+        </div>
       </div>
       <el-table :data="apiKeys" stripe style="width: 100%">
         <el-table-column prop="name" label="名称" width="150" />
@@ -33,7 +38,7 @@
         <el-table-column prop="total_calls" label="总调用次数" width="120" />
         <el-table-column prop="last_used_at" label="最后使用" width="180">
           <template #default="{ row }">
-            {{ row.last_used_at ? new Date(row.last_used_at).toLocaleString() : '-' }}
+            {{ formatDate(row.last_used_at) }}
           </template>
         </el-table-column>
         <el-table-column label="操作" width="100" fixed="right">
@@ -51,7 +56,7 @@
         </el-table-column>
       </el-table>
 
-      <div class="section-header" style="margin-top: 24px;">
+      <div class="section-header section-header--spaced">
         <h3>API端点列表</h3>
       </div>
       <el-table :data="apiEndpoints" stripe style="width: 100%">
@@ -71,14 +76,17 @@
       <div class="section-header">
         <h3>插件市场</h3>
         <div class="filter-bar">
-          <el-select v-model="pluginCategory" placeholder="类别" clearable size="small" style="width: 120px;" @change="loadMarketPlugins">
+          <el-select v-model="currentTenantId" placeholder="选择租户" size="small" class="tenant-select--compact" @change="onTenantChange">
+            <el-option v-for="t in tenants" :key="t.id" :label="t.name" :value="t.id" />
+          </el-select>
+          <el-select v-model="pluginCategory" placeholder="类别" clearable size="small" class="category-select" @change="loadMarketPlugins">
             <el-option label="行业模块" value="industry" />
             <el-option label="工具插件" value="utility" />
             <el-option label="集成插件" value="integration" />
             <el-option label="数据源" value="data_source" />
             <el-option label="可视化" value="visualization" />
           </el-select>
-          <el-input v-model="pluginKeyword" placeholder="搜索插件" size="small" style="width: 200px; margin-left: 8px;" clearable @keyup.enter="loadMarketPlugins" />
+          <el-input v-model="pluginKeyword" placeholder="搜索插件" size="small" class="keyword-input" clearable @keyup.enter="loadMarketPlugins" />
           <el-button type="primary" size="small" @click="loadMarketPlugins">搜索</el-button>
         </div>
       </div>
@@ -101,7 +109,7 @@
         </el-table-column>
       </el-table>
 
-      <div class="section-header" style="margin-top: 24px;">
+      <div class="section-header section-header--spaced">
         <h3>已安装插件</h3>
       </div>
       <el-table :data="installedPlugins" stripe style="width: 100%">
@@ -115,7 +123,7 @@
         </el-table-column>
         <el-table-column prop="installed_at" label="安装时间" width="180">
           <template #default="{ row }">
-            {{ row.installed_at ? new Date(row.installed_at).toLocaleString() : '-' }}
+            {{ formatDate(row.installed_at) }}
           </template>
         </el-table-column>
         <el-table-column label="操作" width="100" fixed="right">
@@ -184,12 +192,12 @@
         </el-table-column>
       </el-table>
 
-      <div class="section-header" style="margin-top: 24px;">
+      <div class="section-header section-header--spaced">
         <h3>租户层级定价</h3>
       </div>
       <el-row :gutter="16">
         <el-col :span="6" v-for="(tier, key) in tierInfo" :key="key">
-          <el-card class="tier-card" :class="{ 'tier-active': key === 'professional' }">
+          <el-card class="tier-card" :class="{ 'tier-active': isCurrentTenantTier(key) }">
             <div class="tier-name">{{ tier.label }}</div>
             <div class="tier-desc">{{ tier.description }}</div>
             <div class="tier-price">
@@ -235,7 +243,7 @@
             <el-descriptions-item label="行业">{{ moduleDetail.industry }}</el-descriptions-item>
             <el-descriptions-item label="描述" :span="2">{{ moduleDetail.description }}</el-descriptions-item>
           </el-descriptions>
-          <h4 style="margin-top: 16px;">能力列表</h4>
+          <h4 class="capability-title">能力列表</h4>
           <el-table :data="moduleDetail.capabilities || []" stripe size="small">
             <el-table-column prop="name" label="能力名称" width="150" />
             <el-table-column prop="description" label="描述" />
@@ -255,7 +263,7 @@
         </el-form-item>
         <el-form-item label="频率限制">
           <el-input-number v-model="keyForm.rate_limit" :min="1" :max="10000" />
-          <span style="margin-left: 8px;">次/分钟</span>
+          <span class="unit-text">次/分钟</span>
         </el-form-item>
       </el-form>
       <template #footer>
@@ -274,7 +282,7 @@
           <el-input v-model="tenantForm.code" placeholder="唯一标识，如 company_a" />
         </el-form-item>
         <el-form-item label="租户层级">
-          <el-select v-model="tenantForm.tier" style="width: 100%;">
+          <el-select v-model="tenantForm.tier" class="full-width">
             <el-option label="免费版" value="free" />
             <el-option label="标准版" value="standard" />
             <el-option label="专业版" value="professional" />
@@ -321,7 +329,7 @@
 
     <!-- 新创建密钥展示 -->
     <el-dialog v-model="newKeyVisible" title="API密钥已创建" width="500px">
-      <el-alert type="warning" :closable="false" style="margin-bottom: 16px;">
+      <el-alert type="warning" :closable="false" class="key-alert">
         请妥善保管API密钥，创建后仅显示一次
       </el-alert>
       <el-input v-model="newKeyValue" readonly type="textarea" :rows="3" />
@@ -335,50 +343,69 @@
 <script setup>
 import { ref, onMounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import axios from 'axios'
+import { platformApi } from '../api'
 
+// 当前激活的Tab页标识：apiKeys/pluginMarket/tenantManage/sdkModules
 const activeTab = ref('apiKeys')
-const apiKeys = ref([])
-const apiEndpoints = ref([])
-const marketPlugins = ref([])
-const installedPlugins = ref([])
-const tenants = ref([])
-const tierInfo = ref({})
-const sdkModules = ref([])
-const pluginCategory = ref('')
-const pluginKeyword = ref('')
-
-const createKeyVisible = ref(false)
-const createTenantVisible = ref(false)
-const newKeyVisible = ref(false)
-const quotaVisible = ref(false)
-const moduleDetailVisible = ref(false)
-const newKeyValue = ref('')
-const moduleDetail = ref(null)
-const tenantQuotas = ref([])
-
-const keyForm = ref({
-  name: '',
-  scopes: 'read',
-  rate_limit: 100,
-})
-
-const tenantForm = ref({
-  name: '',
-  code: '',
-  tier: 'free',
-  contact_name: '',
-  contact_email: '',
-  contact_phone: '',
-})
-
+// 当前租户ID，用于API密钥和插件安装等需要租户上下文的操作
 const currentTenantId = ref('')
 
+// API密钥管理相关数据
+const apiKeys = ref([])              // 当前租户的API密钥列表
+const apiEndpoints = ref([])         // 平台开放的API端点列表
+
+// 插件市场相关数据
+const marketPlugins = ref([])        // 市场中可安装的插件列表
+const installedPlugins = ref([])     // 当前租户已安装的插件列表
+const pluginCategory = ref('')       // 插件类别筛选条件
+const pluginKeyword = ref('')        // 插件搜索关键词
+
+// 租户管理相关数据
+const tenants = ref([])              // 所有租户列表
+const tierInfo = ref({})             // 租户层级定价信息
+const tenantQuotas = ref([])         // 某租户的配额详情（弹窗展示用）
+
+// 行业模块SDK相关数据
+const sdkModules = ref([])           // 已注册的行业模块列表
+const moduleDetail = ref(null)       // 模块详情（弹窗展示用）
+
+// 对话框可见性控制
+const createKeyVisible = ref(false)     // 创建API密钥对话框
+const createTenantVisible = ref(false)  // 创建租户对话框
+const newKeyVisible = ref(false)        // 新密钥展示对话框
+const quotaVisible = ref(false)         // 配额详情对话框
+const moduleDetailVisible = ref(false)  // 模块详情对话框
+
+// 新创建的API密钥值（仅展示一次）
+const newKeyValue = ref('')
+
+// 创建API密钥表单
+const keyForm = ref({
+  name: '',           // 密钥名称
+  scopes: 'read',     // 权限范围：read/write
+  rate_limit: 100,    // 频率限制（次/分钟）
+})
+
+// 创建租户表单
+const tenantForm = ref({
+  name: '',                 // 租户名称
+  code: '',                 // 租户编码（唯一标识）
+  tier: 'free',             // 租户层级
+  contact_name: '',         // 联系人姓名
+  contact_email: '',        // 联系人邮箱
+  contact_phone: '',        // 联系人电话
+})
+
+/** Tab切换时加载对应数据 */
 function onTabChange(tab) {
   if (tab === 'apiKeys') {
+    loadApiKeys()
     loadApiEndpoints()
   } else if (tab === 'pluginMarket') {
     loadMarketPlugins()
+    if (currentTenantId.value) {
+      loadInstalledPlugins()
+    }
   } else if (tab === 'tenantManage') {
     loadTenants()
     loadTierInfo()
@@ -387,104 +414,150 @@ function onTabChange(tab) {
   }
 }
 
+/** 加载当前租户的API密钥列表 */
+async function loadApiKeys() {
+  if (!currentTenantId.value) return
+  try {
+    const res = await platformApi.listApiKeys(currentTenantId.value)
+    if (res.code === 200) {
+      apiKeys.value = res.data || []
+    }
+  } catch (e) {
+    console.error('Load API keys failed:', e)
+  }
+}
+
+/** 加载平台开放的API端点列表 */
 async function loadApiEndpoints() {
   try {
-    const res = await axios.get('/api/platform/api-endpoints')
-    if (res.data.code === 200) {
-      apiEndpoints.value = res.data.data
+    const res = await platformApi.getApiEndpoints()
+    if (res.code === 200) {
+      apiEndpoints.value = res.data
     }
   } catch (e) {
     console.error('Load API endpoints failed:', e)
   }
 }
 
+/** 加载插件市场列表（支持类别和关键词筛选） */
 async function loadMarketPlugins() {
   try {
     const params = {}
     if (pluginCategory.value) params.category = pluginCategory.value
     if (pluginKeyword.value) params.keyword = pluginKeyword.value
-    const res = await axios.get('/api/platform/plugins/market', { params })
-    if (res.data.code === 200) {
-      marketPlugins.value = res.data.data.plugins || []
+    const res = await platformApi.getMarketPlugins(params)
+    if (res.code === 200) {
+      marketPlugins.value = res.data.plugins || []
     }
   } catch (e) {
     console.error('Load market plugins failed:', e)
   }
 }
 
+/** 加载当前租户已安装的插件列表 */
+async function loadInstalledPlugins() {
+  if (!currentTenantId.value) return
+  try {
+    const res = await platformApi.getTenantPlugins(currentTenantId.value)
+    if (res.code === 200) {
+      installedPlugins.value = res.data.plugins || []
+    }
+  } catch (e) {
+    console.error('Load installed plugins failed:', e)
+  }
+}
+
+/** 加载所有租户列表 */
 async function loadTenants() {
   try {
-    const res = await axios.get('/api/platform/tenants')
-    if (res.data.code === 200) {
-      tenants.value = res.data.data.tenants || []
+    const res = await platformApi.listTenants()
+    if (res.code === 200) {
+      tenants.value = res.data.tenants || []
     }
   } catch (e) {
     console.error('Load tenants failed:', e)
   }
 }
 
+/** 加载租户层级定价信息 */
 async function loadTierInfo() {
   try {
-    const res = await axios.get('/api/platform/tiers')
-    if (res.data.code === 200) {
-      tierInfo.value = res.data.data.tiers || {}
+    const res = await platformApi.getTierInfo()
+    if (res.code === 200) {
+      tierInfo.value = res.data.tiers || {}
     }
   } catch (e) {
     console.error('Load tier info failed:', e)
   }
 }
 
+/** 加载已注册的行业模块列表 */
 async function loadSdkModules() {
   try {
-    const res = await axios.get('/api/platform/sdk/modules')
-    if (res.data.code === 200) {
-      sdkModules.value = res.data.data || []
+    const res = await platformApi.listSdkModules()
+    if (res.code === 200) {
+      sdkModules.value = res.data || []
     }
   } catch (e) {
     console.error('Load SDK modules failed:', e)
   }
 }
 
+/** 租户选择变更时，刷新当前Tab下的关联数据 */
+function onTenantChange(tenantId) {
+  currentTenantId.value = tenantId
+  if (activeTab.value === 'apiKeys') {
+    loadApiKeys()
+  } else if (activeTab.value === 'pluginMarket') {
+    loadInstalledPlugins()
+  }
+}
+
+/** 打开创建API密钥对话框，重置表单 */
 function showCreateKeyDialog() {
   keyForm.value = { name: '', scopes: 'read', rate_limit: 100 }
   createKeyVisible.value = true
 }
 
+/** 创建API密钥，成功后展示密钥值（仅一次） */
 async function createApiKey() {
   if (!keyForm.value.name) {
     ElMessage.warning('请输入密钥名称')
     return
   }
   if (!currentTenantId.value) {
-    ElMessage.warning('请先创建租户')
+    ElMessage.warning('请先选择租户')
     return
   }
   try {
-    const res = await axios.post('/api/platform/api-keys', {
+    const res = await platformApi.createApiKey({
       tenant_id: currentTenantId.value,
       ...keyForm.value,
     })
-    if (res.data.code === 200) {
+    if (res.code === 200) {
       createKeyVisible.value = false
-      newKeyValue.value = res.data.data.key
+      newKeyValue.value = res.data.key
       newKeyVisible.value = true
       ElMessage.success('API密钥创建成功')
+      loadApiKeys()
     } else {
-      ElMessage.error(res.data.message || '创建失败')
+      ElMessage.error(res.message || '创建失败')
     }
   } catch (e) {
     ElMessage.error('创建API密钥失败')
   }
 }
 
+/** 吊销API密钥（不可恢复） */
 async function revokeKey(keyId) {
   try {
     await ElMessageBox.confirm('确定要吊销此API密钥吗？吊销后无法恢复', '确认吊销', { type: 'warning' })
-    const res = await axios.delete(`/api/platform/api-keys/${keyId}`)
-    if (res.data.code === 200) {
+    const res = await platformApi.revokeApiKey(keyId)
+    if (res.code === 200) {
       ElMessage.success('API密钥已吊销')
+      loadApiKeys()
     } else {
-      ElMessage.error(res.data.message || '吊销失败')
+      ElMessage.error(res.message || '吊销失败')
     }
   } catch (e) {
     if (e !== 'cancel') {
@@ -493,36 +566,39 @@ async function revokeKey(keyId) {
   }
 }
 
+/** 打开创建租户对话框，重置表单 */
 function showCreateTenantDialog() {
   tenantForm.value = { name: '', code: '', tier: 'free', contact_name: '', contact_email: '', contact_phone: '' }
   createTenantVisible.value = true
 }
 
+/** 创建租户，成功后自动选中新租户 */
 async function createTenant() {
   if (!tenantForm.value.name || !tenantForm.value.code) {
     ElMessage.warning('请填写租户名称和编码')
     return
   }
   try {
-    const res = await axios.post('/api/platform/tenants', tenantForm.value)
-    if (res.data.code === 200) {
-      currentTenantId.value = res.data.data.tenant_id
+    const res = await platformApi.createTenant(tenantForm.value)
+    if (res.code === 200) {
+      currentTenantId.value = res.data.tenant_id
       createTenantVisible.value = false
       ElMessage.success('租户创建成功')
       loadTenants()
     } else {
-      ElMessage.error(res.data.message || '创建失败')
+      ElMessage.error(res.message || '创建失败')
     }
   } catch (e) {
     ElMessage.error('创建租户失败')
   }
 }
 
+/** 暂停租户，暂停后租户无法使用平台服务 */
 async function suspendTenant(tenantId) {
   try {
     await ElMessageBox.confirm('确定要暂停此租户吗？', '确认暂停', { type: 'warning' })
-    const res = await axios.post(`/api/platform/tenants/${tenantId}/suspend`)
-    if (res.data.code === 200) {
+    const res = await platformApi.suspendTenant(tenantId)
+    if (res.code === 200) {
       ElMessage.success('租户已暂停')
       loadTenants()
     }
@@ -533,10 +609,11 @@ async function suspendTenant(tenantId) {
   }
 }
 
+/** 恢复已暂停的租户 */
 async function resumeTenant(tenantId) {
   try {
-    const res = await axios.post(`/api/platform/tenants/${tenantId}/resume`)
-    if (res.data.code === 200) {
+    const res = await platformApi.resumeTenant(tenantId)
+    if (res.code === 200) {
       ElMessage.success('租户已恢复')
       loadTenants()
     }
@@ -545,11 +622,12 @@ async function resumeTenant(tenantId) {
   }
 }
 
+/** 查看租户配额详情 */
 async function viewTenantQuotas(tenantId) {
   try {
-    const res = await axios.get(`/api/platform/tenants/${tenantId}/quotas`)
-    if (res.data.code === 200) {
-      tenantQuotas.value = res.data.data.quotas || []
+    const res = await platformApi.getTenantQuotas(tenantId)
+    if (res.code === 200) {
+      tenantQuotas.value = res.data.quotas || []
       quotaVisible.value = true
     }
   } catch (e) {
@@ -557,58 +635,64 @@ async function viewTenantQuotas(tenantId) {
   }
 }
 
+/** 生成租户账单 */
 async function generateBilling(tenantId) {
   try {
-    const res = await axios.post(`/api/platform/tenants/${tenantId}/billing`)
-    if (res.data.code === 200) {
-      ElMessage.success(`账单已生成，总金额: ${res.data.data.total_amount}元`)
+    const res = await platformApi.generateBilling(tenantId)
+    if (res.code === 200) {
+      ElMessage.success(`账单已生成，总金额: ${res.data.total_amount}元`)
     } else {
-      ElMessage.error(res.data.message || '生成账单失败')
+      ElMessage.error(res.message || '生成账单失败')
     }
   } catch (e) {
     ElMessage.error('生成账单失败')
   }
 }
 
+/** 为当前租户安装插件 */
 async function installPlugin(plugin) {
   if (!currentTenantId.value) {
-    ElMessage.warning('请先创建租户')
+    ElMessage.warning('请先选择租户')
     return
   }
   try {
-    const res = await axios.post('/api/platform/plugins/install', {
+    const res = await platformApi.installPlugin({
       tenant_id: currentTenantId.value,
       plugin_id: plugin.id,
     })
-    if (res.data.code === 200) {
+    if (res.code === 200) {
       ElMessage.success('插件安装成功')
+      loadInstalledPlugins()
     } else {
-      ElMessage.error(res.data.message || '安装失败')
+      ElMessage.error(res.message || '安装失败')
     }
   } catch (e) {
     ElMessage.error('安装插件失败')
   }
 }
 
+/** 卸载已安装的插件 */
 async function uninstallPlugin(installation) {
   try {
-    const res = await axios.post('/api/platform/plugins/uninstall', {
+    const res = await platformApi.uninstallPlugin({
       tenant_id: installation.tenant_id,
       plugin_id: installation.plugin_id,
     })
-    if (res.data.code === 200) {
+    if (res.code === 200) {
       ElMessage.success('插件已卸载')
+      loadInstalledPlugins()
     }
   } catch (e) {
     ElMessage.error('卸载插件失败')
   }
 }
 
+/** 对所有行业模块执行健康检查 */
 async function healthCheckModules() {
   try {
-    const res = await axios.get('/api/platform/sdk/modules/health')
-    if (res.data.code === 200) {
-      const results = res.data.data
+    const res = await platformApi.healthCheckModules()
+    if (res.code === 200) {
+      const results = res.data
       const unhealthy = Object.values(results).filter(r => r.status !== 'healthy')
       if (unhealthy.length === 0) {
         ElMessage.success('所有模块健康')
@@ -621,11 +705,12 @@ async function healthCheckModules() {
   }
 }
 
+/** 查看行业模块详情 */
 async function viewModuleDetail(name) {
   try {
-    const res = await axios.get(`/api/platform/sdk/modules/${name}`)
-    if (res.data.code === 200) {
-      moduleDetail.value = res.data.data
+    const res = await platformApi.getSdkModule(name)
+    if (res.code === 200) {
+      moduleDetail.value = res.data
       moduleDetailVisible.value = true
     }
   } catch (e) {
@@ -633,34 +718,53 @@ async function viewModuleDetail(name) {
   }
 }
 
+/** HTTP方法对应的Tag颜色类型映射 */
 function getMethodTagType(method) {
   const map = { GET: 'success', POST: 'primary', PUT: 'warning', DELETE: 'danger' }
   return map[method] || 'info'
 }
 
+/** 插件类别编码转中文标签 */
 function getCategoryLabel(category) {
   const map = { industry: '行业模块', utility: '工具插件', integration: '集成插件', data_source: '数据源', visualization: '可视化' }
   return map[category] || category
 }
 
+/** 租户层级编码转中文标签 */
 function getTierLabel(tier) {
   const map = { free: '免费版', standard: '标准版', professional: '专业版', enterprise: '企业版' }
   return map[tier] || tier
 }
 
+/** 租户层级对应的Tag颜色类型映射 */
 function getTierTagType(tier) {
   const map = { free: 'info', standard: 'primary', professional: 'warning', enterprise: 'danger' }
   return map[tier] || 'info'
 }
 
+/** 根据配额使用率返回对应颜色：>90%红色，>70%橙色，其余绿色 */
 function getUsageColor(rate) {
   if (rate > 0.9) return '#F56C6C'
   if (rate > 0.7) return '#E6A23C'
   return '#67C23A'
 }
 
+/** 日期格式化：将ISO时间字符串转为本地可读格式，空值显示'-' */
+function formatDate(dateStr) {
+  return dateStr ? new Date(dateStr).toLocaleString() : '-'
+}
+
+/** 判断给定层级是否为当前选中租户的层级（用于定价卡片高亮） */
+function isCurrentTenantTier(tierKey) {
+  if (!currentTenantId.value) return false
+  const tenant = tenants.value.find(t => t.id === currentTenantId.value)
+  return tenant ? tenant.tier === tierKey : false
+}
+
+/** 页面初始化时加载API端点列表和租户列表 */
 onMounted(() => {
   loadApiEndpoints()
+  loadTenants()
 })
 </script>
 
@@ -707,6 +811,45 @@ onMounted(() => {
 .filter-bar {
   display: flex;
   align-items: center;
+}
+
+.tenant-select {
+  width: 200px;
+  margin-right: 8px;
+}
+
+.tenant-select--compact {
+  width: 160px;
+  margin-right: 8px;
+}
+
+.category-select {
+  width: 120px;
+}
+
+.keyword-input {
+  width: 200px;
+  margin-left: 8px;
+}
+
+.section-header--spaced {
+  margin-top: 24px;
+}
+
+.full-width {
+  width: 100%;
+}
+
+.unit-text {
+  margin-left: 8px;
+}
+
+.key-alert {
+  margin-bottom: 16px;
+}
+
+.capability-title {
+  margin-top: 16px;
 }
 
 .tier-card {
