@@ -271,4 +271,24 @@ export const legalApi = {
   getCases: () => api.get('/legal/cases'),
 }
 
+export const complianceApi = {
+  detectPii: (data) => api.post('/compliance/pii/detect', data),
+  getPiiTypes: () => api.get('/compliance/pii/types'),
+  maskPii: (data) => api.post('/compliance/pii/mask', data),
+  getMaskStrategies: () => api.get('/compliance/mask/strategies'),
+  getMaskScenarios: () => api.get('/compliance/mask/scenarios'),
+  auditDocument: (data) => api.post('/compliance/audit', data),
+  getRules: (params) => api.get('/compliance/rules', { params }),
+  getRuleCategories: () => api.get('/compliance/rules/categories'),
+  getRuleCount: () => api.get('/compliance/rules/count'),
+  grantPermission: (data) => api.post('/compliance/permission/grant', data),
+  revokePermission: (data) => api.post('/compliance/permission/revoke', data),
+  checkPermission: (params) => api.get('/compliance/permission/check', { params }),
+  getDocumentPermissions: (documentId, params) => api.get(`/compliance/permission/document/${documentId}`, { params }),
+  getPermissionLogs: (params) => api.get('/compliance/permission/logs', { params }),
+  generateDjcp2Report: (data) => api.post('/compliance/security-report/djcp2', data),
+  getDjcp2Categories: () => api.get('/compliance/security-report/djcp2/categories'),
+  getDjcp2Items: (params) => api.get('/compliance/security-report/djcp2/items', { params }),
+}
+
 export default api
