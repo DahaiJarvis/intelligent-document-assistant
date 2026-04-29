@@ -214,6 +214,24 @@ export const workflowApi = {
   nodeTypes: () => api.get('/workflows/node-types'),
 }
 
+export const graphApi = {
+  getGraph: (kbId, format = 'echarts', entityLimit = 500, relationLimit = 1000) =>
+    api.get(`/graph/${kbId}`, { params: { format, entity_limit: entityLimit, relation_limit: relationLimit } }),
+  search: (kbId, query, topK = 10, maxHops = 2) =>
+    api.get(`/graph/${kbId}/search`, { params: { query, top_k: topK, max_hops: maxHops } }),
+  stats: (kbId) => api.get(`/graph/${kbId}/stats`),
+  entities: (kbId, type = null, namePrefix = null, limit = 100) =>
+    api.get(`/graph/${kbId}/entities`, { params: { type, name_prefix: namePrefix, limit } }),
+  relations: (kbId, source = null, target = null, type = null, limit = 100) =>
+    api.get(`/graph/${kbId}/relations`, { params: { source, target, type, limit } }),
+  build: (kbId, data) => api.post(`/graph/${kbId}/build`, data),
+  expand: (kbId, entities, maxHops = 2, limit = 50) =>
+    api.get(`/graph/${kbId}/expand`, { params: { entities, max_hops: maxHops, limit } }),
+  engines: (kbId) => api.get(`/graph/${kbId}/engines`),
+  configure: (kbId, data) => api.post(`/graph/${kbId}/configure`, data),
+  delete: (kbId) => api.delete(`/graph/${kbId}`),
+}
+
 export const multimodalApi = {
   analyzeImage: (formData) => api.post('/multimodal/analyze-image', formData, {
     headers: { 'Content-Type': 'multipart/form-data' },

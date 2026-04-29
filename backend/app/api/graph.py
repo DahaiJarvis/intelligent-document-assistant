@@ -16,61 +16,155 @@ def get_graph(kb_id):
     - nodes: 节点列表 [{name, category, value}]
     - links: 边列表 [{source, target, value}]
     - categories: 分类列表 [{name}]
+
+    M1.2升级：支持format参数切换ECharts/G6格式
     """
     kg = KnowledgeGraph.get_instance()
-    graph = kg._graphs.get(kb_id)
+    fmt = request.args.get("format", "echarts")
+    entity_limit = request.args.get("entity_limit", 500, type=int)
+    relation_limit = request.args.get("relation_limit", 1000, type=int)
 
-    if graph is None:
+    graph_data = kg.get_graph_data(kb_id, entity_limit, relation_limit)
+
+    if fmt == "g6":
         return jsonify({
             "code": 200,
-            "data": {"nodes": [], "links": [], "categories": []},
+            "data": _format_g6(graph_data),
         })
 
-    entities = graph.get("entities", {})
-    relations = graph.get("relations", {})
+    return jsonify({
+        "code": 200,
+        "data": _format_echarts(graph_data),
+    })
+
+
+def _format_echarts(graph_data: dict) -> dict:
+    """将图谱数据格式化为ECharts格式"""
+    nodes_data = graph_data.get("nodes", [])
+    edges_data = graph_data.get("edges", [])
 
     type_set = set()
-    for entity in entities.values():
-        type_set.add(entity.get("type", "unknown"))
+    for node in nodes_data:
+        type_set.add(node.get("type", "unknown"))
 
     categories = [{"name": t} for t in sorted(type_set)]
     type_index = {cat["name"]: i for i, cat in enumerate(categories)}
 
     nodes = []
-    for name, entity in entities.items():
+    for node in nodes_data:
         nodes.append({
-            "name": name,
-            "category": type_index.get(entity.get("type", "unknown"), 0),
-            "value": len(entity.get("doc_ids", [])),
-            "symbolSize": min(10 + len(entity.get("doc_ids", [])) * 5, 60),
+            "name": node.get("name", ""),
+            "category": type_index.get(node.get("type", "unknown"), 0),
+            "value": len(node.get("doc_ids", [])),
+            "symbolSize": min(10 + len(node.get("doc_ids", [])) * 5, 60),
+            "itemStyle": {"color": _type_color(node.get("type", "unknown"))},
         })
 
     links = []
-    for rel in relations:
+    for edge in edges_data:
         links.append({
-            "source": rel.get("source", ""),
-            "target": rel.get("target", ""),
-            "value": rel.get("type", ""),
+            "source": edge.get("source", ""),
+            "target": edge.get("target", ""),
+            "value": edge.get("type", ""),
         })
 
-    return jsonify({
-        "code": 200,
-        "data": {
-            "nodes": nodes,
-            "links": links,
-            "categories": categories,
-        },
-    })
+    return {
+        "nodes": nodes,
+        "links": links,
+        "categories": categories,
+    }
+
+
+def _format_g6(graph_data: dict) -> dict:
+    """将图谱数据格式化为AntV G6格式"""
+    nodes_data = graph_data.get("nodes", [])
+    edges_data = graph_data.get("edges", [])
+
+    nodes = []
+    for node in nodes_data:
+        node_type = node.get("type", "unknown")
+        nodes.append({
+            "id": node.get("name", ""),
+            "label": node.get("name", ""),
+            "type": "circle",
+            "size": min(30 + len(node.get("doc_ids", [])) * 8, 80),
+            "style": {
+                "fill": _type_color(node_type),
+                "stroke": _type_color(node_type),
+                "lineWidth": 2,
+            },
+            "labelCfg": {
+                "style": {
+                    "fontSize": 12,
+                    "fill": "#333",
+                },
+            },
+            "entityType": node_type,
+            "description": node.get("description", ""),
+            "confidence": node.get("confidence", 0),
+            "docIds": node.get("doc_ids", []),
+        })
+
+    edges = []
+    for idx, edge in enumerate(edges_data):
+        edges.append({
+            "id": f"edge_{idx}",
+            "source": edge.get("source", ""),
+            "target": edge.get("target", ""),
+            "label": edge.get("type", ""),
+            "type": "quadratic",
+            "style": {
+                "stroke": "#A3B1BF",
+                "lineWidth": 1.5,
+                "endArrow": True,
+            },
+            "labelCfg": {
+                "style": {
+                    "fontSize": 10,
+                    "fill": "#666",
+                },
+                "autoRotate": True,
+            },
+            "relationType": edge.get("type", ""),
+            "description": edge.get("description", ""),
+            "confidence": edge.get("confidence", 0),
+        })
+
+    return {
+        "nodes": nodes,
+        "edges": edges,
+    }
+
+
+_TYPE_COLOR_MAP = {
+    "organization": "#5B8FF9",
+    "person": "#5AD8A6",
+    "technology": "#F6BD16",
+    "product": "#E86452",
+    "location": "#6DC8EC",
+    "event": "#945FB9",
+    "problem": "#FF9845",
+    "concept": "#1E9493",
+    "proper_noun": "#FF99C3",
+    "abbreviation": "#269A99",
+}
+
+
+def _type_color(entity_type: str) -> str:
+    """根据实体类型返回颜色"""
+    return _TYPE_COLOR_MAP.get(entity_type, "#95DE64")
 
 
 @graph_bp.route("/<kb_id>/search", methods=["GET"])
 @login_required
 def search_graph(kb_id):
+    """知识图谱检索 - 基于实体匹配和多跳邻居扩展"""
     query = request.args.get("query", "")
     top_k = request.args.get("top_k", 10, type=int)
+    max_hops = request.args.get("max_hops", 2, type=int)
 
     kg = KnowledgeGraph.get_instance()
-    results = kg.search(kb_id, query, top_k=top_k)
+    results = kg.search(kb_id, query, top_k=top_k, max_hops=max_hops)
 
     return jsonify({"code": 200, "data": results})
 
@@ -78,25 +172,171 @@ def search_graph(kb_id):
 @graph_bp.route("/<kb_id>/stats", methods=["GET"])
 @login_required
 def graph_stats(kb_id):
+    """获取图谱统计信息"""
     kg = KnowledgeGraph.get_instance()
+    stats = kg.get_stats(kb_id)
+    return jsonify({"code": 200, "data": stats})
+
+
+@graph_bp.route("/<kb_id>/entities", methods=["GET"])
+@login_required
+def query_entities(kb_id):
+    """
+    查询实体节点
+
+    M1.2新增接口 - 支持按类型和名称前缀过滤
+    """
+    entity_type = request.args.get("type", None)
+    name_prefix = request.args.get("name_prefix", None)
+    limit = request.args.get("limit", 100, type=int)
+
+    kg = KnowledgeGraph.get_instance()
+    entities = kg.query_entities(kb_id, entity_type, name_prefix, limit)
+
+    return jsonify({"code": 200, "data": entities})
+
+
+@graph_bp.route("/<kb_id>/relations", methods=["GET"])
+@login_required
+def query_relations(kb_id):
+    """
+    查询关系边
+
+    M1.2新增接口 - 支持按源实体、目标实体和关系类型过滤
+    """
+    source_name = request.args.get("source", None)
+    target_name = request.args.get("target", None)
+    rel_type = request.args.get("type", None)
+    limit = request.args.get("limit", 100, type=int)
+
+    kg = KnowledgeGraph.get_instance()
+    relations = kg.query_relations(kb_id, source_name, target_name, rel_type, limit)
+
+    return jsonify({"code": 200, "data": relations})
+
+
+@graph_bp.route("/<kb_id>/build", methods=["POST"])
+@login_required
+def build_graph(kb_id):
+    """
+    构建知识图谱
+
+    M1.2新增接口 - 支持全量构建和增量构建
+    """
+    data = request.get_json(silent=True) or {}
+    mode = data.get("mode", "full")
+    documents = data.get("documents", [])
+
+    kg = KnowledgeGraph.get_instance()
+
+    if mode == "incremental":
+        document = data.get("document", {})
+        if not document:
+            return jsonify({"code": 400, "message": "增量构建需要提供document参数"}), 400
+        stats = kg.build_graph_incremental(kb_id, document)
+    else:
+        if not documents:
+            return jsonify({"code": 400, "message": "全量构建需要提供documents参数"}), 400
+        stats = kg.build_graph(kb_id, documents)
+
+    return jsonify({"code": 200, "data": stats})
+
+
+@graph_bp.route("/<kb_id>/expand", methods=["GET"])
+@login_required
+def expand_neighbors(kb_id):
+    """
+    多跳邻居扩展查询
+
+    M1.2新增接口 - 从指定实体出发，沿关系边扩展相关实体
+    """
+    entity_names = request.args.get("entities", "")
+    max_hops = request.args.get("max_hops", 2, type=int)
+    limit = request.args.get("limit", 50, type=int)
+
+    if not entity_names:
+        return jsonify({"code": 400, "message": "需要提供entities参数"}), 400
+
+    names_set = set(entity_names.split(","))
+    kg = KnowledgeGraph.get_instance()
+
+    if kg._neo4j_store and kg._neo4j_store.is_available:
+        result = kg._neo4j_store.expand_neighbors(kb_id, names_set, max_hops, limit)
+        return jsonify({"code": 200, "data": result})
+
     graph = kg._graphs.get(kb_id)
-
     if graph is None:
-        return jsonify({"code": 200, "data": {"entity_count": 0, "relation_count": 0}})
+        return jsonify({"code": 200, "data": {"entities": [], "relations": []}})
 
-    entities = graph.get("entities", {})
+    adjacency = graph.get("adjacency", {})
+    expanded = kg._expand_neighbors(adjacency, names_set, max_hops)
+
+    entities_data = graph.get("entities", {})
+    expanded_entities = []
+    for name in list(expanded)[:limit]:
+        for key, entity in entities_data.items():
+            if entity.get("name") == name:
+                expanded_entities.append(entity)
+                break
+
     relations = graph.get("relations", [])
-
-    type_counts = {}
-    for entity in entities.values():
-        t = entity.get("type", "unknown")
-        type_counts[t] = type_counts.get(t, 0) + 1
+    expanded_relations = [
+        r for r in relations
+        if r.get("source") in expanded or r.get("target") in expanded
+    ]
 
     return jsonify({
         "code": 200,
         "data": {
-            "entity_count": len(entities),
-            "relation_count": len(relations),
-            "type_distribution": type_counts,
+            "entities": expanded_entities,
+            "relations": expanded_relations,
         },
     })
+
+
+@graph_bp.route("/<kb_id>/engines", methods=["GET"])
+@login_required
+def get_engines(kb_id):
+    """
+    获取图谱引擎信息
+
+    M1.2新增接口 - 返回当前可用的引擎和存储方式
+    """
+    kg = KnowledgeGraph.get_instance()
+    engines = kg.get_available_engines()
+    return jsonify({"code": 200, "data": engines})
+
+
+@graph_bp.route("/<kb_id>/configure", methods=["POST"])
+@login_required
+def configure_graph(kb_id):
+    """
+    配置知识图谱引擎
+
+    M1.2新增接口 - 动态切换LLM/规则方案、Neo4j/内存存储
+    """
+    data = request.get_json(silent=True) or {}
+
+    kg = KnowledgeGraph.get_instance()
+    kg.configure(
+        use_llm=data.get("use_llm"),
+        use_neo4j=data.get("use_neo4j"),
+        entity_types=data.get("entity_types"),
+        relation_types=data.get("relation_types"),
+    )
+
+    engines = kg.get_available_engines()
+    return jsonify({"code": 200, "data": engines})
+
+
+@graph_bp.route("/<kb_id>", methods=["DELETE"])
+@login_required
+def delete_graph(kb_id):
+    """
+    删除知识图谱
+
+    M1.2新增接口 - 同时清理内存、JSON文件和Neo4j数据
+    """
+    kg = KnowledgeGraph.get_instance()
+    kg.delete_graph(kb_id)
+    return jsonify({"code": 200, "message": "图谱已删除"})
