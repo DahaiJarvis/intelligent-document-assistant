@@ -158,6 +158,10 @@ export const kbApi = {
   getDocumentChunks: (kbId, docId, page = 1, perPage = 20) => api.get(`/knowledge-bases/${kbId}/documents/${docId}/chunks`, { params: { page, per_page: perPage } }),
   reprocessDocument: (kbId, docId) => api.post(`/knowledge-bases/${kbId}/documents/${docId}/reprocess`),
   rebuildIndex: (id) => api.post(`/knowledge-bases/${id}/rebuild-index`),
+  vectorEngine: () => api.get('/knowledge-bases/vector-engine'),
+  cacheStats: (id) => api.get(`/knowledge-bases/${id}/cache`),
+  invalidateCache: (id) => api.post(`/knowledge-bases/${id}/cache/invalidate`),
+  longDocSummary: (kbId, docId) => api.get(`/knowledge-bases/${kbId}/documents/${docId}/long-doc-summary`),
   listPermissions: (id) => api.get(`/knowledge-bases/${id}/permissions`),
   grantPermission: (id, data) => api.post(`/knowledge-bases/${id}/permissions`, data),
   revokePermission: (id, userId) => api.delete(`/knowledge-bases/${id}/permissions/${userId}`),
@@ -215,8 +219,8 @@ export const workflowApi = {
 }
 
 export const graphApi = {
-  getGraph: (kbId, format = 'echarts', entityLimit = 500, relationLimit = 1000) =>
-    api.get(`/graph/${kbId}`, { params: { format, entity_limit: entityLimit, relation_limit: relationLimit } }),
+  getGraph: (kbId, format = 'echarts', entityLimit = 500, relationLimit = 1000, community = false) =>
+    api.get(`/graph/${kbId}`, { params: { format, entity_limit: entityLimit, relation_limit: relationLimit, community } }),
   search: (kbId, query, topK = 10, maxHops = 2) =>
     api.get(`/graph/${kbId}/search`, { params: { query, top_k: topK, max_hops: maxHops } }),
   stats: (kbId) => api.get(`/graph/${kbId}/stats`),
@@ -230,6 +234,10 @@ export const graphApi = {
   engines: (kbId) => api.get(`/graph/${kbId}/engines`),
   configure: (kbId, data) => api.post(`/graph/${kbId}/configure`, data),
   delete: (kbId) => api.delete(`/graph/${kbId}`),
+  getCommunities: (kbId) => api.get(`/graph/${kbId}/communities`),
+  detectCommunities: (kbId, force = false) => api.post(`/graph/${kbId}/communities/detect`, { force }),
+  getCommunityDetail: (kbId, communityId) => api.get(`/graph/${kbId}/communities/${communityId}`),
+  searchCommunities: (kbId, query, topK = 5) => api.get(`/graph/${kbId}/communities/search`, { params: { query, top_k: topK } }),
 }
 
 export const multimodalApi = {

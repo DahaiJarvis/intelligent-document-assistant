@@ -18,27 +18,43 @@ def get_graph(kb_id):
     - categories: 分类列表 [{name}]
 
     M1.2升级：支持format参数切换ECharts/G6格式
+    M1.3升级：支持community参数显示社区信息
     """
     kg = KnowledgeGraph.get_instance()
     fmt = request.args.get("format", "echarts")
     entity_limit = request.args.get("entity_limit", 500, type=int)
     relation_limit = request.args.get("relation_limit", 1000, type=int)
+    show_community = request.args.get("community", "false").lower() == "true"
 
     graph_data = kg.get_graph_data(kb_id, entity_limit, relation_limit)
+
+    community_map = None
+    if show_community:
+        try:
+            from app.core.graphrag_engine import GraphRAGEngine
+            engine = GraphRAGEngine.get_instance()
+            communities = engine.get_all_communities(kb_id)
+            community_map = {}
+            for c in communities:
+                cid = c["community_id"]
+                for entity_name in c.get("key_entities", []):
+                    community_map[entity_name] = cid
+        except Exception:
+            pass
 
     if fmt == "g6":
         return jsonify({
             "code": 200,
-            "data": _format_g6(graph_data),
+            "data": _format_g6(graph_data, community_map),
         })
 
     return jsonify({
         "code": 200,
-        "data": _format_echarts(graph_data),
+        "data": _format_echarts(graph_data, community_map),
     })
 
 
-def _format_echarts(graph_data: dict) -> dict:
+def _format_echarts(graph_data: dict, community_map: dict = None) -> dict:
     """将图谱数据格式化为ECharts格式"""
     nodes_data = graph_data.get("nodes", [])
     edges_data = graph_data.get("edges", [])
@@ -52,13 +68,16 @@ def _format_echarts(graph_data: dict) -> dict:
 
     nodes = []
     for node in nodes_data:
-        nodes.append({
+        node_data = {
             "name": node.get("name", ""),
             "category": type_index.get(node.get("type", "unknown"), 0),
             "value": len(node.get("doc_ids", [])),
             "symbolSize": min(10 + len(node.get("doc_ids", [])) * 5, 60),
             "itemStyle": {"color": _type_color(node.get("type", "unknown"))},
-        })
+        }
+        if community_map and node.get("name") in community_map:
+            node_data["community"] = community_map[node["name"]]
+        nodes.append(node_data)
 
     links = []
     for edge in edges_data:
@@ -68,14 +87,19 @@ def _format_echarts(graph_data: dict) -> dict:
             "value": edge.get("type", ""),
         })
 
-    return {
+    result = {
         "nodes": nodes,
         "links": links,
         "categories": categories,
     }
 
+    if community_map:
+        result["communities"] = community_map
 
-def _format_g6(graph_data: dict) -> dict:
+    return result
+
+
+def _format_g6(graph_data: dict, community_map: dict = None) -> dict:
     """将图谱数据格式化为AntV G6格式"""
     nodes_data = graph_data.get("nodes", [])
     edges_data = graph_data.get("edges", [])
@@ -83,7 +107,7 @@ def _format_g6(graph_data: dict) -> dict:
     nodes = []
     for node in nodes_data:
         node_type = node.get("type", "unknown")
-        nodes.append({
+        node_data = {
             "id": node.get("name", ""),
             "label": node.get("name", ""),
             "type": "circle",
@@ -103,7 +127,10 @@ def _format_g6(graph_data: dict) -> dict:
             "description": node.get("description", ""),
             "confidence": node.get("confidence", 0),
             "docIds": node.get("doc_ids", []),
-        })
+        }
+        if community_map and node.get("name") in community_map:
+            node_data["community"] = community_map[node["name"]]
+        nodes.append(node_data)
 
     edges = []
     for idx, edge in enumerate(edges_data):
@@ -130,10 +157,15 @@ def _format_g6(graph_data: dict) -> dict:
             "confidence": edge.get("confidence", 0),
         })
 
-    return {
+    result = {
         "nodes": nodes,
         "edges": edges,
     }
+
+    if community_map:
+        result["communities"] = community_map
+
+    return result
 
 
 _TYPE_COLOR_MAP = {
@@ -336,7 +368,105 @@ def delete_graph(kb_id):
     删除知识图谱
 
     M1.2新增接口 - 同时清理内存、JSON文件和Neo4j数据
+    M1.3升级 - 同时清理GraphRAG社区数据
     """
     kg = KnowledgeGraph.get_instance()
     kg.delete_graph(kb_id)
+
+    try:
+        from app.core.graphrag_engine import GraphRAGEngine
+        engine = GraphRAGEngine.get_instance()
+        engine.delete_communities(kb_id)
+    except Exception:
+        pass
+
     return jsonify({"code": 200, "message": "图谱已删除"})
+
+
+@graph_bp.route("/<kb_id>/communities", methods=["GET"])
+@login_required
+def get_communities(kb_id):
+    """
+    获取GraphRAG社区列表
+
+    M1.3新增接口 - 返回知识图谱的社区检测结果
+    """
+    try:
+        from app.core.graphrag_engine import GraphRAGEngine
+        engine = GraphRAGEngine.get_instance()
+        communities = engine.get_all_communities(kb_id)
+        stats = engine.get_stats(kb_id)
+        return jsonify({"code": 200, "data": {"communities": communities, "stats": stats}})
+    except Exception as e:
+        return jsonify({"code": 500, "message": f"获取社区信息失败: {str(e)}"}), 500
+
+
+@graph_bp.route("/<kb_id>/communities/detect", methods=["POST"])
+@login_required
+def detect_communities(kb_id):
+    """
+    执行GraphRAG社区检测
+
+    M1.3新增接口 - 运行Louvain算法检测社区并生成摘要
+    """
+    data = request.get_json(silent=True) or {}
+    force = data.get("force", False)
+
+    try:
+        from app.core.graphrag_engine import GraphRAGEngine
+        engine = GraphRAGEngine.get_instance()
+
+        detect_stats = engine.detect_communities(kb_id, force=force)
+        summary_stats = engine.generate_summaries(kb_id, force=force)
+
+        return jsonify({
+            "code": 200,
+            "data": {
+                "detection": detect_stats,
+                "summaries": summary_stats,
+            },
+        })
+    except Exception as e:
+        return jsonify({"code": 500, "message": f"社区检测失败: {str(e)}"}), 500
+
+
+@graph_bp.route("/<kb_id>/communities/<int:community_id>", methods=["GET"])
+@login_required
+def get_community_detail(kb_id, community_id):
+    """
+    获取社区详情
+
+    M1.3新增接口 - 返回社区内的实体、关系和摘要
+    """
+    try:
+        from app.core.graphrag_engine import GraphRAGEngine
+        engine = GraphRAGEngine.get_instance()
+        detail = engine.get_community_details(kb_id, community_id)
+        if detail is None:
+            return jsonify({"code": 404, "message": "社区不存在"}), 404
+        return jsonify({"code": 200, "data": detail})
+    except Exception as e:
+        return jsonify({"code": 500, "message": f"获取社区详情失败: {str(e)}"}), 500
+
+
+@graph_bp.route("/<kb_id>/communities/search", methods=["GET"])
+@login_required
+def search_communities(kb_id):
+    """
+    GraphRAG社区检索
+
+    M1.3新增接口 - 基于社区摘要的语义检索
+    """
+    query = request.args.get("query", "")
+    top_k = request.args.get("top_k", 5, type=int)
+
+    if not query:
+        return jsonify({"code": 400, "message": "需要提供query参数"}), 400
+
+    try:
+        from app.core.graphrag_engine import GraphRAGEngine
+        engine = GraphRAGEngine.get_instance()
+        results = engine.search_communities(kb_id, query, top_k)
+        return jsonify({"code": 200, "data": results})
+    except Exception as e:
+        return jsonify({"code": 500, "message": f"社区检索失败: {str(e)}"}), 500

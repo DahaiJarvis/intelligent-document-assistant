@@ -10,16 +10,23 @@ from app.utils.cache import LRUCache
 
 class VectorStore(SingletonService):
     """
-    向量存储 - 基于ChromaDB的向量索引管理
+    向量存储 - 支持Milvus/ChromaDB双引擎的向量索引管理
 
     核心职责：
     1. 向量索引的创建、更新和删除
     2. 基于余弦相似度的向量检索
     3. 元数据过滤和分页查询
     4. 持久化存储支持
+    5. Milvus/ChromaDB双引擎自动切换
+
+    M1.3升级内容：
+    - Milvus向量库集成：支持百万级向量检索，延迟<100ms
+    - 自动降级：Milvus不可用时自动降级为ChromaDB
+    - 引擎状态查询：支持查询当前使用的向量引擎
 
     设计考量：
-    - ChromaDB轻量级、开源、支持本地部署
+    - 优先使用Milvus（高性能分布式向量数据库）
+    - ChromaDB作为轻量级降级方案
     - 每个知识库对应一个独立的Collection
     - 支持增量添加和删除文档向量
     """
@@ -29,7 +36,39 @@ class VectorStore(SingletonService):
         self._client = None
         self._collections: Dict[str, Any] = {}
         self._lock = threading.RLock()
-        logger.info("VectorStore initialized")
+
+        self._milvus_adapter = None
+        self._use_milvus = False
+        self._embedding_dimension = 1536
+        self._init_milvus()
+
+        logger.info(
+            "VectorStore initialized (engine=%s)",
+            "milvus" if self._use_milvus else "chromadb",
+        )
+
+    def _init_milvus(self) -> None:
+        """初始化Milvus适配器，失败时降级为ChromaDB"""
+        try:
+            from app.core.milvus_store import MilvusAdapter
+
+            self._milvus_adapter = MilvusAdapter()
+
+            host = os.environ.get("MILVUS_HOST", "localhost")
+            port = int(os.environ.get("MILVUS_PORT", "19530"))
+            user = os.environ.get("MILVUS_USER", "")
+            password = os.environ.get("MILVUS_PASSWORD", "")
+            db_name = os.environ.get("MILVUS_DB", "default")
+
+            if self._milvus_adapter.initialize(host, port, user, password, db_name):
+                self._use_milvus = True
+            else:
+                self._use_milvus = False
+                self._milvus_adapter = None
+        except Exception as e:
+            logger.warning("Milvus init failed: %s, using ChromaDB", str(e))
+            self._use_milvus = False
+            self._milvus_adapter = None
 
     def configure(self, persist_dir: str = "data/chroma_db") -> None:
         self._persist_dir = persist_dir
@@ -66,6 +105,8 @@ class VectorStore(SingletonService):
         """
         向向量存储中添加文档
 
+        优先使用Milvus，不可用时降级为ChromaDB。
+
         Args:
             knowledge_base_id: 知识库ID
             documents: 文档列表，每个包含id、embedding、content、metadata
@@ -75,6 +116,16 @@ class VectorStore(SingletonService):
         """
         if not documents:
             return 0
+
+        if self._use_milvus and self._milvus_adapter:
+            collection_name = f"kb_{knowledge_base_id}"
+            if documents and documents[0].get("embedding"):
+                dim = len(documents[0]["embedding"])
+                self._milvus_adapter.create_collection(collection_name, dim)
+            count = self._milvus_adapter.add_documents(collection_name, documents)
+            if count > 0:
+                return count
+            logger.warning("Milvus add_documents failed, falling back to ChromaDB")
 
         collection = self.get_or_create_collection(knowledge_base_id)
 
@@ -104,6 +155,8 @@ class VectorStore(SingletonService):
     def delete_documents(self, knowledge_base_id: str, document_ids: List[str]) -> bool:
         """从向量存储中删除指定文档
 
+        优先使用Milvus，不可用时降级为ChromaDB。
+
         Args:
             knowledge_base_id: 知识库ID
             document_ids: 待删除的文档ID列表
@@ -113,6 +166,13 @@ class VectorStore(SingletonService):
         """
         if not document_ids:
             return True
+
+        if self._use_milvus and self._milvus_adapter:
+            collection_name = f"kb_{knowledge_base_id}"
+            if self._milvus_adapter.delete_documents(collection_name, document_ids):
+                return True
+            logger.warning("Milvus delete_documents failed, falling back to ChromaDB")
+
         try:
             collection = self.get_or_create_collection(knowledge_base_id)
             collection.delete(ids=document_ids)
@@ -132,6 +192,8 @@ class VectorStore(SingletonService):
         """
         向量检索 - 基于余弦相似度查找最相关的文档
 
+        优先使用Milvus，不可用时降级为ChromaDB。
+
         Args:
             knowledge_base_id: 知识库ID
             query_embedding: 查询文本的向量表示
@@ -141,6 +203,28 @@ class VectorStore(SingletonService):
         Returns:
             检索结果列表，包含id、content、metadata、score
         """
+        if self._use_milvus and self._milvus_adapter:
+            collection_name = f"kb_{knowledge_base_id}"
+            filter_expr = None
+            if filter_metadata:
+                conditions = []
+                for k, v in filter_metadata.items():
+                    if isinstance(v, str):
+                        conditions.append(f'metadata["{k}"] == "{v}"')
+                    elif isinstance(v, (int, float, bool)):
+                        conditions.append(f'metadata["{k}"] == {v}')
+                if conditions:
+                    filter_expr = " and ".join(conditions)
+
+            results = self._milvus_adapter.search(
+                collection_name, query_embedding, top_k, filter_expr,
+            )
+            if results:
+                for r in results:
+                    r["source"] = "vector"
+                return results
+            logger.warning("Milvus search failed, falling back to ChromaDB")
+
         try:
             collection = self.get_or_create_collection(knowledge_base_id)
             kwargs = {
@@ -171,7 +255,17 @@ class VectorStore(SingletonService):
             return []
 
     def delete_collection(self, knowledge_base_id: str) -> bool:
-        """删除知识库的整个向量集合（含所有文档向量）"""
+        """删除知识库的整个向量集合（含所有文档向量）
+
+        优先使用Milvus，不可用时降级为ChromaDB。
+        """
+        if self._use_milvus and self._milvus_adapter:
+            collection_name = f"kb_{knowledge_base_id}"
+            if self._milvus_adapter.delete_collection(collection_name):
+                self._collections.pop(knowledge_base_id, None)
+                return True
+            logger.warning("Milvus delete_collection failed, falling back to ChromaDB")
+
         try:
             client = self._get_client()
             client.delete_collection(name=f"kb_{knowledge_base_id}")
@@ -182,12 +276,30 @@ class VectorStore(SingletonService):
             return False
 
     def get_collection_count(self, knowledge_base_id: str) -> int:
-        """获取知识库向量集合中的文档数量"""
+        """获取知识库向量集合中的文档数量
+
+        优先使用Milvus，不可用时降级为ChromaDB。
+        """
+        if self._use_milvus and self._milvus_adapter:
+            collection_name = f"kb_{knowledge_base_id}"
+            count = self._milvus_adapter.get_collection_count(collection_name)
+            if count > 0:
+                return count
+
         try:
             collection = self.get_or_create_collection(knowledge_base_id)
             return collection.count()
         except Exception:
             return 0
+
+    def get_engine_info(self) -> Dict[str, Any]:
+        """获取当前向量引擎信息"""
+        return {
+            "engine": "milvus" if self._use_milvus else "chromadb",
+            "milvus_available": self._use_milvus,
+            "milvus_host": os.environ.get("MILVUS_HOST", "localhost"),
+            "milvus_port": int(os.environ.get("MILVUS_PORT", "19530")),
+        }
 
 
 class MockChromaClient:

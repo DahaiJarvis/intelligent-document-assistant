@@ -641,3 +641,73 @@ def advanced_parse_document(kb_id, doc_id):
 
     except Exception as e:
         return jsonify({"code": 500, "message": f"解析失败: {str(e)}"}), 500
+
+
+@kb_bp.route("/vector-engine", methods=["GET"])
+@login_required
+def get_vector_engine_info():
+    """
+    获取向量引擎信息
+
+    M1.3新增接口 - 返回当前使用的向量引擎（Milvus/ChromaDB）
+    """
+    try:
+        from app.core.vector_store import VectorStore
+        vs = VectorStore.get_instance()
+        info = vs.get_engine_info()
+        return jsonify({"code": 200, "data": info})
+    except Exception as e:
+        return jsonify({"code": 500, "message": f"获取引擎信息失败: {str(e)}"}), 500
+
+
+@kb_bp.route("/<kb_id>/cache", methods=["GET"])
+@login_required
+def get_cache_stats(kb_id):
+    """
+    获取检索缓存统计信息
+
+    M1.3新增接口 - 返回缓存命中率、热点查询等统计
+    """
+    try:
+        from app.core.deep_fusion_retriever import DeepFusionRetriever
+        retriever = DeepFusionRetriever.get_instance()
+        stats = retriever.get_cache_stats()
+        return jsonify({"code": 200, "data": stats})
+    except Exception as e:
+        return jsonify({"code": 500, "message": f"获取缓存统计失败: {str(e)}"}), 500
+
+
+@kb_bp.route("/<kb_id>/cache/invalidate", methods=["POST"])
+@login_required
+def invalidate_cache(kb_id):
+    """
+    使知识库缓存失效
+
+    M1.3新增接口 - 知识库更新后手动清除缓存
+    """
+    try:
+        from app.core.deep_fusion_retriever import DeepFusionRetriever
+        retriever = DeepFusionRetriever.get_instance()
+        count = retriever.invalidate_cache(kb_id)
+        return jsonify({"code": 200, "data": {"invalidated_count": count}})
+    except Exception as e:
+        return jsonify({"code": 500, "message": f"缓存失效失败: {str(e)}"}), 500
+
+
+@kb_bp.route("/<kb_id>/documents/<doc_id>/long-doc-summary", methods=["GET"])
+@login_required
+def get_long_doc_summary(kb_id, doc_id):
+    """
+    获取长文档摘要
+
+    M1.3新增接口 - 返回千页级文档的层级化摘要
+    """
+    try:
+        from app.core.long_doc_processor import LongDocumentProcessor
+        processor = LongDocumentProcessor.get_instance()
+        summary = processor.get_document_summary(kb_id, doc_id)
+        if summary is None:
+            return jsonify({"code": 404, "message": "文档摘要不存在"}), 404
+        return jsonify({"code": 200, "data": summary})
+    except Exception as e:
+        return jsonify({"code": 500, "message": f"获取文档摘要失败: {str(e)}"}), 500

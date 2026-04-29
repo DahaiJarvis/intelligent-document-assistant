@@ -15,6 +15,10 @@
         </el-button>
         <el-button @click="fitView" :disabled="!graphReady">适配视图</el-button>
         <el-button @click="resetLayout" :disabled="!graphReady">重置布局</el-button>
+        <el-button type="warning" @click="detectCommunities" :loading="communityLoading" :disabled="!selectedKB">
+          社区检测
+        </el-button>
+        <el-switch v-model="showCommunity" active-text="社区" inactive-text="" @change="onCommunityToggle" style="margin-left: 8px" />
       </div>
     </div>
 
@@ -150,6 +154,36 @@
               </div>
             </div>
           </div>
+
+          <div class="sidebar-section" v-if="communityStats.status === 'built'">
+            <h4>GraphRAG社区</h4>
+            <div class="stat-item">
+              <span class="stat-label">社区数量</span>
+              <span class="stat-value">{{ communityStats.community_count }}</span>
+            </div>
+            <div class="stat-item">
+              <span class="stat-label">平均大小</span>
+              <span class="stat-value">{{ communityStats.avg_community_size?.toFixed(1) }}</span>
+            </div>
+            <div class="community-list">
+              <div
+                v-for="c in communities"
+                :key="c.community_id"
+                class="community-item"
+                :class="{ active: selectedCommunity === c.community_id }"
+                @click="selectCommunity(c)"
+              >
+                <div class="community-header">
+                  <span class="community-topic">{{ c.topic }}</span>
+                  <el-tag size="small" type="info">{{ c.entity_count }}</el-tag>
+                </div>
+                <div class="community-summary" v-if="c.summary">{{ c.summary }}</div>
+                <div class="community-entities" v-if="c.key_entities?.length">
+                  <el-tag v-for="e in c.key_entities.slice(0, 3)" :key="e" size="small" style="margin: 2px">{{ e }}</el-tag>
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
 
         <div class="graph-main">
@@ -183,6 +217,12 @@ const searchResults = ref([])
 const selectedEntity = ref(null)
 const activeType = ref(null)
 const engines = ref({ llm_ner: false, llm_re: false, neo4j: false, storage: 'memory_json' })
+const showCommunity = ref(false)
+const communityLoading = ref(false)
+const communities = ref([])
+const communityStats = ref({ status: 'none', community_count: 0, avg_community_size: 0 })
+const selectedCommunity = ref(null)
+const communityMap = ref({})
 
 let g6Instance = null
 let echartsInstance = null
@@ -253,11 +293,15 @@ async function loadGraph() {
   loading.value = true
   try {
     const fmt = renderMode.value === 'g6' ? 'g6' : 'echarts'
-    const res = await graphApi.getGraph(selectedKB.value, fmt)
+    const res = await graphApi.getGraph(selectedKB.value, fmt, 500, 1000, showCommunity.value)
     if (res.code === 200) {
       rawData = res.data
+      communityMap.value = res.data.community_map || {}
       await loadStats()
       await loadEngines()
+      if (showCommunity.value) {
+        await loadCommunities()
+      }
       await nextTick()
       renderGraph()
     }
@@ -287,6 +331,68 @@ async function loadEngines() {
     }
   } catch (e) {
     // ignore
+  }
+}
+
+async function loadCommunities() {
+  if (!selectedKB.value) return
+  try {
+    const res = await graphApi.getCommunities(selectedKB.value)
+    if (res.code === 200) {
+      communities.value = res.data.communities || []
+      communityStats.value = res.data.stats || { status: 'none', community_count: 0, avg_community_size: 0 }
+    }
+  } catch (e) {
+    // ignore
+  }
+}
+
+async function detectCommunities() {
+  if (!selectedKB.value) return
+  communityLoading.value = true
+  try {
+    const res = await graphApi.detectCommunities(selectedKB.value)
+    if (res.code === 200) {
+      showCommunity.value = true
+      await loadCommunities()
+      await loadGraph()
+    }
+  } catch (e) {
+    console.error('Community detection failed:', e)
+  } finally {
+    communityLoading.value = false
+  }
+}
+
+function onCommunityToggle() {
+  loadGraph()
+}
+
+function selectCommunity(community) {
+  if (selectedCommunity.value === community.community_id) {
+    selectedCommunity.value = null
+  } else {
+    selectedCommunity.value = community.community_id
+  }
+  highlightCommunity()
+}
+
+function highlightCommunity() {
+  if (renderMode.value === 'g6' && g6Instance) {
+    g6Instance.getNodes().forEach(node => {
+      const model = node.getModel()
+      const nodeCommunity = communityMap.value[model.id || model.label]
+      if (selectedCommunity.value === null) {
+        g6Instance.setItemState(node, 'dim', false)
+        g6Instance.setItemState(node, 'highlight', false)
+      } else if (nodeCommunity === selectedCommunity.value) {
+        g6Instance.setItemState(node, 'dim', false)
+        g6Instance.setItemState(node, 'highlight', true)
+      } else {
+        g6Instance.setItemState(node, 'dim', true)
+        g6Instance.setItemState(node, 'highlight', false)
+      }
+    })
   }
 }
 
@@ -393,21 +499,50 @@ async function renderG6() {
     animate: true,
     fitView: true,
     fitViewPadding: [20, 40, 20, 40],
+    nodeStateStyles: {
+      highlight: {
+        opacity: 1,
+        lineWidth: 3,
+      },
+      dim: {
+        opacity: 0.2,
+      },
+    },
   })
 
-  const nodes = (rawData.nodes || []).map(n => ({
-    id: n.id || n.name,
-    label: n.label || n.name,
-    entityType: n.entityType || n.type,
-    description: n.description || '',
-    confidence: n.confidence || 0,
-    docIds: n.docIds || n.doc_ids || [],
-    style: {
-      fill: n.style?.fill || getTypeColor(n.entityType || n.type),
-      stroke: n.style?.stroke || getTypeColor(n.entityType || n.type),
-    },
-    size: n.size || 40,
-  }))
+  const COMMUNITY_COLORS = [
+    '#5B8FF9', '#5AD8A6', '#F6BD16', '#E86452',
+    '#6DC8EC', '#945FB9', '#FF9845', '#1E9493',
+    '#FF99C3', '#269A99', '#95DE64', '#FF6B3B',
+  ]
+
+  const nodes = (rawData.nodes || []).map(n => {
+    const communityId = communityMap.value[n.id || n.name]
+    let nodeStyle = {}
+    if (showCommunity.value && communityId !== undefined) {
+      const color = COMMUNITY_COLORS[communityId % COMMUNITY_COLORS.length]
+      nodeStyle = {
+        fill: color,
+        stroke: color,
+      }
+    } else {
+      nodeStyle = {
+        fill: n.style?.fill || getTypeColor(n.entityType || n.type),
+        stroke: n.style?.stroke || getTypeColor(n.entityType || n.type),
+      }
+    }
+    return {
+      id: n.id || n.name,
+      label: n.label || n.name,
+      entityType: n.entityType || n.type,
+      description: n.description || '',
+      confidence: n.confidence || 0,
+      docIds: n.docIds || n.doc_ids || [],
+      communityId,
+      style: nodeStyle,
+      size: n.size || 40,
+    }
+  })
 
   const edges = (rawData.edges || []).map(e => ({
     id: e.id,
@@ -905,5 +1040,66 @@ function handleResize() {
   flex: 1;
   min-height: 400px;
   background: #fafbfc;
+}
+
+.community-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 300px;
+  overflow-y: auto;
+}
+
+.community-item {
+  padding: 10px;
+  border: 1px solid #eef0f4;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: all 0.2s;
+}
+
+.community-item:hover {
+  border-color: #c6e5ff;
+  background: #f5f9ff;
+}
+
+.community-item.active {
+  border-color: #4f46e5;
+  background: #f0f0ff;
+}
+
+.community-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 4px;
+}
+
+.community-topic {
+  font-size: 13px;
+  font-weight: 600;
+  color: #1a1a2e;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 160px;
+}
+
+.community-summary {
+  font-size: 12px;
+  color: #666;
+  line-height: 1.4;
+  margin: 4px 0;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.community-entities {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  margin-top: 4px;
 }
 </style>
