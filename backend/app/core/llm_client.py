@@ -33,7 +33,7 @@ class LLMClient(SingletonService):
         self._model_name = "qwen-plus"
         self._provider_type = "dashscope"
         self._provider = None
-        self._cache = LRUCache(capacity=128, ttl=300)
+        self._cache = LRUCache(capacity=512, ttl=300)
         self._request_count = 0
         self._total_tokens = 0
         self._cache_hits = 0

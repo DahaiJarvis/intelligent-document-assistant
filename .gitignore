@@ -1,6 +1,6 @@
 # Data directories
 data/
-interview/
+inter/
 docs/
 
 # Python
@@ -81,3 +81,9 @@ chroma_db/
 
 # Upload files (optional, uncomment if needed)
 # uploads/
+
+# 密钥
+backend/instance/
+generate_key.py
+platform_private_key.pem
+platform_public_key.pem

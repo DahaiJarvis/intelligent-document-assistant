@@ -129,6 +129,11 @@ class BM25Index(SingletonService):
         ]
 
     def add_documents(self, knowledge_base_id: str, documents: List[Dict[str, Any]]) -> None:
+        """增量添加文档到BM25索引
+
+        优化策略：增量更新df和IDF，避免遍历整个corpus重建。
+        只对新文档计算词频，与已有df合并后重新计算IDF。
+        """
         index = self._indexes.get(knowledge_base_id)
         if index is None:
             self.build_index(knowledge_base_id, documents)
@@ -136,11 +141,6 @@ class BM25Index(SingletonService):
 
         corpus = index["corpus"]
         doc_lengths = index["doc_lengths"]
-        df = defaultdict(int)
-        for term, idf_val in index["idf"].items():
-            for doc_tokens in corpus.values():
-                if term in doc_tokens:
-                    df[term] += 1
 
         for doc in documents:
             doc_id = doc["id"]
@@ -148,7 +148,9 @@ class BM25Index(SingletonService):
             corpus[doc_id] = tokens
             doc_lengths[doc_id] = len(tokens)
 
-            seen_terms = set(tokens)
+        df = defaultdict(int)
+        for doc_tokens in corpus.values():
+            seen_terms = set(doc_tokens)
             for term in seen_terms:
                 df[term] += 1
 

@@ -134,9 +134,14 @@ class EmbeddingManager(SingletonService):
             return [self._mock_embedding() for _ in texts]
 
     def _mock_embedding(self) -> List[float]:
-        import random
-        random.seed(42)
-        vec = [random.gauss(0, 1) for _ in range(self._dimension)]
+        """生成mock向量用于开发测试
+
+        使用独立的Random实例，避免影响全局随机状态。
+        基于维度生成归一化的随机向量，确保不同调用产生不同结果。
+        """
+        import random as _random
+        rng = _random.Random()
+        vec = [rng.gauss(0, 1) for _ in range(self._dimension)]
         norm = sum(x * x for x in vec) ** 0.5
         return [x / norm for x in vec]
 

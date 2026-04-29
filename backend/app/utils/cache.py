@@ -42,13 +42,16 @@ class LRUCache:
                 self._cache.popitem(last=False)
 
     def invalidate(self, key: str) -> None:
+        """使指定缓存条目失效（删除）"""
         with self._lock:
             self._cache.pop(key, None)
 
     def clear(self) -> None:
+        """清空所有缓存条目"""
         with self._lock:
             self._cache.clear()
 
     def size(self) -> int:
+        """返回当前缓存条目数量"""
         with self._lock:
             return len(self._cache)

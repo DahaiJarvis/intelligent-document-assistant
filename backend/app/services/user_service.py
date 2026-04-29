@@ -1,4 +1,5 @@
 import bcrypt
+import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
@@ -153,6 +154,58 @@ class UserService:
     def get_user(self, user_id: str) -> Optional[Dict]:
         user = User.query.get(user_id)
         return user.to_dict() if user else None
+
+    @staticmethod
+    def get_or_create_by_platform_uid(platform_uid: str, mapped_role: str = "user") -> User:
+        """根据平台用户标识获取或自动创建IDA用户
+
+        统一身份源改造核心方法：
+        1. 通过platform_uid查找已关联的IDA用户
+        2. 找到则直接返回该用户（使用IDA内部UUID）
+        3. 未找到则自动创建新用户并关联platform_uid
+        4. 返回的User对象包含IDA内部UUID，确保与知识库owner_id匹配
+
+        自动创建的用户特征：
+        - username: platform_{platform_uid}，标识来源
+        - password_hash: 随机生成，平台用户不通过密码登录
+        - platform_uid: 主平台的sub值
+        - role: 从PLATFORM_ROLE_MAPPING映射后的角色
+
+        Args:
+            platform_uid: 主平台Token中的sub值（如"admin001"）
+            mapped_role: 从平台角色映射后的本地角色
+
+        Returns:
+            User对象，包含IDA内部UUID
+        """
+        user = User.query.filter_by(platform_uid=platform_uid).first()
+        if user:
+            return user
+
+        username = f"platform_{platform_uid}"
+        existing_by_name = User.query.filter_by(username=username).first()
+        if existing_by_name:
+            existing_by_name.platform_uid = platform_uid
+            if existing_by_name.role != mapped_role:
+                existing_by_name.role = mapped_role
+            db.session.commit()
+            logger.info("关联平台用户: username=%s, platform_uid=%s", username, platform_uid)
+            return existing_by_name
+
+        random_password = secrets.token_hex(32)
+        password_hash = bcrypt.hashpw(random_password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+
+        user = User(
+            username=username,
+            password_hash=password_hash,
+            role=mapped_role,
+            platform_uid=platform_uid,
+            is_active=True,
+        )
+        db.session.add(user)
+        db.session.commit()
+        logger.info("自动创建平台关联用户: username=%s, platform_uid=%s, role=%s", username, platform_uid, mapped_role)
+        return user
 
     def list_users(self, page: int = 1, per_page: int = 20) -> Dict:
         pagination = User.query.order_by(desc(User.created_at)).paginate(

@@ -256,9 +256,8 @@ class DocumentProcessor(SingletonService):
 
         算法流程：
         1. 按句子分割文本
-        2. 计算相邻句子的相似度
-        3. 在相似度低于阈值的位置标记分块边界
-        4. 合并句子形成最终分块
+        2. 根据chunk_size合并句子形成分块
+        3. 支持chunk_overlap重叠以保持上下文连贯性
         """
         sentences = self._split_sentences(text)
         if len(sentences) <= 1:
@@ -266,16 +265,6 @@ class DocumentProcessor(SingletonService):
 
         if len(sentences) <= 3:
             return [text]
-
-        boundaries = [0]
-        current_chunk = ""
-
-        for sentence in sentences:
-            if len(current_chunk) + len(sentence) > chunk_size and current_chunk:
-                boundaries.append(len(boundaries))
-                current_chunk = sentence
-            else:
-                current_chunk += sentence
 
         chunks = []
         current_text = ""
@@ -427,14 +416,16 @@ class DocumentProcessor(SingletonService):
         try:
             from openpyxl import load_workbook
             wb = load_workbook(file_path, read_only=True)
-            texts = []
-            for sheet in wb.worksheets:
-                for row in sheet.iter_rows(values_only=True):
-                    row_text = " | ".join(str(cell) for cell in row if cell is not None)
-                    if row_text.strip():
-                        texts.append(row_text)
-            wb.close()
-            return "\n".join(texts)
+            try:
+                texts = []
+                for sheet in wb.worksheets:
+                    for row in sheet.iter_rows(values_only=True):
+                        row_text = " | ".join(str(cell) for cell in row if cell is not None)
+                        if row_text.strip():
+                            texts.append(row_text)
+                return "\n".join(texts)
+            finally:
+                wb.close()
         except ImportError:
             logger.warning("openpyxl not installed")
             return ""

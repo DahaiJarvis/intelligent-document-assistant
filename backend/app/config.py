@@ -1,5 +1,8 @@
 import os
 import secrets
+import logging
+
+logger = logging.getLogger(__name__)
 
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 DATA_DIR = os.path.join(BASE_DIR, "data")
@@ -38,6 +41,32 @@ def _load_or_create_secret_key(key_name: str, file_name: str) -> str:
     except OSError:
         pass
     return key
+
+
+def _load_rsa_key(key_name: str, file_name: str) -> str:
+    """加载RSA密钥（PEM格式）
+
+    优先从环境变量读取，未配置时从instance/keys目录加载PEM文件。
+    用于JWT的RS256签发和验证。
+
+    Args:
+        key_name: 环境变量名
+        file_name: 密钥文件名（位于instance/keys/目录下）
+
+    Returns:
+        PEM格式的密钥字符串
+    """
+    env_value = os.environ.get(key_name)
+    if env_value:
+        return env_value
+
+    key_file = os.path.join(INSTANCE_DIR, "keys", file_name)
+    if os.path.exists(key_file):
+        with open(key_file, "r") as f:
+            return f.read().strip()
+
+    logger.warning("RSA key not found: env=%s, file=%s", key_name, key_file)
+    return ""
 
 
 class Config:
@@ -86,7 +115,11 @@ class Config:
     MAX_CONTENT_LENGTH = 50 * 1024 * 1024
     ALLOWED_EXTENSIONS = {"pdf", "docx", "doc", "xlsx", "xls", "md", "txt", "csv"}
 
-    JWT_SECRET_KEY = _load_or_create_secret_key("JWT_SECRET_KEY", ".jwt_secret_key")
+    # ---- 本地JWT配置（RS256非对称密钥） ----
+    # RSA私钥（PEM格式），用于签发Access Token和Refresh Token
+    JWT_PRIVATE_KEY = _load_rsa_key("JWT_PRIVATE_KEY", "jwt_private.pem")
+    # RSA公钥（PEM格式），用于验证Token签名
+    JWT_PUBLIC_KEY = _load_rsa_key("JWT_PUBLIC_KEY", "jwt_public.pem")
     JWT_ACCESS_TOKEN_EXPIRES = int(
         os.environ.get("JWT_ACCESS_TOKEN_EXPIRES", 3600)
     )
@@ -129,7 +162,40 @@ class Config:
     MAX_LOGIN_ATTEMPTS = int(os.environ.get("MAX_LOGIN_ATTEMPTS", 5))
     LOGIN_LOCKOUT_DURATION = int(os.environ.get("LOGIN_LOCKOUT_DURATION", 900))
 
-    CORS_ORIGINS = os.environ.get("CORS_ORIGINS", "http://localhost:5173")
+    CORS_ORIGINS = os.environ.get(
+        "CORS_ORIGINS",
+        "http://localhost:5173,http://localhost:8000",
+    )
+
+    # ---- MCP Server配置 ----
+    # MCP Server独立端口，通过SSE协议与Agent通信
+    MCP_PORT = int(os.environ.get("MCP_PORT", 9010))
+    # 单Key模式API Key（向后兼容），生产环境推荐使用MCP_API_KEYS
+    MCP_API_KEY = os.environ.get("MCP_API_KEY", "")
+    # MCP Server最大并发调用数，超出排队等待
+    MCP_MAX_CONCURRENT_CALLS = int(os.environ.get("MCP_MAX_CONCURRENT_CALLS", 50))
+    # MCP工具调用超时时间（秒），超时返回错误
+    MCP_CALL_TIMEOUT = int(os.environ.get("MCP_CALL_TIMEOUT", 30))
+    # 启用的MCP工具列表，逗号分隔，留空表示全部启用
+    MCP_ENABLED_TOOLS = os.environ.get("MCP_ENABLED_TOOLS", "")
+
+    # ---- 平台JWT认证配置（RS256非对称密钥） ----
+    # 主平台RSA公钥（PEM格式），用于验证平台签发的映射Token
+    PLATFORM_JWT_PUBLIC_KEY = os.environ.get("PLATFORM_JWT_PUBLIC_KEY", "")
+    # 平台Token签发者标识，验证iss字段
+    PLATFORM_JWT_ISSUER = os.environ.get(
+        "PLATFORM_JWT_ISSUER", "multi-agent-platform"
+    )
+    # 平台Token受众标识，验证aud字段，确保Token是签发给本系统
+    PLATFORM_JWT_AUDIENCE = os.environ.get("PLATFORM_JWT_AUDIENCE", "ida-service")
+    # 主平台JWKS Endpoint，用于动态获取公钥验证OIDC Token
+    # 优先使用JWKS动态获取公钥，PLATFORM_JWT_PUBLIC_KEY作为fallback
+    PLATFORM_JWKS_URI = os.environ.get(
+        "PLATFORM_JWKS_URI",
+        "http://localhost:8000/.well-known/jwks.json",
+    )
+    # JWKS缓存时间（秒），过期后重新从Endpoint拉取
+    PLATFORM_JWKS_CACHE_TTL = int(os.environ.get("PLATFORM_JWKS_CACHE_TTL", 3600))
 
 
 class DevelopmentConfig(Config):

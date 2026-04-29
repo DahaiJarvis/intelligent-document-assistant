@@ -102,6 +102,15 @@ class VectorStore(SingletonService):
             return 0
 
     def delete_documents(self, knowledge_base_id: str, document_ids: List[str]) -> bool:
+        """从向量存储中删除指定文档
+
+        Args:
+            knowledge_base_id: 知识库ID
+            document_ids: 待删除的文档ID列表
+
+        Returns:
+            删除成功返回True，失败返回False
+        """
         if not document_ids:
             return True
         try:
@@ -146,7 +155,7 @@ class VectorStore(SingletonService):
             search_results = []
             if results and results["ids"] and results["ids"][0]:
                 for i, doc_id in enumerate(results["ids"][0]):
-                    score = 1.0 - results["distances"][0][i] if results["distances"] else 0.0
+                    score = max(0.0, (2.0 - results["distances"][0][i]) / 2.0) if results["distances"] else 0.0
                     search_results.append({
                         "id": doc_id,
                         "content": results["documents"][0][i] if results["documents"] else "",
@@ -162,6 +171,7 @@ class VectorStore(SingletonService):
             return []
 
     def delete_collection(self, knowledge_base_id: str) -> bool:
+        """删除知识库的整个向量集合（含所有文档向量）"""
         try:
             client = self._get_client()
             client.delete_collection(name=f"kb_{knowledge_base_id}")
@@ -172,6 +182,7 @@ class VectorStore(SingletonService):
             return False
 
     def get_collection_count(self, knowledge_base_id: str) -> int:
+        """获取知识库向量集合中的文档数量"""
         try:
             collection = self.get_or_create_collection(knowledge_base_id)
             return collection.count()
