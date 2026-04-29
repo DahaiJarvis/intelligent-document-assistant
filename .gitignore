@@ -84,3 +84,6 @@ chroma_db/
 
 # 密钥
 backend/instance/
+generate_key.py
+platform_private_key.pem
+platform_public_key.pem
