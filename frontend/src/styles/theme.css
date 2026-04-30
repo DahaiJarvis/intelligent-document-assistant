@@ -14,40 +14,40 @@
  */
 
 :root {
-  /* ===== 品牌色 ===== */
-  --ida-primary: #409eff;
-  --ida-primary-light-3: #79bbff;
-  --ida-primary-light-5: #a0cfff;
-  --ida-primary-light-7: #c6e2ff;
-  --ida-primary-light-9: #ecf5ff;
-  --ida-primary-dark-2: #337ecc;
+  /* ===== 品牌色（靛蓝紫，与登录页一致） ===== */
+  --ida-primary: #4f46e5;
+  --ida-primary-light-3: #7c6ef0;
+  --ida-primary-light-5: #a594f5;
+  --ida-primary-light-7: #cbbbf9;
+  --ida-primary-light-9: #ede8fd;
+  --ida-primary-dark-2: #3b38b5;
 
   /* ===== 功能色 ===== */
-  --ida-success: #67c23a;
-  --ida-warning: #e6a23c;
-  --ida-danger: #f56c6c;
-  --ida-info: #909399;
+  --ida-success: #22c55e;
+  --ida-warning: #f59e0b;
+  --ida-danger: #ef4444;
+  --ida-info: #64748b;
 
   /* ===== 文本色 ===== */
-  --ida-text-primary: #303133;
-  --ida-text-regular: #606266;
-  --ida-text-secondary: #909399;
-  --ida-text-placeholder: #c0c4cc;
+  --ida-text-primary: #1e293b;
+  --ida-text-regular: #475569;
+  --ida-text-secondary: #94a3b8;
+  --ida-text-placeholder: #cbd5e1;
 
   /* ===== 边框色 ===== */
-  --ida-border: #dcdfe6;
-  --ida-border-light: #e4e7ed;
-  --ida-border-lighter: #ebeef5;
-  --ida-border-extra-light: #f2f6fc;
+  --ida-border: #e2e8f0;
+  --ida-border-light: #f1f5f9;
+  --ida-border-lighter: #f8fafc;
+  --ida-border-extra-light: #f8fafc;
 
   /* ===== 填充色 ===== */
-  --ida-fill: #f0f2f5;
-  --ida-fill-light: #f5f7fa;
-  --ida-fill-lighter: #fafafa;
+  --ida-fill: #f1f5f9;
+  --ida-fill-light: #f8fafc;
+  --ida-fill-lighter: #fafbfc;
   --ida-fill-blank: #ffffff;
 
   /* ===== 背景色 ===== */
-  --ida-bg-page: #f2f3f5;
+  --ida-bg-page: #f0f1f5;
   --ida-bg-overlay: rgba(0, 0, 0, 0.5);
 
   /* ===== 间距 ===== */
@@ -72,12 +72,12 @@
   --ida-transition-fast: 0.15s ease;
   --ida-transition-normal: 0.3s ease;
 
-  /* ===== 侧边栏 ===== */
+  /* ===== 侧边栏（深色靛蓝风格，与登录页一致） ===== */
   --ida-sidebar-width: 220px;
   --ida-sidebar-collapsed-width: 64px;
-  --ida-sidebar-bg: #304156;
-  --ida-sidebar-text: #bfcbd9;
-  --ida-sidebar-active-text: #409eff;
+  --ida-sidebar-bg: #0f0f1a;
+  --ida-sidebar-text: rgba(255, 255, 255, 0.55);
+  --ida-sidebar-active-text: #a594f5;
 
   /* ===== 头部 ===== */
   --ida-header-height: 56px;
@@ -90,47 +90,47 @@
   --ida-breakpoint-xl: 1920px;
 }
 
-/* ===== 暗色模式 ===== */
+/* ===== 暗色模式（与登录页深色背景一致） ===== */
 html.dark {
-  --ida-primary: #409eff;
-  --ida-primary-light-3: #337ecc;
-  --ida-primary-light-5: #2a64b0;
-  --ida-primary-light-7: #204d8a;
-  --ida-primary-light-9: #173665;
-  --ida-primary-dark-2: #66b1ff;
+  --ida-primary: #4f46e5;
+  --ida-primary-light-3: #3b38b5;
+  --ida-primary-light-5: #2e2c8f;
+  --ida-primary-light-7: #22206a;
+  --ida-primary-light-9: #16154a;
+  --ida-primary-dark-2: #7c6ef0;
 
-  --ida-success: #67c23a;
-  --ida-warning: #e6a23c;
-  --ida-danger: #f56c6c;
-  --ida-info: #909399;
+  --ida-success: #22c55e;
+  --ida-warning: #f59e0b;
+  --ida-danger: #ef4444;
+  --ida-info: #64748b;
 
-  --ida-text-primary: #e5eaf3;
-  --ida-text-regular: #cfd3dc;
-  --ida-text-secondary: #a3a6ad;
-  --ida-text-placeholder: #6c6e72;
+  --ida-text-primary: #e2e8f0;
+  --ida-text-regular: #cbd5e1;
+  --ida-text-secondary: #94a3b8;
+  --ida-text-placeholder: #64748b;
 
-  --ida-border: #4c4d4f;
-  --ida-border-light: #414243;
-  --ida-border-lighter: #363637;
-  --ida-border-extra-light: #2b2b2c;
+  --ida-border: #334155;
+  --ida-border-light: #1e293b;
+  --ida-border-lighter: #1a1a2e;
+  --ida-border-extra-light: #151525;
 
-  --ida-fill: #262727;
-  --ida-fill-light: #1d1d1d;
-  --ida-fill-lighter: #191919;
-  --ida-fill-blank: #141414;
+  --ida-fill: #1a1a2e;
+  --ida-fill-light: #141425;
+  --ida-fill-lighter: #0f0f1a;
+  --ida-fill-blank: #0f0f1a;
 
-  --ida-bg-page: #0a0a0a;
+  --ida-bg-page: #0a0a14;
   --ida-bg-overlay: rgba(0, 0, 0, 0.7);
 
   --ida-shadow-sm: 0 1px 4px rgba(0, 0, 0, 0.3);
   --ida-shadow-md: 0 2px 12px rgba(0, 0, 0, 0.4);
   --ida-shadow-lg: 0 4px 20px rgba(0, 0, 0, 0.5);
 
-  --ida-sidebar-bg: #1d1e1f;
-  --ida-sidebar-text: #a3a6ad;
-  --ida-sidebar-active-text: #409eff;
+  --ida-sidebar-bg: #0f0f1a;
+  --ida-sidebar-text: rgba(255, 255, 255, 0.55);
+  --ida-sidebar-active-text: #a594f5;
 
-  --ida-header-bg: #141414;
+  --ida-header-bg: #0f0f1a;
 }
 
 /* ===== Element Plus 暗色模式覆盖 ===== */

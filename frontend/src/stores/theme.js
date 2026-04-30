@@ -44,7 +44,7 @@ function getSystemDarkPreference() {
 
 export const useThemeStore = defineStore('theme', () => {
   const isDark = ref(getStoredValue(STORAGE_KEYS.darkMode, getSystemDarkPreference()))
-  const primaryColor = ref(getStoredValue(STORAGE_KEYS.primaryColor, '#409eff'))
+  const primaryColor = ref(getStoredValue(STORAGE_KEYS.primaryColor, '#4f46e5'))
   const sidebarCollapsed = ref(getStoredValue(STORAGE_KEYS.sidebarCollapsed, false))
   const isMobile = ref(window.innerWidth < 768)
 

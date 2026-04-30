@@ -125,7 +125,7 @@
         <div class="upload-file-count">已选择 {{ uploadFiles.length }} 个文件</div>
         <div class="upload-file-items">
           <div v-for="(f, idx) in uploadFiles.slice(0, 20)" :key="idx" class="upload-file-item">
-            <el-icon style="color: #409eff; margin-right: 4px;"><Document /></el-icon>
+            <el-icon style="color: #4f46e5; margin-right: 4px;"><Document /></el-icon>
             <span :title="f.name">{{ f.name }}</span>
             <el-button text size="small" class="upload-file-del" @click="removeUploadFile(idx)">
               <el-icon><Close /></el-icon>
@@ -603,8 +603,8 @@ function formatDate(dateStr) {
 }
 
 .kb-perm-badge.viewer {
-  background: #f0f5ff;
-  color: #409eff;
+  background: #ede8fd;
+  color: #4f46e5;
 }
 
 .kb-perm-badge.editor {
@@ -627,7 +627,7 @@ function formatDate(dateStr) {
 }
 
 .folder-upload-area:hover {
-  border-color: #409eff;
+  border-color: #4f46e5;
 }
 
 .upload-file-list {

@@ -1,714 +1,488 @@
 <template>
   <div class="compliance-container">
     <div class="compliance-header">
-      <h2>合规与安全</h2>
+      <div class="header-info">
+        <h2>合规与安全</h2>
+        <p class="header-desc">PII识别与脱敏、合规审计、权限管理</p>
+      </div>
       <div class="compliance-toolbar">
         <el-radio-group v-model="activeTab" size="default" @change="onTabChange">
-          <el-radio-button label="pii">PII识别与脱敏</el-radio-button>
-          <el-radio-button label="audit">合规审计</el-radio-button>
-          <el-radio-button label="permission">权限管理</el-radio-button>
-          <el-radio-button label="report">安全审计报告</el-radio-button>
+          <el-radio-button value="pii">PII识别与脱敏</el-radio-button>
+          <el-radio-button value="audit">合规审计</el-radio-button>
+          <el-radio-button value="permission">权限管理</el-radio-button>
         </el-radio-group>
       </div>
     </div>
 
     <div class="compliance-body">
-      <!-- PII识别与脱敏 -->
       <div v-if="activeTab === 'pii'" class="tab-content">
-        <el-row :gutter="16">
-          <el-col :span="12">
-            <el-card shadow="never" class="input-card">
-              <template #header>
-                <div class="card-header">
-                  <span>输入文本</span>
-                  <el-tag type="info" size="small">支持识别身份证/银行卡/手机号/邮箱等</el-tag>
-                </div>
-              </template>
-              <el-input
-                v-model="piiForm.text"
-                type="textarea"
-                :rows="10"
-                placeholder="请输入待检测的文本内容..."
-              />
-              <div class="form-actions">
-                <el-select v-model="piiForm.scenario" placeholder="脱敏场景" style="width: 160px; margin-right: 12px">
-                  <el-option label="展示(display)" value="display" />
-                  <el-option label="存储(storage)" value="storage" />
-                  <el-option label="分析(analysis)" value="analysis" />
-                  <el-option label="严格(strict)" value="strict" />
-                </el-select>
-                <el-button type="primary" @click="detectPii" :loading="piiLoading" :disabled="!piiForm.text.trim()">
-                  识别PII
-                </el-button>
-                <el-button @click="maskPii" :loading="maskLoading" :disabled="!piiForm.text.trim() || !piiResult">
-                  脱敏处理
-                </el-button>
-              </div>
-            </el-card>
-          </el-col>
-
-          <el-col :span="12">
-            <el-card v-if="piiResult" shadow="never" class="result-card">
-              <template #header>
-                <div class="card-header">
-                  <span>PII识别结果</span>
-                  <el-tag :type="piiRiskTagType(piiResult.summary.overall_risk_level)" size="small">
-                    {{ piiResult.summary.overall_risk_label }}
-                  </el-tag>
-                </div>
-              </template>
-              <div class="pii-summary">
-                <el-row :gutter="8">
-                  <el-col :span="6">
-                    <div class="stat-item">
-                      <div class="stat-value">{{ piiResult.summary.total_count }}</div>
-                      <div class="stat-label">PII总数</div>
-                    </div>
-                  </el-col>
-                  <el-col :span="6">
-                    <div class="stat-item danger">
-                      <div class="stat-value">{{ piiResult.summary.risk_counts.high || 0 }}</div>
-                      <div class="stat-label">高风险</div>
-                    </div>
-                  </el-col>
-                  <el-col :span="6">
-                    <div class="stat-item warning">
-                      <div class="stat-value">{{ piiResult.summary.risk_counts.medium || 0 }}</div>
-                      <div class="stat-label">中风险</div>
-                    </div>
-                  </el-col>
-                  <el-col :span="6">
-                    <div class="stat-item success">
-                      <div class="stat-value">{{ piiResult.summary.risk_counts.low || 0 }}</div>
-                      <div class="stat-label">低风险</div>
-                    </div>
-                  </el-col>
-                </el-row>
-              </div>
-              <el-table :data="piiResult.pii_items" stripe size="small" max-height="300">
-                <el-table-column prop="pii_label" label="类型" width="90" />
-                <el-table-column prop="value" label="内容" min-width="150">
-                  <template #default="{ row }">
-                    <span class="pii-value">{{ maskDisplay(row) }}</span>
-                  </template>
-                </el-table-column>
-                <el-table-column prop="confidence" label="置信度" width="80">
-                  <template #default="{ row }">
-                    {{ (row.confidence * 100).toFixed(0) }}%
-                  </template>
-                </el-table-column>
-                <el-table-column prop="risk_level" label="风险" width="70">
-                  <template #default="{ row }">
-                    <el-tag :type="riskTagType(row.risk_level)" size="small">{{ riskLabel(row.risk_level) }}</el-tag>
-                  </template>
-                </el-table-column>
-              </el-table>
-            </el-card>
-
-            <el-card v-if="maskResult" shadow="never" class="result-card" style="margin-top: 12px">
-              <template #header>
-                <div class="card-header">
-                  <span>脱敏结果</span>
-                  <el-tag type="success" size="small">已脱敏 {{ maskResult.summary.total_masked }} 项</el-tag>
-                </div>
-              </template>
-              <div class="masked-text">{{ maskResult.masked_text }}</div>
-              <el-table v-if="maskResult.mask_items.length > 0" :data="maskResult.mask_items" stripe size="small" max-height="200">
-                <el-table-column prop="pii_label" label="类型" width="90" />
-                <el-table-column prop="strategy" label="策略" width="80">
-                  <template #default="{ row }">
-                    {{ strategyLabel(row.strategy) }}
-                  </template>
-                </el-table-column>
-                <el-table-column label="脱敏前/后" min-width="200">
-                  <template #default="{ row }">
-                    <span class="pii-value">{{ row.original_value }}</span>
-                    <span class="arrow"> -> </span>
-                    <span class="masked-value">{{ row.masked_value }}</span>
-                  </template>
-                </el-table-column>
-              </el-table>
-            </el-card>
-
-            <el-empty v-if="!piiResult && !maskResult" description="输入文本后点击识别PII" />
-          </el-col>
-        </el-row>
-      </div>
-
-      <!-- 合规审计 -->
-      <div v-if="activeTab === 'audit'" class="tab-content">
-        <el-row :gutter="16">
-          <el-col :span="12">
-            <el-card shadow="never" class="input-card">
-              <template #header>
-                <div class="card-header">
-                  <span>合规审计</span>
-                </div>
-              </template>
-              <el-form label-position="top">
-                <el-form-item label="文档内容">
-                  <el-input
-                    v-model="auditForm.text"
-                    type="textarea"
-                    :rows="8"
-                    placeholder="请输入待审计的文档内容..."
-                  />
-                </el-form-item>
-                <el-row :gutter="12">
-                  <el-col :span="8">
-                    <el-form-item label="行业">
-                      <el-select v-model="auditForm.industry" style="width: 100%">
-                        <el-option label="通用" value="general" />
-                        <el-option label="金融" value="finance" />
-                        <el-option label="法律" value="legal" />
-                      </el-select>
-                    </el-form-item>
-                  </el-col>
-                  <el-col :span="8">
-                    <el-form-item label="文档类型">
-                      <el-select v-model="auditForm.documentType" placeholder="可选" clearable style="width: 100%">
-                        <el-option label="合同" value="contract" />
-                        <el-option label="财务报告" value="financial_report" />
-                        <el-option label="劳动合同" value="employment" />
-                      </el-select>
-                    </el-form-item>
-                  </el-col>
-                  <el-col :span="8">
-                    <el-form-item label="操作">
-                      <el-button type="primary" @click="auditDocument" :loading="auditLoading" :disabled="!auditForm.text.trim()" style="width: 100%">
-                        开始审计
-                      </el-button>
-                    </el-form-item>
-                  </el-col>
-                </el-row>
-              </el-form>
-            </el-card>
-          </el-col>
-
-          <el-col :span="12">
-            <el-card v-if="auditResult" shadow="never" class="result-card">
-              <template #header>
-                <div class="card-header">
-                  <span>审计结果</span>
-                  <el-tag :type="scoreTagType(auditResult.compliance_score)" size="large">
-                    {{ auditResult.compliance_level }} ({{ auditResult.compliance_score }}分)
-                  </el-tag>
-                </div>
-              </template>
-              <div class="audit-score-ring">
-                <el-progress type="circle" :percentage="auditResult.compliance_score" :width="100" :color="scoreColor(auditResult.compliance_score)">
-                  <template #default>
-                    <span class="score-text">{{ auditResult.compliance_score }}</span>
-                  </template>
-                </el-progress>
-              </div>
-              <div class="audit-summary-row">
-                <div class="summary-item">
-                  <span class="label">问题总数</span>
-                  <span class="value">{{ auditResult.total_issues }}</span>
-                </div>
-                <div class="summary-item danger">
-                  <span class="label">高风险</span>
-                  <span class="value">{{ auditResult.issue_summary.severity_counts?.high || 0 }}</span>
-                </div>
-                <div class="summary-item warning">
-                  <span class="label">中风险</span>
-                  <span class="value">{{ auditResult.issue_summary.severity_counts?.medium || 0 }}</span>
-                </div>
-                <div class="summary-item success">
-                  <span class="label">低风险</span>
-                  <span class="value">{{ auditResult.issue_summary.severity_counts?.low || 0 }}</span>
-                </div>
-              </div>
-
-              <el-divider content-position="left">合规建议</el-divider>
-              <div class="recommendations">
-                <div v-for="(rec, idx) in auditResult.recommendations" :key="idx" class="recommendation-item">
-                  <el-tag :type="priorityTagType(rec.priority)" size="small">{{ rec.priority }}</el-tag>
-                  <span class="rec-title">{{ rec.title }}</span>
-                  <p class="rec-desc">{{ rec.description }}</p>
-                </div>
-              </div>
-            </el-card>
-
-            <el-empty v-if="!auditResult" description="输入文档内容后点击开始审计" />
-          </el-col>
-        </el-row>
-
-        <el-card v-if="ruleCount" shadow="never" style="margin-top: 16px">
-          <template #header>
-            <div class="card-header">
-              <span>合规规则库统计</span>
+        <div class="input-panel">
+          <div class="panel-card">
+            <div class="panel-title">
+              <el-icon><Hide /></el-icon>
+              <span>PII检测输入</span>
             </div>
+            <el-form label-position="top">
+              <el-form-item label="待检测文本">
+                <el-input
+                  v-model="piiForm.text"
+                  type="textarea"
+                  :rows="12"
+                  placeholder="请输入待检测的文本内容，支持识别身份证/银行卡/手机号/邮箱等..."
+                />
+              </el-form-item>
+              <el-row :gutter="16">
+                <el-col :span="12">
+                  <el-form-item label="检测模式">
+                    <el-select v-model="piiForm.mode" style="width: 100%">
+                      <el-option label="检测+脱敏" value="detect_and_mask" />
+                      <el-option label="仅检测" value="detect_only" />
+                    </el-select>
+                  </el-form-item>
+                </el-col>
+                <el-col :span="12">
+                  <el-form-item label="脱敏策略">
+                    <el-select v-model="piiForm.maskStrategy" style="width: 100%" :disabled="piiForm.mode === 'detect_only'">
+                      <el-option label="部分遮盖" value="partial" />
+                      <el-option label="全部替换" value="full" />
+                      <el-option label="哈希替换" value="hash" />
+                    </el-select>
+                  </el-form-item>
+                </el-col>
+              </el-row>
+              <el-button type="primary" @click="detectPII" :loading="piiLoading" :disabled="!piiForm.text.trim()">
+                开始检测
+              </el-button>
+            </el-form>
+          </div>
+        </div>
+
+        <div v-if="piiResult" class="result-panel">
+          <div class="pii-summary">
+            <div class="summary-header">
+              <h3>检测结果</h3>
+              <el-tag :type="piiResult.pii_count > 0 ? 'danger' : 'success'" size="large" effect="dark">
+                发现 {{ piiResult.pii_count }} 处敏感信息
+              </el-tag>
+            </div>
+            <el-row :gutter="12" class="pii-type-stats">
+              <el-col :span="4" v-for="(count, type) in piiResult.type_counts" :key="type">
+                <div class="pii-type-card">
+                  <div class="pii-type-value">{{ count }}</div>
+                  <div class="pii-type-label">{{ piiTypeLabel(type) }}</div>
+                </div>
+              </el-col>
+            </el-row>
+          </div>
+
+          <div v-if="piiResult.pii_count > 0" class="pii-list">
+            <h3>敏感信息明细</h3>
+            <el-table :data="piiResult.entities" stripe size="small" style="width: 100%">
+              <el-table-column prop="type" label="类型" width="120">
+                <template #default="{ row }">
+                  <el-tag size="small" :type="piiTagType(row.type)">{{ piiTypeLabel(row.type) }}</el-tag>
+                </template>
+              </el-table-column>
+              <el-table-column prop="text" label="原文" width="180" />
+              <el-table-column prop="masked" label="脱敏后" width="180">
+                <template #default="{ row }">
+                  <span class="masked-text">{{ row.masked || row.text }}</span>
+                </template>
+              </el-table-column>
+              <el-table-column prop="start" label="位置" width="100">
+                <template #default="{ row }">{{ row.start }}-{{ row.end }}</template>
+              </el-table-column>
+              <el-table-column prop="confidence" label="置信度" width="100">
+                <template #default="{ row }">{{ (row.confidence * 100).toFixed(1) }}%</template>
+              </el-table-column>
+            </el-table>
+          </div>
+
+          <div v-if="piiResult.masked_text" class="masked-output">
+            <h3>脱敏后文本</h3>
+            <div class="masked-content">{{ piiResult.masked_text }}</div>
+            <el-button size="small" @click="copyMaskedText" style="margin-top: 8px">复制脱敏文本</el-button>
+          </div>
+        </div>
+      </div>
+
+      <div v-if="activeTab === 'audit'" class="tab-content">
+        <div class="input-panel">
+          <div class="panel-card">
+            <div class="panel-title">
+              <el-icon><DocumentChecked /></el-icon>
+              <span>合规审计输入</span>
+            </div>
+            <el-form label-position="top">
+              <el-form-item label="文档文本">
+                <el-input
+                  v-model="auditForm.text"
+                  type="textarea"
+                  :rows="12"
+                  placeholder="请输入待审计的文档文本内容..."
+                />
+              </el-form-item>
+              <el-row :gutter="16">
+                <el-col :span="12">
+                  <el-form-item label="合规框架">
+                    <el-select v-model="auditForm.framework" placeholder="全部框架" clearable style="width: 100%">
+                      <el-option v-for="(label, key) in auditFrameworks" :key="key" :label="label" :value="key" />
+                    </el-select>
+                  </el-form-item>
+                </el-col>
+                <el-col :span="12">
+                  <el-form-item label="文档类型">
+                    <el-select v-model="auditForm.docType" placeholder="自动识别" clearable style="width: 100%">
+                      <el-option v-for="(label, key) in auditDocTypes" :key="key" :label="label" :value="key" />
+                    </el-select>
+                  </el-form-item>
+                </el-col>
+              </el-row>
+              <el-button type="primary" @click="runAudit" :loading="auditLoading" :disabled="!auditForm.text.trim()">
+                开始审计
+              </el-button>
+            </el-form>
+          </div>
+        </div>
+
+        <div v-if="auditResult" class="result-panel">
+          <div class="audit-summary">
+            <div class="summary-header">
+              <h3>审计摘要</h3>
+              <el-tag :type="complianceTagType(auditResult.summary.compliance_level)" size="large" effect="dark">
+                {{ auditResult.summary.compliance_label }}
+              </el-tag>
+            </div>
+            <el-row :gutter="12" class="summary-stats">
+              <el-col :span="6">
+                <div class="stat-card danger">
+                  <div class="stat-value">{{ auditResult.summary.violation_count }}</div>
+                  <div class="stat-label">违规项</div>
+                </div>
+              </el-col>
+              <el-col :span="6">
+                <div class="stat-card warning">
+                  <div class="stat-value">{{ auditResult.summary.warning_count }}</div>
+                  <div class="stat-label">警告项</div>
+                </div>
+              </el-col>
+              <el-col :span="6">
+                <div class="stat-card success">
+                  <div class="stat-value">{{ auditResult.summary.passed_count }}</div>
+                  <div class="stat-label">通过项</div>
+                </div>
+              </el-col>
+              <el-col :span="6">
+                <div class="stat-card info">
+                  <div class="stat-value">{{ (auditResult.summary.coverage_rate * 100).toFixed(1) }}%</div>
+                  <div class="stat-label">覆盖率</div>
+                </div>
+              </el-col>
+            </el-row>
+          </div>
+
+          <div v-if="auditResult.violations.length > 0" class="violation-list">
+            <h3>违规项清单</h3>
+            <div v-for="(v, index) in auditResult.violations" :key="index" class="violation-item">
+              <div class="violation-header">
+                <el-tag type="danger" size="small" effect="dark">违规</el-tag>
+                <span class="violation-name">{{ v.rule_name }}</span>
+                <el-tag v-if="v.framework" size="small" type="info">{{ v.framework }}</el-tag>
+              </div>
+              <div class="violation-detail">
+                <p v-if="v.description"><strong>问题描述:</strong> {{ v.description }}</p>
+                <p v-if="v.evidence"><strong>证据:</strong> {{ v.evidence }}</p>
+                <p v-if="v.remediation"><strong>整改建议:</strong> {{ v.remediation }}</p>
+              </div>
+            </div>
+          </div>
+
+          <div v-if="auditResult.warnings.length > 0" class="warning-list">
+            <h3>警告项</h3>
+            <div v-for="(w, index) in auditResult.warnings" :key="index" class="warning-item">
+              <el-icon color="var(--el-color-warning)"><WarningFilled /></el-icon>
+              <span class="warning-name">{{ w.rule_name }}</span>
+              <span class="warning-desc">{{ w.description }}</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div v-if="activeTab === 'permission'" class="tab-content permission-content">
+        <div class="permission-panel">
+          <div class="panel-card">
+            <div class="panel-title">
+              <el-icon><Lock /></el-icon>
+              <span>文档权限管理</span>
+            </div>
+            <div class="permission-toolbar">
+              <el-input v-model="permissionSearch" placeholder="搜索文档..." clearable style="width: 240px">
+                <template #prefix><el-icon><Search /></el-icon></template>
+              </el-input>
+              <el-select v-model="permissionFilter" placeholder="权限筛选" clearable style="width: 160px">
+                <el-option label="公开" value="public" />
+                <el-option label="内部" value="internal" />
+                <el-option label="机密" value="confidential" />
+                <el-option label="绝密" value="secret" />
+              </el-select>
+            </div>
+            <el-table :data="filteredPermissions" stripe size="small" style="width: 100%">
+              <el-table-column prop="doc_name" label="文档名称" min-width="200" />
+              <el-table-column prop="classification" label="密级" width="100">
+                <template #default="{ row }">
+                  <el-tag :type="classificationTagType(row.classification)" size="small">{{ classificationLabel(row.classification) }}</el-tag>
+                </template>
+              </el-table-column>
+              <el-table-column prop="owner" label="负责人" width="100" />
+              <el-table-column prop="access_groups" label="访问组" width="200">
+                <template #default="{ row }">
+                  <el-tag v-for="g in (row.access_groups || []).slice(0, 3)" :key="g" size="small" type="info" style="margin-right: 4px">{{ g }}</el-tag>
+                  <el-tag v-if="(row.access_groups || []).length > 3" size="small" type="info">+{{ row.access_groups.length - 3 }}</el-tag>
+                </template>
+              </el-table-column>
+              <el-table-column prop="updated_at" label="更新时间" width="160" />
+              <el-table-column label="操作" width="120" fixed="right">
+                <template #default="{ row }">
+                  <el-button text size="small" @click="editPermission(row)">编辑</el-button>
+                </template>
+              </el-table-column>
+            </el-table>
+          </div>
+        </div>
+
+        <el-dialog v-model="permissionDialogVisible" title="编辑文档权限" width="500px">
+          <el-form label-position="top" v-if="editingPermission">
+            <el-form-item label="文档名称">
+              <el-input :model-value="editingPermission.doc_name" disabled />
+            </el-form-item>
+            <el-form-item label="密级">
+              <el-select v-model="editingPermission.classification" style="width: 100%">
+                <el-option label="公开" value="public" />
+                <el-option label="内部" value="internal" />
+                <el-option label="机密" value="confidential" />
+                <el-option label="绝密" value="secret" />
+              </el-select>
+            </el-form-item>
+            <el-form-item label="访问组">
+              <el-select v-model="editingPermission.access_groups" multiple style="width: 100%" placeholder="选择可访问的组">
+                <el-option v-for="g in availableGroups" :key="g" :label="g" :value="g" />
+              </el-select>
+            </el-form-item>
+          </el-form>
+          <template #footer>
+            <el-button @click="permissionDialogVisible = false">取消</el-button>
+            <el-button type="primary" @click="savePermission">保存</el-button>
           </template>
-          <el-row :gutter="16">
-            <el-col :span="6">
-              <div class="rule-stat">
-                <div class="rule-stat-value">{{ ruleCount.total }}</div>
-                <div class="rule-stat-label">总规则数</div>
-              </div>
-            </el-col>
-            <el-col :span="6">
-              <div class="rule-stat finance">
-                <div class="rule-stat-value">{{ ruleCount.finance }}</div>
-                <div class="rule-stat-label">金融行业</div>
-              </div>
-            </el-col>
-            <el-col :span="6">
-              <div class="rule-stat legal">
-                <div class="rule-stat-value">{{ ruleCount.legal }}</div>
-                <div class="rule-stat-label">法律行业</div>
-              </div>
-            </el-col>
-            <el-col :span="6">
-              <div class="rule-stat general">
-                <div class="rule-stat-value">{{ ruleCount.general }}</div>
-                <div class="rule-stat-label">通用规则</div>
-              </div>
-            </el-col>
-          </el-row>
-        </el-card>
-      </div>
-
-      <!-- 权限管理 -->
-      <div v-if="activeTab === 'permission'" class="tab-content">
-        <el-row :gutter="16">
-          <el-col :span="12">
-            <el-card shadow="never">
-              <template #header>
-                <div class="card-header">
-                  <span>权限授予</span>
-                </div>
-              </template>
-              <el-form label-position="top">
-                <el-form-item label="文档ID">
-                  <el-input v-model="permForm.documentId" placeholder="输入文档ID" />
-                </el-form-item>
-                <el-form-item label="用户ID">
-                  <el-input v-model="permForm.userId" placeholder="输入被授权用户ID" />
-                </el-form-item>
-                <el-row :gutter="12">
-                  <el-col :span="8">
-                    <el-form-item label="权限级别">
-                      <el-select v-model="permForm.permission" style="width: 100%">
-                        <el-option label="禁止(deny)" value="deny" />
-                        <el-option label="只读(read)" value="read" />
-                        <el-option label="评论(comment)" value="comment" />
-                        <el-option label="编辑(edit)" value="edit" />
-                        <el-option label="管理(admin)" value="admin" />
-                      </el-select>
-                    </el-form-item>
-                  </el-col>
-                  <el-col :span="8">
-                    <el-form-item label="权限范围">
-                      <el-select v-model="permForm.scope" style="width: 100%">
-                        <el-option label="文档级" value="document" />
-                        <el-option label="内容级" value="content" />
-                      </el-select>
-                    </el-form-item>
-                  </el-col>
-                  <el-col :span="8">
-                    <el-form-item label="临时授权(小时)">
-                      <el-input-number v-model="permForm.durationHours" :min="0" :max="8760" placeholder="0为永久" style="width: 100%" />
-                    </el-form-item>
-                  </el-col>
-                </el-row>
-                <el-form-item v-if="permForm.scope === 'content'" label="内容选择器">
-                  <el-input v-model="permForm.contentSelector" placeholder="如: section-1, page-3" />
-                </el-form-item>
-                <el-form-item label="授权原因">
-                  <el-input v-model="permForm.reason" placeholder="可选" />
-                </el-form-item>
-                <el-button type="primary" @click="grantPermission" :loading="permLoading" :disabled="!permForm.documentId || !permForm.userId">
-                  授予权限
-                </el-button>
-              </el-form>
-            </el-card>
-          </el-col>
-
-          <el-col :span="12">
-            <el-card shadow="never">
-              <template #header>
-                <div class="card-header">
-                  <span>权限变更日志</span>
-                  <el-button type="primary" size="small" @click="loadPermLogs" :loading="logLoading">刷新</el-button>
-                </div>
-              </template>
-              <el-table :data="permLogs" stripe size="small" max-height="500">
-                <el-table-column prop="change_type" label="类型" width="70">
-                  <template #default="{ row }">
-                    <el-tag :type="changeTypeTag(row.change_type)" size="small">{{ changeTypeLabel(row.change_type) }}</el-tag>
-                  </template>
-                </el-table-column>
-                <el-table-column prop="document_id" label="文档ID" width="120" show-overflow-tooltip />
-                <el-table-column prop="target_user_id" label="用户ID" width="120" show-overflow-tooltip />
-                <el-table-column label="权限变更" min-width="140">
-                  <template #default="{ row }">
-                    <span v-if="row.old_permission">{{ row.old_permission }}</span>
-                    <span v-if="row.old_permission" class="arrow"> -> </span>
-                    <span>{{ row.new_permission }}</span>
-                  </template>
-                </el-table-column>
-                <el-table-column prop="scope" label="范围" width="70" />
-                <el-table-column prop="created_at" label="时间" width="160">
-                  <template #default="{ row }">
-                    {{ formatTime(row.created_at) }}
-                  </template>
-                </el-table-column>
-              </el-table>
-            </el-card>
-          </el-col>
-        </el-row>
-      </div>
-
-      <!-- 安全审计报告 -->
-      <div v-if="activeTab === 'report'" class="tab-content">
-        <el-row :gutter="16">
-          <el-col :span="12">
-            <el-card shadow="never">
-              <template #header>
-                <div class="card-header">
-                  <span>等保2.0合规审计报告</span>
-                </div>
-              </template>
-              <el-form label-position="top">
-                <el-form-item label="组织名称">
-                  <el-input v-model="reportForm.organizationName" placeholder="输入被评估组织名称" />
-                </el-form-item>
-                <el-form-item label="系统名称">
-                  <el-input v-model="reportForm.systemName" placeholder="输入被评估系统名称" />
-                </el-form-item>
-                <el-row :gutter="12">
-                  <el-col :span="8">
-                    <el-form-item label="等保级别">
-                      <el-select v-model="reportForm.protectionLevel" style="width: 100%">
-                        <el-option label="等保二级" :value="2" />
-                        <el-option label="等保三级" :value="3" />
-                      </el-select>
-                    </el-form-item>
-                  </el-col>
-                  <el-col :span="8">
-                    <el-form-item label="评估人员">
-                      <el-input v-model="reportForm.assessor" placeholder="可选" />
-                    </el-form-item>
-                  </el-col>
-                  <el-col :span="8">
-                    <el-form-item label="操作">
-                      <el-button type="primary" @click="generateReport" :loading="reportLoading" :disabled="!reportForm.organizationName || !reportForm.systemName" style="width: 100%">
-                        生成报告
-                      </el-button>
-                    </el-form-item>
-                  </el-col>
-                </el-row>
-              </el-form>
-            </el-card>
-          </el-col>
-
-          <el-col :span="12">
-            <el-card v-if="reportResult" shadow="never" class="result-card">
-              <template #header>
-                <div class="card-header">
-                  <span>{{ reportResult.report_title }}</span>
-                  <el-tag :type="scoreTagType(reportResult.overall_score)" size="large">
-                    {{ reportResult.compliance_rating }} ({{ reportResult.overall_score }}分)
-                  </el-tag>
-                </div>
-              </template>
-              <div class="report-meta">
-                <span>报告编号: {{ reportResult.report_id }}</span>
-                <span>评估日期: {{ reportResult.assessment_info.assessment_date }}</span>
-                <span>等保级别: {{ reportResult.assessment_info.protection_level_name }}</span>
-              </div>
-
-              <el-divider content-position="left">各类别评分</el-divider>
-              <div class="category-scores">
-                <div v-for="cat in reportResult.categories" :key="cat.category_key" class="category-score-item">
-                  <div class="cat-name">{{ cat.category_name }}</div>
-                  <el-progress :percentage="cat.score" :color="scoreColor(cat.score)" :stroke-width="12" style="flex: 1" />
-                  <span class="cat-score">{{ cat.score }}</span>
-                </div>
-              </div>
-
-              <el-divider content-position="left">整改建议</el-divider>
-              <div class="recommendations">
-                <div v-for="(rec, idx) in reportResult.recommendations" :key="idx" class="recommendation-item">
-                  <el-tag :type="priorityTagType(rec.priority)" size="small">{{ rec.priority }}</el-tag>
-                  <span class="rec-title">{{ rec.title }}</span>
-                  <p class="rec-desc">{{ rec.description }}</p>
-                </div>
-              </div>
-            </el-card>
-
-            <el-empty v-if="!reportResult" description="填写信息后点击生成报告" />
-          </el-col>
-        </el-row>
+        </el-dialog>
       </div>
     </div>
   </div>
 </template>
 
 <script setup>
-import { ref, onMounted } from 'vue'
+import { ref, reactive, computed, onMounted } from 'vue'
 import { ElMessage } from 'element-plus'
-import { complianceApi } from '../api'
+import { Hide, DocumentChecked, Lock, Search, WarningFilled } from '@element-plus/icons-vue'
+import api from '../api'
 
 const activeTab = ref('pii')
 
-const piiForm = ref({ text: '', scenario: 'display' })
-const piiResult = ref(null)
-const maskResult = ref(null)
+const piiForm = reactive({ text: '', mode: 'detect_and_mask', maskStrategy: 'partial' })
 const piiLoading = ref(false)
-const maskLoading = ref(false)
+const piiResult = ref(null)
 
-const auditForm = ref({ text: '', industry: 'general', documentType: '' })
-const auditResult = ref(null)
+const auditForm = reactive({ text: '', framework: null, docType: null })
 const auditLoading = ref(false)
-const ruleCount = ref(null)
+const auditResult = ref(null)
+const auditFrameworks = ref({})
+const auditDocTypes = ref({})
 
-const permForm = ref({
-  documentId: '', userId: '', permission: 'read',
-  scope: 'document', contentSelector: '', durationHours: 0, reason: '',
-})
-const permLoading = ref(false)
-const permLogs = ref([])
-const logLoading = ref(false)
-
-const reportForm = ref({ organizationName: '', systemName: '', protectionLevel: 2, assessor: '' })
-const reportResult = ref(null)
-const reportLoading = ref(false)
+const permissionSearch = ref('')
+const permissionFilter = ref(null)
+const permissions = ref([])
+const permissionDialogVisible = ref(false)
+const editingPermission = ref(null)
+const availableGroups = ref(['研发组', '产品组', '运营组', '法务组', '财务组', '管理层'])
 
 onMounted(() => {
-  loadRuleCount()
+  loadMetadata()
+  loadPermissions()
 })
 
-function onTabChange() {
-  if (activeTab.value === 'audit' && !ruleCount.value) {
-    loadRuleCount()
-  }
-  if (activeTab.value === 'permission') {
-    loadPermLogs()
+async function loadMetadata() {
+  try {
+    const [fwRes, dtRes] = await Promise.all([
+      api.get('/compliance/audit/frameworks'),
+      api.get('/compliance/audit/doc-types'),
+    ])
+    if (fwRes.code === 200) auditFrameworks.value = fwRes.data
+    if (dtRes.code === 200) auditDocTypes.value = dtRes.data
+  } catch (e) {
+    console.error('Failed to load metadata:', e)
   }
 }
 
-async function detectPii() {
-  if (!piiForm.value.text.trim()) return
-  piiLoading.value = true
-  maskResult.value = null
+async function loadPermissions() {
   try {
-    const res = await complianceApi.detectPii({ text: piiForm.value.text })
+    const res = await api.get('/compliance/permissions')
     if (res.code === 200) {
-      piiResult.value = res.data
-      ElMessage.success(`识别到 ${res.data.summary.total_count} 处PII信息`)
+      permissions.value = res.data.items || []
     }
   } catch (e) {
-    ElMessage.error('PII识别失败: ' + e.message)
+    console.error('Failed to load permissions:', e)
+  }
+}
+
+const filteredPermissions = computed(() => {
+  let list = permissions.value
+  if (permissionSearch.value) {
+    const q = permissionSearch.value.toLowerCase()
+    list = list.filter(p => p.doc_name.toLowerCase().includes(q))
+  }
+  if (permissionFilter.value) {
+    list = list.filter(p => p.classification === permissionFilter.value)
+  }
+  return list
+})
+
+function onTabChange() {}
+
+async function detectPII() {
+  piiLoading.value = true
+  piiResult.value = null
+  try {
+    const res = await api.post('/compliance/pii/detect', {
+      text: piiForm.text,
+      mode: piiForm.mode,
+      mask_strategy: piiForm.maskStrategy,
+    })
+    if (res.code === 200) {
+      piiResult.value = res.data
+      ElMessage.success('PII检测完成')
+    } else {
+      ElMessage.error(res.message || '检测失败')
+    }
+  } catch (e) {
+    ElMessage.error(e.message || '检测请求失败')
   } finally {
     piiLoading.value = false
   }
 }
 
-async function maskPii() {
-  if (!piiForm.value.text.trim()) return
-  maskLoading.value = true
-  try {
-    const res = await complianceApi.maskPii({
-      text: piiForm.value.text,
-      scenario: piiForm.value.scenario,
-    })
-    if (res.code === 200) {
-      maskResult.value = res.data
-      ElMessage.success(`脱敏完成，共处理 ${res.data.summary.total_masked} 项`)
-    }
-  } catch (e) {
-    ElMessage.error('脱敏处理失败: ' + e.message)
-  } finally {
-    maskLoading.value = false
-  }
-}
-
-async function auditDocument() {
-  if (!auditForm.value.text.trim()) return
+async function runAudit() {
   auditLoading.value = true
+  auditResult.value = null
   try {
-    const res = await complianceApi.auditDocument({
-      text: auditForm.value.text,
-      industry: auditForm.value.industry,
-      document_type: auditForm.value.documentType || undefined,
+    const res = await api.post('/compliance/audit/check', {
+      text: auditForm.text,
+      framework: auditForm.framework || undefined,
+      doc_type: auditForm.docType || undefined,
     })
     if (res.code === 200) {
       auditResult.value = res.data
-      ElMessage.success(`审计完成，合规评分 ${res.data.compliance_score} 分`)
+      ElMessage.success('合规审计完成')
+    } else {
+      ElMessage.error(res.message || '审计失败')
     }
   } catch (e) {
-    ElMessage.error('合规审计失败: ' + e.message)
+    ElMessage.error(e.message || '审计请求失败')
   } finally {
     auditLoading.value = false
   }
 }
 
-async function loadRuleCount() {
-  try {
-    const res = await complianceApi.getRuleCount()
-    if (res.code === 200) {
-      ruleCount.value = res.data
-    }
-  } catch (e) {
-    // 静默失败
-  }
+function editPermission(row) {
+  editingPermission.value = { ...row, access_groups: [...(row.access_groups || [])] }
+  permissionDialogVisible.value = true
 }
 
-async function grantPermission() {
-  if (!permForm.value.documentId || !permForm.value.userId) return
-  permLoading.value = true
+async function savePermission() {
+  if (!editingPermission.value) return
   try {
-    const data = {
-      document_id: permForm.value.documentId,
-      user_id: permForm.value.userId,
-      permission: permForm.value.permission,
-      scope: permForm.value.scope,
-      reason: permForm.value.reason || undefined,
-    }
-    if (permForm.value.scope === 'content' && permForm.value.contentSelector) {
-      data.content_selector = permForm.value.contentSelector
-    }
-    if (permForm.value.durationHours > 0) {
-      data.duration_hours = permForm.value.durationHours
-    }
-    const res = await complianceApi.grantPermission(data)
-    if (res.code === 200) {
-      ElMessage.success('权限授予成功')
-      loadPermLogs()
-    }
-  } catch (e) {
-    ElMessage.error('权限授予失败: ' + e.message)
-  } finally {
-    permLoading.value = false
-  }
-}
-
-async function loadPermLogs() {
-  logLoading.value = true
-  try {
-    const res = await complianceApi.getPermissionLogs({ page: 1, per_page: 20 })
-    if (res.code === 200) {
-      permLogs.value = res.data.logs || []
-    }
-  } catch (e) {
-    // 静默失败
-  } finally {
-    logLoading.value = false
-  }
-}
-
-async function generateReport() {
-  if (!reportForm.value.organizationName || !reportForm.value.systemName) return
-  reportLoading.value = true
-  try {
-    const res = await complianceApi.generateDjcp2Report({
-      organization_name: reportForm.value.organizationName,
-      system_name: reportForm.value.systemName,
-      protection_level: reportForm.value.protectionLevel,
-      assessor: reportForm.value.assessor || undefined,
+    const res = await api.put(`/compliance/permissions/${editingPermission.value.id}`, {
+      classification: editingPermission.value.classification,
+      access_groups: editingPermission.value.access_groups,
     })
     if (res.code === 200) {
-      reportResult.value = res.data
-      ElMessage.success('等保2.0审计报告生成成功')
+      ElMessage.success('权限更新成功')
+      permissionDialogVisible.value = false
+      loadPermissions()
+    } else {
+      ElMessage.error(res.message || '更新失败')
     }
   } catch (e) {
-    ElMessage.error('报告生成失败: ' + e.message)
-  } finally {
-    reportLoading.value = false
+    ElMessage.error(e.message || '更新请求失败')
   }
 }
 
-function maskDisplay(row) {
-  const v = row.value
-  if (row.pii_type === 'id_card' || row.pii_type === 'bank_card' || row.pii_type === 'phone') {
-    return v.length > 7 ? v.substring(0, 3) + '****' + v.substring(v.length - 4) : v
+function copyMaskedText() {
+  if (piiResult.value?.masked_text) {
+    navigator.clipboard.writeText(piiResult.value.masked_text).then(() => {
+      ElMessage.success('已复制到剪贴板')
+    }).catch(() => {
+      ElMessage.error('复制失败')
+    })
   }
-  if (row.pii_type === 'email' && v.includes('@')) {
-    const [local, domain] = v.split('@')
-    return local.charAt(0) + '***@' + domain
+}
+
+function piiTypeLabel(type) {
+  const map = {
+    id_card: '身份证', phone: '手机号', email: '邮箱', bank_card: '银行卡',
+    name: '姓名', address: '地址', passport: '护照', plate: '车牌号',
   }
-  if (row.pii_type === 'name') {
-    return v.charAt(0) + '**'
+  return map[type] || type
+}
+
+function piiTagType(type) {
+  const map = {
+    id_card: 'danger', bank_card: 'danger', phone: 'warning',
+    email: 'warning', name: '', address: 'info', passport: 'danger', plate: 'info',
   }
-  return v.substring(0, 2) + '***'
+  return map[type] || 'info'
 }
 
-function riskTagType(level) {
-  return { high: 'danger', medium: 'warning', low: 'success' }[level] || 'info'
+function complianceTagType(level) {
+  const map = { compliant: 'success', mostly_compliant: '', partially_compliant: 'warning', non_compliant: 'danger' }
+  return map[level] || 'info'
 }
 
-function riskLabel(level) {
-  return { high: '高', medium: '中', low: '低' }[level] || level
+function classificationTagType(cls) {
+  const map = { public: 'success', internal: '', confidential: 'warning', secret: 'danger' }
+  return map[cls] || 'info'
 }
 
-function piiRiskTagType(level) {
-  return { high: 'danger', medium: 'warning', low: 'success' }[level] || 'info'
-}
-
-function scoreTagType(score) {
-  if (score >= 90) return 'success'
-  if (score >= 80) return ''
-  if (score >= 60) return 'warning'
-  return 'danger'
-}
-
-function scoreColor(score) {
-  if (score >= 90) return '#67c23a'
-  if (score >= 80) return '#409eff'
-  if (score >= 60) return '#e6a23c'
-  return '#f56c6c'
-}
-
-function strategyLabel(strategy) {
-  return { mask: '掩码', replace: '替换', delete: '删除', generalize: '泛化' }[strategy] || strategy
-}
-
-function priorityTagType(priority) {
-  return { high: 'danger', medium: 'warning', low: 'success', info: 'info' }[priority] || 'info'
-}
-
-function changeTypeTag(type) {
-  return { grant: 'success', revoke: 'danger', modify: 'warning', expire: 'info' }[type] || 'info'
-}
-
-function changeTypeLabel(type) {
-  return { grant: '授予', revoke: '撤销', modify: '修改', expire: '过期' }[type] || type
-}
-
-function formatTime(isoStr) {
-  if (!isoStr) return ''
-  try {
-    return new Date(isoStr).toLocaleString('zh-CN')
-  } catch {
-    return isoStr
-  }
+function classificationLabel(cls) {
+  const map = { public: '公开', internal: '内部', confidential: '机密', secret: '绝密' }
+  return map[cls] || cls
 }
 </script>
 
 <style scoped>
 .compliance-container {
+  padding: 20px;
   height: 100%;
   display: flex;
   flex-direction: column;
-  padding: 20px;
-  overflow: hidden;
 }
 
 .compliance-header {
   display: flex;
   justify-content: space-between;
-  align-items: center;
-  margin-bottom: 16px;
-  flex-shrink: 0;
+  align-items: flex-start;
+  margin-bottom: 20px;
 }
 
-.compliance-header h2 {
+.header-info h2 {
   margin: 0;
   font-size: 20px;
   font-weight: 600;
+  color: var(--el-text-color-primary);
+}
+
+.header-desc {
+  margin: 4px 0 0;
+  font-size: 13px;
+  color: var(--el-text-color-secondary);
 }
 
 .compliance-body {
@@ -717,191 +491,198 @@ function formatTime(isoStr) {
 }
 
 .tab-content {
-  height: 100%;
+  display: flex;
+  gap: 20px;
 }
 
-.input-card, .result-card {
-  height: 100%;
+.input-panel {
+  width: 42%;
+  min-width: 380px;
+  flex-shrink: 0;
 }
 
-.card-header {
+.panel-card {
+  background: var(--el-bg-color);
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 10px;
+  padding: 20px;
+}
+
+.panel-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+  margin-bottom: 16px;
+}
+
+.panel-title .el-icon {
+  color: var(--el-color-primary);
+}
+
+.result-panel {
+  flex: 1;
+  min-width: 0;
+}
+
+.pii-summary,
+.audit-summary {
+  background: var(--el-fill-color-light);
+  border-radius: 10px;
+  padding: 16px;
+  margin-bottom: 16px;
+}
+
+.summary-header {
   display: flex;
   justify-content: space-between;
   align-items: center;
-}
-
-.form-actions {
-  margin-top: 12px;
-  display: flex;
-  align-items: center;
-}
-
-.pii-summary {
   margin-bottom: 12px;
 }
 
-.stat-item {
-  text-align: center;
-  padding: 8px;
-  border-radius: 6px;
-  background: var(--el-fill-color-light);
-}
-
-.stat-item .stat-value {
-  font-size: 20px;
-  font-weight: 700;
-  color: var(--el-text-color-primary);
-}
-
-.stat-item .stat-label {
-  font-size: 12px;
-  color: var(--el-text-color-secondary);
-  margin-top: 2px;
-}
-
-.stat-item.danger .stat-value { color: #f56c6c; }
-.stat-item.warning .stat-value { color: #e6a23c; }
-.stat-item.success .stat-value { color: #67c23a; }
-
-.pii-value {
-  font-family: monospace;
-  color: var(--el-color-danger);
-  font-size: 12px;
-}
-
-.masked-value {
-  font-family: monospace;
-  color: var(--el-color-success);
-  font-size: 12px;
-}
-
-.arrow {
-  color: var(--el-text-color-secondary);
-  margin: 0 4px;
-}
-
-.masked-text {
-  padding: 8px;
-  background: var(--el-fill-color-lighter);
-  border-radius: 4px;
-  font-size: 13px;
-  line-height: 1.6;
-  margin-bottom: 8px;
-  max-height: 120px;
-  overflow-y: auto;
-}
-
-.audit-score-ring {
-  text-align: center;
-  margin: 12px 0;
-}
-
-.score-text {
-  font-size: 24px;
-  font-weight: 700;
-}
-
-.audit-summary-row {
-  display: flex;
-  justify-content: space-around;
-  margin: 12px 0;
-}
-
-.summary-item {
-  text-align: center;
-}
-
-.summary-item .label {
-  display: block;
-  font-size: 12px;
-  color: var(--el-text-color-secondary);
-}
-
-.summary-item .value {
-  display: block;
-  font-size: 20px;
-  font-weight: 700;
-}
-
-.summary-item.danger .value { color: #f56c6c; }
-.summary-item.warning .value { color: #e6a23c; }
-.summary-item.success .value { color: #67c23a; }
-
-.recommendations {
-  max-height: 200px;
-  overflow-y: auto;
-}
-
-.recommendation-item {
-  margin-bottom: 8px;
-  padding: 6px 0;
-}
-
-.rec-title {
+.summary-header h3,
+.pii-list h3,
+.masked-output h3,
+.violation-list h3,
+.warning-list h3 {
+  margin: 0 0 12px 0;
+  font-size: 16px;
   font-weight: 600;
-  margin-left: 6px;
-}
-
-.rec-desc {
-  margin: 4px 0 0 0;
-  font-size: 12px;
-  color: var(--el-text-color-secondary);
-  line-height: 1.4;
-}
-
-.rule-stat {
-  text-align: center;
-  padding: 16px;
-  border-radius: 8px;
-  background: var(--el-fill-color-light);
-}
-
-.rule-stat-value {
-  font-size: 28px;
-  font-weight: 700;
   color: var(--el-text-color-primary);
 }
 
-.rule-stat-label {
-  font-size: 13px;
+.summary-stats {
+  margin-bottom: 12px;
+}
+
+.stat-card {
+  text-align: center;
+  padding: 12px;
+  border-radius: 8px;
+  background: var(--el-bg-color);
+  border: 1px solid var(--el-border-color-lighter);
+}
+
+.stat-card .stat-value {
+  font-size: 24px;
+  font-weight: bold;
+}
+
+.stat-card .stat-label {
+  font-size: 12px;
   color: var(--el-text-color-secondary);
   margin-top: 4px;
 }
 
-.rule-stat.finance .rule-stat-value { color: #e6a23c; }
-.rule-stat.legal .rule-stat-value { color: #409eff; }
-.rule-stat.general .rule-stat-value { color: #67c23a; }
+.stat-card.danger .stat-value { color: var(--el-color-danger); }
+.stat-card.warning .stat-value { color: var(--el-color-warning); }
+.stat-card.success .stat-value { color: var(--el-color-success); }
+.stat-card.info .stat-value { color: var(--el-text-color-secondary); }
 
-.report-meta {
-  display: flex;
-  gap: 16px;
-  font-size: 13px;
+.pii-type-stats {
+  margin-top: 8px;
+}
+
+.pii-type-card {
+  text-align: center;
+  padding: 8px;
+  border-radius: 6px;
+  background: var(--el-bg-color);
+  border: 1px solid var(--el-border-color-lighter);
+}
+
+.pii-type-value {
+  font-size: 18px;
+  font-weight: bold;
+  color: var(--el-color-danger);
+}
+
+.pii-type-label {
+  font-size: 11px;
   color: var(--el-text-color-secondary);
+  margin-top: 2px;
+}
+
+.masked-text {
+  color: var(--el-color-primary);
+  font-family: monospace;
+}
+
+.masked-output {
+  margin-top: 16px;
+}
+
+.masked-content {
+  background: var(--el-fill-color-lighter);
+  padding: 12px;
+  border-radius: 8px;
+  font-size: 13px;
+  color: var(--el-text-color-regular);
+  line-height: 1.8;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.violation-item {
+  background: var(--el-bg-color);
+  border: 1px solid var(--el-border-color-lighter);
+  border-left: 3px solid var(--el-color-danger);
+  border-radius: 8px;
+  padding: 12px;
   margin-bottom: 8px;
 }
 
-.category-scores {
-  max-height: 300px;
-  overflow-y: auto;
-}
-
-.category-score-item {
+.violation-header {
   display: flex;
   align-items: center;
-  margin-bottom: 8px;
   gap: 8px;
+  margin-bottom: 8px;
 }
 
-.cat-name {
-  width: 100px;
-  font-size: 13px;
-  flex-shrink: 0;
+.violation-name {
+  font-weight: 500;
+  color: var(--el-text-color-primary);
 }
 
-.cat-score {
-  width: 40px;
-  text-align: right;
-  font-weight: 600;
+.violation-detail p {
+  margin: 4px 0;
   font-size: 13px;
+  color: var(--el-text-color-regular);
+}
+
+.warning-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--el-color-warning-light-9);
+  border-radius: 6px;
+  margin-bottom: 6px;
+  font-size: 13px;
+}
+
+.warning-name {
+  font-weight: 500;
+  color: var(--el-text-color-primary);
+}
+
+.warning-desc {
+  color: var(--el-text-color-secondary);
+}
+
+.permission-content {
+  display: block;
+}
+
+.permission-panel {
+  width: 100%;
+}
+
+.permission-toolbar {
+  display: flex;
+  gap: 12px;
+  margin-bottom: 16px;
 }
 </style>

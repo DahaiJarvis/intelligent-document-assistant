@@ -51,18 +51,6 @@
           <el-icon><Lock /></el-icon>
           <span>{{ t('nav.compliance') }}</span>
         </el-menu-item>
-        <el-menu-item index="/collaboration">
-          <el-icon><Operation /></el-icon>
-          <span>{{ t('nav.collaboration') }}</span>
-        </el-menu-item>
-        <el-menu-item index="/gov-medical">
-          <el-icon><FirstAidKit /></el-icon>
-          <span>{{ t('nav.govMedical') }}</span>
-        </el-menu-item>
-        <el-menu-item index="/platform">
-          <el-icon><Opportunity /></el-icon>
-          <span>{{ t('nav.platform') }}</span>
-        </el-menu-item>
         <el-menu-item v-if="authStore.isSuperAdmin" index="/users">
           <el-icon><UserFilled /></el-icon>
           <span>{{ t('nav.users') }}</span>
@@ -148,7 +136,7 @@ import ThemeSettings from '../components/common/ThemeSettings.vue'
 import {
   ChatDotRound, Folder, User, UserFilled, DataAnalysis,
   Share, Setting, Connection, Fold, Expand, Sunny, Moon,
-  Brush, SwitchButton, Operation, Money, Briefcase, Lock, FirstAidKit, Opportunity,
+  Brush, SwitchButton, Money, Briefcase, Lock,
 } from '@element-plus/icons-vue'
 
 const route = useRoute()
@@ -276,7 +264,7 @@ function handleLogout() {
 }
 
 .aside-menu .el-menu-item.is-active {
-  background: rgba(64, 158, 255, 0.2);
+  background: rgba(79, 70, 229, 0.2);
   color: var(--ida-sidebar-active-text);
 }
 

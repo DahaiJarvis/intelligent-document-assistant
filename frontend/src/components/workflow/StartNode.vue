@@ -15,8 +15,8 @@ defineProps({ data: { type: Object, default: () => ({}) } })
 
 <style scoped>
 .wf-node-start {
-  background: #f0f9eb;
-  border: 2px solid #67c23a;
+  background: #f0fdf4;
+  border: 2px solid #22c55e;
   border-radius: 20px;
   padding: 8px 20px;
 }
@@ -26,5 +26,5 @@ defineProps({ data: { type: Object, default: () => ({}) } })
   gap: 6px;
 }
 .node-icon { font-size: 14px; }
-.node-label { font-size: 13px; font-weight: 600; color: #303133; }
+.node-label { font-size: 13px; font-weight: 600; color: #1e293b; }
 </style>

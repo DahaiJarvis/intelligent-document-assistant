@@ -192,11 +192,11 @@ const categoryIcons = {
 }
 
 const categoryColors = {
-  flow: '#67c23a',
-  ai: '#409eff',
-  retrieval: '#e6a23c',
-  logic: '#f56c6c',
-  utility: '#909399',
+  flow: '#22c55e',
+  ai: '#4f46e5',
+  retrieval: '#f59e0b',
+  logic: '#ef4444',
+  utility: '#64748b',
 }
 
 onMounted(async () => {
@@ -338,7 +338,7 @@ function onDrop(event) {
     data: {
       label: nodeType.label,
       category: nodeType.category,
-      color: categoryColors[nodeType.category] || '#409eff',
+      color: categoryColors[nodeType.category] || '#4f46e5',
       ...getDefaultConfig(nodeType.type),
     },
   }
@@ -362,7 +362,7 @@ function onConnect(params) {
   addEdges([{
     ...params,
     animated: true,
-    style: { stroke: '#409eff' },
+    style: { stroke: '#4f46e5' },
   }])
 }
 
@@ -450,8 +450,8 @@ function onNodeConfigUpdate(updatedData) {
 }
 
 .node-item:hover {
-  border-color: #409eff;
-  box-shadow: 0 2px 8px rgba(64, 158, 255, 0.15);
+  border-color: #4f46e5;
+  box-shadow: 0 2px 8px rgba(79, 70, 229, 0.15);
 }
 
 .node-item:active {

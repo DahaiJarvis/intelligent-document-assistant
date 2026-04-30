@@ -47,19 +47,19 @@ import { useThemeStore } from '../../stores/theme'
 const themeStore = useThemeStore()
 
 const presetColors = [
-  '#409eff',
-  '#2563eb',
+  '#4f46e5',
   '#7c3aed',
+  '#2563eb',
+  '#0891b2',
   '#db2777',
   '#ea580c',
   '#16a34a',
-  '#0891b2',
   '#475569',
 ]
 
 function resetTheme() {
   themeStore.setDarkMode(false)
-  themeStore.setPrimaryColor('#409eff')
+  themeStore.setPrimaryColor('#4f46e5')
   themeStore.setSidebarCollapsed(false)
 }
 </script>

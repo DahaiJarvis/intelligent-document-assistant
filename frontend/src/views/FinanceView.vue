@@ -1,61 +1,69 @@
 <template>
   <div class="finance-container">
     <div class="finance-header">
-      <h2>金融行业模块</h2>
+      <div class="header-info">
+        <h2>金融智能</h2>
+        <p class="header-desc">合同风险审查、财报智能解析、征信报告结构化</p>
+      </div>
       <div class="finance-toolbar">
         <el-radio-group v-model="activeTab" size="default" @change="onTabChange">
-          <el-radio-button label="contract">合同风险审查</el-radio-button>
-          <el-radio-button label="report">财报智能解析</el-radio-button>
-          <el-radio-button label="credit">征信报告结构化</el-radio-button>
+          <el-radio-button value="contract">合同风险审查</el-radio-button>
+          <el-radio-button value="report">财报智能解析</el-radio-button>
+          <el-radio-button value="credit">征信报告结构化</el-radio-button>
         </el-radio-group>
       </div>
     </div>
 
     <div class="finance-body">
-      <!-- 合同风险审查 -->
       <div v-if="activeTab === 'contract'" class="tab-content">
         <div class="input-panel">
-          <el-form label-position="top">
-            <el-form-item label="合同文本">
-              <el-input
-                v-model="contractForm.text"
-                type="textarea"
-                :rows="10"
-                placeholder="请粘贴金融合同文本内容..."
-              />
-            </el-form-item>
-            <el-row :gutter="16">
-              <el-col :span="12">
-                <el-form-item label="合同类型">
-                  <el-select v-model="contractForm.contractType" placeholder="自动识别" clearable style="width: 100%">
-                    <el-option v-for="(label, key) in contractTypes" :key="key" :label="label" :value="key" />
-                  </el-select>
-                </el-form-item>
-              </el-col>
-              <el-col :span="12">
-                <el-form-item label="审查视角">
-                  <el-select v-model="contractForm.perspective" style="width: 100%">
-                    <el-option label="借款人视角" value="borrower" />
-                    <el-option label="贷款人视角" value="lender" />
-                  </el-select>
-                </el-form-item>
-              </el-col>
-            </el-row>
-            <el-button type="primary" @click="analyzeContract" :loading="contractLoading" :disabled="!contractForm.text.trim()">
-              开始审查
-            </el-button>
-          </el-form>
+          <div class="panel-card">
+            <div class="panel-title">
+              <el-icon><EditPen /></el-icon>
+              <span>合同输入</span>
+            </div>
+            <el-form label-position="top">
+              <el-form-item label="合同文本">
+                <el-input
+                  v-model="contractForm.text"
+                  type="textarea"
+                  :rows="12"
+                  placeholder="请粘贴金融合同文本内容..."
+                />
+              </el-form-item>
+              <el-row :gutter="16">
+                <el-col :span="12">
+                  <el-form-item label="合同类型">
+                    <el-select v-model="contractForm.contractType" placeholder="自动识别" clearable style="width: 100%">
+                      <el-option v-for="(label, key) in contractTypes" :key="key" :label="label" :value="key" />
+                    </el-select>
+                  </el-form-item>
+                </el-col>
+                <el-col :span="12">
+                  <el-form-item label="审查视角">
+                    <el-select v-model="contractForm.perspective" style="width: 100%">
+                      <el-option label="借款人视角" value="borrower" />
+                      <el-option label="贷款人视角" value="lender" />
+                    </el-select>
+                  </el-form-item>
+                </el-col>
+              </el-row>
+              <el-button type="primary" @click="analyzeContract" :loading="contractLoading" :disabled="!contractForm.text.trim()">
+                开始审查
+              </el-button>
+            </el-form>
+          </div>
         </div>
 
         <div v-if="contractResult" class="result-panel">
           <div class="risk-summary">
             <div class="summary-header">
               <h3>审查摘要</h3>
-              <el-tag :type="riskTagType(contractResult.summary.overall_risk_level)" size="large">
+              <el-tag :type="riskTagType(contractResult.summary.overall_risk_level)" size="large" effect="dark">
                 {{ contractResult.summary.overall_risk_label }}
               </el-tag>
             </div>
-            <el-row :gutter="16" class="summary-stats">
+            <el-row :gutter="12" class="summary-stats">
               <el-col :span="6">
                 <div class="stat-card danger">
                   <div class="stat-value">{{ contractResult.summary.high_risk_count }}</div>
@@ -92,7 +100,7 @@
             <h3>风险条款清单</h3>
             <div v-for="(item, index) in contractResult.risk_items" :key="index" class="risk-item">
               <div class="risk-item-header">
-                <el-tag :type="riskTagType(item.risk_level)" size="small">{{ item.risk_label }}</el-tag>
+                <el-tag :type="riskTagType(item.risk_level)" size="small" effect="dark">{{ item.risk_label }}</el-tag>
                 <span class="risk-name">{{ item.rule_name }}</span>
                 <el-tag v-if="item.source === 'llm'" type="info" size="small">AI推理</el-tag>
                 <el-tag v-else size="small" type="success">规则匹配</el-tag>
@@ -109,7 +117,7 @@
           <div v-if="contractResult.missing_clauses.length > 0" class="missing-list">
             <h3>缺失条款</h3>
             <div v-for="(item, index) in contractResult.missing_clauses" :key="index" class="missing-item">
-              <el-icon color="#E6A23C"><WarningFilled /></el-icon>
+              <el-icon color="var(--el-color-warning)"><WarningFilled /></el-icon>
               <span class="missing-name">{{ item.clause_name }}</span>
               <span class="missing-desc">{{ item.description }}</span>
               <span class="missing-suggestion">{{ item.suggestion }}</span>
@@ -118,38 +126,45 @@
         </div>
       </div>
 
-      <!-- 财报智能解析 -->
       <div v-if="activeTab === 'report'" class="tab-content">
         <div class="input-panel">
-          <el-form label-position="top">
-            <el-form-item label="财务报告文本">
-              <el-input
-                v-model="reportForm.text"
-                type="textarea"
-                :rows="10"
-                placeholder="请粘贴财务报告文本内容（资产负债表/利润表/现金流量表）..."
-              />
-            </el-form-item>
-            <el-form-item label="报告类型">
-              <el-select v-model="reportForm.reportType" placeholder="自动识别" clearable style="width: 100%">
-                <el-option label="资产负债表" value="balance_sheet" />
-                <el-option label="利润表" value="income_statement" />
-                <el-option label="现金流量表" value="cash_flow_statement" />
-                <el-option label="全部报表" value="balance_sheet,income_statement,cash_flow_statement" />
-              </el-select>
-            </el-form-item>
-            <el-button type="primary" @click="parseReport" :loading="reportLoading" :disabled="!reportForm.text.trim()">
-              开始解析
-            </el-button>
-          </el-form>
+          <div class="panel-card">
+            <div class="panel-title">
+              <el-icon><DataAnalysis /></el-icon>
+              <span>财报输入</span>
+            </div>
+            <el-form label-position="top">
+              <el-form-item label="财务报告文本">
+                <el-input
+                  v-model="reportForm.text"
+                  type="textarea"
+                  :rows="12"
+                  placeholder="请粘贴财务报告文本内容（资产负债表/利润表/现金流量表）..."
+                />
+              </el-form-item>
+              <el-form-item label="报告类型">
+                <el-select v-model="reportForm.reportType" placeholder="自动识别" clearable style="width: 100%">
+                  <el-option label="资产负债表" value="balance_sheet" />
+                  <el-option label="利润表" value="income_statement" />
+                  <el-option label="现金流量表" value="cash_flow_statement" />
+                  <el-option label="全部报表" value="balance_sheet,income_statement,cash_flow_statement" />
+                </el-select>
+              </el-form-item>
+              <el-button type="primary" @click="parseReport" :loading="reportLoading" :disabled="!reportForm.text.trim()">
+                开始解析
+              </el-button>
+            </el-form>
+          </div>
         </div>
 
         <div v-if="reportResult" class="result-panel">
           <div class="report-summary">
-            <h3>解析摘要</h3>
-            <el-tag :type="reportResult.summary.overall_assessment === '正常' ? 'success' : (reportResult.summary.overall_assessment === '关注' ? 'warning' : 'danger')" size="large">
-              {{ reportResult.summary.overall_assessment }}
-            </el-tag>
+            <div class="summary-header">
+              <h3>解析摘要</h3>
+              <el-tag :type="reportResult.summary.overall_assessment === '正常' ? 'success' : (reportResult.summary.overall_assessment === '关注' ? 'warning' : 'danger')" size="large" effect="dark">
+                {{ reportResult.summary.overall_assessment }}
+              </el-tag>
+            </div>
             <span class="anomaly-info">异常指标: {{ reportResult.summary.anomaly_count }} (高风险: {{ reportResult.summary.high_anomaly_count }})</span>
           </div>
 
@@ -194,33 +209,43 @@
         </div>
       </div>
 
-      <!-- 征信报告结构化 -->
       <div v-if="activeTab === 'credit'" class="tab-content">
         <div class="input-panel">
-          <el-form label-position="top">
-            <el-form-item label="征信报告文本">
-              <el-input
-                v-model="creditForm.text"
-                type="textarea"
-                :rows="10"
-                placeholder="请粘贴征信报告文本内容..."
-              />
-            </el-form-item>
-            <el-form-item label="报告类型">
-              <el-select v-model="creditForm.reportType" placeholder="自动识别" clearable style="width: 100%">
-                <el-option label="个人征信报告" value="personal_credit" />
-                <el-option label="企业征信报告" value="enterprise_credit" />
-              </el-select>
-            </el-form-item>
-            <el-button type="primary" @click="parseCreditReport" :loading="creditLoading" :disabled="!creditForm.text.trim()">
-              开始解析
-            </el-button>
-          </el-form>
+          <div class="panel-card">
+            <div class="panel-title">
+              <el-icon><Postcard /></el-icon>
+              <span>征信报告输入</span>
+            </div>
+            <el-form label-position="top">
+              <el-form-item label="征信报告文本">
+                <el-input
+                  v-model="creditForm.text"
+                  type="textarea"
+                  :rows="12"
+                  placeholder="请粘贴征信报告文本内容..."
+                />
+              </el-form-item>
+              <el-form-item label="报告类型">
+                <el-select v-model="creditForm.reportType" placeholder="自动识别" clearable style="width: 100%">
+                  <el-option label="个人征信报告" value="personal_credit" />
+                  <el-option label="企业征信报告" value="enterprise_credit" />
+                </el-select>
+              </el-form-item>
+              <el-button type="primary" @click="parseCreditReport" :loading="creditLoading" :disabled="!creditForm.text.trim()">
+                开始解析
+              </el-button>
+            </el-form>
+          </div>
         </div>
 
         <div v-if="creditResult" class="result-panel">
           <div class="credit-assessment">
-            <h3>信用评估</h3>
+            <div class="summary-header">
+              <h3>信用评估</h3>
+              <el-tag :type="riskTagType(creditResult.assessment.risk_level)" size="large" effect="dark">
+                {{ creditResult.assessment.risk_label }}
+              </el-tag>
+            </div>
             <div class="assessment-card" :class="'assessment-' + creditResult.assessment.risk_level">
               <div class="assessment-score">{{ creditResult.assessment.credit_score_estimate ?? '--' }}</div>
               <div class="assessment-label">{{ creditResult.assessment.risk_label }}</div>
@@ -262,7 +287,7 @@
 <script setup>
 import { ref, reactive, onMounted } from 'vue'
 import { ElMessage } from 'element-plus'
-import { WarningFilled } from '@element-plus/icons-vue'
+import { WarningFilled, EditPen, DataAnalysis, Postcard } from '@element-plus/icons-vue'
 import api from '../api'
 
 const activeTab = ref('contract')
@@ -305,9 +330,7 @@ async function loadContractTypes() {
   }
 }
 
-function onTabChange() {
-  // 切换Tab时不清空结果
-}
+function onTabChange() {}
 
 async function analyzeContract() {
   contractLoading.value = true
@@ -418,14 +441,21 @@ function formatFieldValue(fieldData) {
 .finance-header {
   display: flex;
   justify-content: space-between;
-  align-items: center;
+  align-items: flex-start;
   margin-bottom: 20px;
 }
 
-.finance-header h2 {
+.header-info h2 {
   margin: 0;
   font-size: 20px;
-  color: #303133;
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+}
+
+.header-desc {
+  margin: 4px 0 0;
+  font-size: 13px;
+  color: var(--el-text-color-secondary);
 }
 
 .finance-body {
@@ -439,9 +469,30 @@ function formatFieldValue(fieldData) {
 }
 
 .input-panel {
-  width: 45%;
-  min-width: 400px;
+  width: 42%;
+  min-width: 380px;
   flex-shrink: 0;
+}
+
+.panel-card {
+  background: var(--el-bg-color);
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 10px;
+  padding: 20px;
+}
+
+.panel-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+  margin-bottom: 16px;
+}
+
+.panel-title .el-icon {
+  color: var(--el-color-primary);
 }
 
 .result-panel {
@@ -452,8 +503,8 @@ function formatFieldValue(fieldData) {
 .risk-summary,
 .report-summary,
 .credit-assessment {
-  background: #f5f7fa;
-  border-radius: 8px;
+  background: var(--el-fill-color-light);
+  border-radius: 10px;
   padding: 16px;
   margin-bottom: 16px;
 }
@@ -475,7 +526,8 @@ function formatFieldValue(fieldData) {
 .risk-flags h3 {
   margin: 0 0 12px 0;
   font-size: 16px;
-  color: #303133;
+  font-weight: 600;
+  color: var(--el-text-color-primary);
 }
 
 .summary-stats {
@@ -485,8 +537,9 @@ function formatFieldValue(fieldData) {
 .stat-card {
   text-align: center;
   padding: 12px;
-  border-radius: 6px;
-  background: white;
+  border-radius: 8px;
+  background: var(--el-bg-color);
+  border: 1px solid var(--el-border-color-lighter);
 }
 
 .stat-card .stat-value {
@@ -496,28 +549,33 @@ function formatFieldValue(fieldData) {
 
 .stat-card .stat-label {
   font-size: 12px;
-  color: #909399;
+  color: var(--el-text-color-secondary);
   margin-top: 4px;
 }
 
-.stat-card.danger .stat-value { color: #F56C6C; }
-.stat-card.warning .stat-value { color: #E6A23C; }
-.stat-card.success .stat-value { color: #67C23A; }
-.stat-card.info .stat-value { color: #909399; }
+.stat-card.danger .stat-value { color: var(--el-color-danger); }
+.stat-card.warning .stat-value { color: var(--el-color-warning); }
+.stat-card.success .stat-value { color: var(--el-color-success); }
+.stat-card.info .stat-value { color: var(--el-text-color-secondary); }
 
 .contract-meta {
   display: flex;
   gap: 16px;
-  color: #606266;
+  color: var(--el-text-color-regular);
   font-size: 13px;
 }
 
 .risk-item {
-  background: white;
-  border: 1px solid #ebeef5;
-  border-radius: 6px;
+  background: var(--el-bg-color);
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 8px;
   padding: 12px;
   margin-bottom: 8px;
+  transition: border-color 0.15s ease;
+}
+
+.risk-item:hover {
+  border-color: var(--el-border-color);
 }
 
 .risk-item-header {
@@ -529,15 +587,15 @@ function formatFieldValue(fieldData) {
 
 .risk-name {
   font-weight: 500;
-  color: #303133;
+  color: var(--el-text-color-primary);
 }
 
 .risk-clause {
-  background: #fafafa;
+  background: var(--el-fill-color-lighter);
   padding: 8px;
-  border-radius: 4px;
+  border-radius: 6px;
   font-size: 13px;
-  color: #606266;
+  color: var(--el-text-color-regular);
   margin-bottom: 8px;
   line-height: 1.6;
 }
@@ -545,7 +603,7 @@ function formatFieldValue(fieldData) {
 .risk-detail p {
   margin: 4px 0;
   font-size: 13px;
-  color: #606266;
+  color: var(--el-text-color-regular);
 }
 
 .missing-item {
@@ -553,38 +611,28 @@ function formatFieldValue(fieldData) {
   align-items: center;
   gap: 8px;
   padding: 8px 12px;
-  background: #fdf6ec;
-  border-radius: 4px;
+  background: var(--el-color-warning-light-9);
+  border-radius: 6px;
   margin-bottom: 6px;
   font-size: 13px;
 }
 
 .missing-name {
   font-weight: 500;
-  color: #303133;
+  color: var(--el-text-color-primary);
 }
 
 .missing-desc {
-  color: #909399;
+  color: var(--el-text-color-secondary);
 }
 
 .missing-suggestion {
-  color: #67C23A;
+  color: var(--el-color-success);
   margin-left: auto;
 }
 
-.report-summary {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-}
-
-.report-summary h3 {
-  margin: 0;
-}
-
 .anomaly-info {
-  color: #909399;
+  color: var(--el-text-color-secondary);
   font-size: 13px;
 }
 
@@ -599,38 +647,38 @@ function formatFieldValue(fieldData) {
 .ratio-category h4 {
   margin: 0 0 8px 0;
   font-size: 14px;
-  color: #606266;
+  color: var(--el-text-color-regular);
 }
 
 .ratio-card {
-  background: white;
-  border: 1px solid #ebeef5;
-  border-radius: 6px;
+  background: var(--el-bg-color);
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 8px;
   padding: 12px;
   text-align: center;
   margin-bottom: 8px;
 }
 
-.ratio-card.ratio-high { border-left: 3px solid #F56C6C; }
-.ratio-card.ratio-medium { border-left: 3px solid #E6A23C; }
-.ratio-card.ratio-normal { border-left: 3px solid #67C23A; }
-.ratio-card.ratio-low { border-left: 3px solid #409EFF; }
+.ratio-card.ratio-high { border-left: 3px solid var(--el-color-danger); }
+.ratio-card.ratio-medium { border-left: 3px solid var(--el-color-warning); }
+.ratio-card.ratio-normal { border-left: 3px solid var(--el-color-success); }
+.ratio-card.ratio-low { border-left: 3px solid var(--el-color-primary); }
 
 .ratio-label {
   font-size: 13px;
-  color: #909399;
+  color: var(--el-text-color-secondary);
   margin-bottom: 4px;
 }
 
 .ratio-value {
   font-size: 20px;
   font-weight: bold;
-  color: #303133;
+  color: var(--el-text-color-primary);
 }
 
 .ratio-range {
   font-size: 11px;
-  color: #c0c4cc;
+  color: var(--el-text-color-placeholder);
   margin-top: 4px;
 }
 
@@ -639,66 +687,54 @@ function formatFieldValue(fieldData) {
   align-items: center;
   gap: 8px;
   padding: 8px 12px;
-  background: white;
-  border: 1px solid #ebeef5;
-  border-radius: 4px;
+  background: var(--el-fill-color-light);
+  border-radius: 6px;
   margin-bottom: 6px;
   font-size: 13px;
 }
 
 .anomaly-detail {
-  color: #909399;
+  color: var(--el-text-color-secondary);
   margin-left: auto;
 }
 
 .assessment-card {
-  display: inline-flex;
-  flex-direction: column;
-  align-items: center;
-  padding: 16px 32px;
-  border-radius: 8px;
-  background: white;
-  margin-bottom: 12px;
+  text-align: center;
+  padding: 20px;
+  border-radius: 10px;
+  margin: 12px 0;
+  background: var(--el-bg-color);
+  border: 1px solid var(--el-border-color-lighter);
 }
 
-.assessment-card.assessment-low { border: 2px solid #67C23A; }
-.assessment-card.assessment-medium { border: 2px solid #E6A23C; }
-.assessment-card.assessment-high { border: 2px solid #F56C6C; }
-.assessment-card.assessment-normal { border: 2px solid #409EFF; }
+.assessment-card.assessment-high { border-left: 4px solid var(--el-color-danger); }
+.assessment-card.assessment-medium { border-left: 4px solid var(--el-color-warning); }
+.assessment-card.assessment-low { border-left: 4px solid var(--el-color-success); }
 
 .assessment-score {
   font-size: 36px;
   font-weight: bold;
-  color: #303133;
+  color: var(--el-text-color-primary);
 }
 
 .assessment-label {
   font-size: 14px;
-  color: #909399;
+  color: var(--el-text-color-secondary);
   margin-top: 4px;
-}
-
-.findings,
-.warnings {
-  margin-top: 12px;
 }
 
 .findings h4,
 .warnings h4 {
-  margin: 0 0 8px 0;
+  margin: 12px 0 8px;
   font-size: 14px;
-  color: #606266;
+  color: var(--el-text-color-primary);
 }
 
 .findings ul {
   margin: 0;
   padding-left: 20px;
-}
-
-.findings li {
   font-size: 13px;
-  color: #606266;
-  margin-bottom: 4px;
+  color: var(--el-text-color-regular);
 }
 
 .warnings .el-alert {
@@ -706,7 +742,11 @@ function formatFieldValue(fieldData) {
 }
 
 .credit-section {
-  margin-bottom: 16px;
+  background: var(--el-bg-color);
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 8px;
+  padding: 12px;
+  margin-bottom: 12px;
 }
 
 .risk-flag-item {
@@ -714,10 +754,14 @@ function formatFieldValue(fieldData) {
   align-items: center;
   gap: 8px;
   padding: 8px 12px;
-  background: white;
-  border: 1px solid #ebeef5;
-  border-radius: 4px;
+  background: var(--el-fill-color-light);
+  border-radius: 6px;
   margin-bottom: 6px;
   font-size: 13px;
+}
+
+.anomaly-value {
+  color: var(--el-color-danger);
+  font-weight: 600;
 }
 </style>

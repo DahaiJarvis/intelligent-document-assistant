@@ -66,21 +66,6 @@ const routes = [
         component: () => import('../views/ComplianceView.vue'),
       },
       {
-        path: 'collaboration',
-        name: 'Collaboration',
-        component: () => import('../views/CollaborationView.vue'),
-      },
-      {
-        path: 'gov-medical',
-        name: 'GovMedical',
-        component: () => import('../views/GovMedicalView.vue'),
-      },
-      {
-        path: 'platform',
-        name: 'Platform',
-        component: () => import('../views/PlatformView.vue'),
-      },
-      {
         path: 'workflow',
         name: 'WorkflowList',
         component: () => import('../views/WorkflowListView.vue'),

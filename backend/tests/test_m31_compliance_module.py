@@ -7,8 +7,7 @@ M3.1合规与安全模块集成测试
 3. 行业合规规则库 - 金融/法律行业合规规则>200条
 4. 文档合规审计引擎 - 自动合规检查+合规报告生成
 5. 文档权限管理 - 内容级权限+动态权限+权限变更审计
-6. 安全审计报告 - 等保2.0合规审计报告生成
-7. 合规与安全API层 - 接口功能验证
+6. 合规与安全API层 - 接口功能验证
 """
 
 import sys
@@ -21,7 +20,6 @@ from app.core.pii_detector import PIIDetector
 from app.core.data_masker import DataMasker
 from app.core.compliance_rules import ComplianceRuleManager
 from app.core.compliance_auditor import ComplianceAuditor
-from app.core.security_audit_report import SecurityAuditReportGenerator
 
 
 test_results = []
@@ -380,101 +378,6 @@ def test_auditor_recommendations():
     assert len(result["recommendations"]) > 0, "有合规问题时应生成建议"
 
 
-# ==================== 安全审计报告测试 ====================
-
-def test_report_generator_basic():
-    """测试基本报告生成"""
-    generator = SecurityAuditReportGenerator()
-    report = generator.generate_djcp2_report(
-        organization_name="测试公司",
-        system_name="智能文档助手",
-        protection_level=2,
-        assessor="张三",
-    )
-    assert "report_id" in report
-    assert "overall_score" in report
-    assert "compliance_rating" in report
-    assert "categories" in report
-    assert len(report["categories"]) > 0, "报告应包含检查类别"
-
-
-def test_report_generator_categories():
-    """测试报告类别完整性"""
-    generator = SecurityAuditReportGenerator()
-    report = generator.generate_djcp2_report(
-        organization_name="测试公司",
-        system_name="测试系统",
-        protection_level=2,
-    )
-    category_names = [c["category_name"] for c in report["categories"]]
-    assert "安全物理环境" in category_names
-    assert "安全通信网络" in category_names
-    assert "安全计算环境" in category_names
-    assert "安全管理制度" in category_names
-
-
-def test_report_generator_score():
-    """测试报告评分"""
-    generator = SecurityAuditReportGenerator()
-    report = generator.generate_djcp2_report(
-        organization_name="测试公司",
-        system_name="测试系统",
-        protection_level=2,
-    )
-    assert 0 <= report["overall_score"] <= 100, f"评分应在0-100之间，实际: {report['overall_score']}"
-    assert report["compliance_rating"] in ["不合规", "部分合规", "基本合规", "完全合规"]
-
-
-def test_report_generator_level3():
-    """测试等保三级报告"""
-    generator = SecurityAuditReportGenerator()
-    report = generator.generate_djcp2_report(
-        organization_name="测试公司",
-        system_name="测试系统",
-        protection_level=3,
-    )
-    assert report["assessment_info"]["protection_level"] == 3
-    assert report["assessment_info"]["protection_level_name"] == "等保三级"
-
-
-def test_report_generator_djcp2_categories():
-    """测试等保2.0检查类别查询"""
-    generator = SecurityAuditReportGenerator()
-    categories = generator.get_djcp2_categories()
-    assert len(categories) >= 8, f"等保2.0检查类别应>=8个，实际: {len(categories)}"
-
-
-def test_report_generator_djcp2_items():
-    """测试等保2.0检查项查询"""
-    generator = SecurityAuditReportGenerator()
-    items = generator.get_djcp2_items()
-    assert len(items) >= 50, f"等保2.0检查项应>=50个，实际: {len(items)}"
-
-
-def test_report_generator_risk_items():
-    """测试报告风险项识别"""
-    generator = SecurityAuditReportGenerator()
-    report = generator.generate_djcp2_report(
-        organization_name="测试公司",
-        system_name="测试系统",
-        protection_level=2,
-    )
-    assert "risk_items" in report
-    assert isinstance(report["risk_items"], list)
-
-
-def test_report_generator_recommendations():
-    """测试报告整改建议"""
-    generator = SecurityAuditReportGenerator()
-    report = generator.generate_djcp2_report(
-        organization_name="测试公司",
-        system_name="测试系统",
-        protection_level=2,
-    )
-    assert "recommendations" in report
-    assert isinstance(report["recommendations"], list)
-
-
 # ==================== 性能测试 ====================
 
 def test_pii_detector_performance():
@@ -561,17 +464,6 @@ def run_all_tests():
     run_test("合同完整性检查", test_auditor_contract_completeness)
     run_test("合规评分范围", test_auditor_score_range)
     run_test("合规建议生成", test_auditor_recommendations)
-
-    # 安全审计报告测试
-    print("\n--- 安全审计报告测试 ---")
-    run_test("基本报告生成", test_report_generator_basic)
-    run_test("报告类别完整性", test_report_generator_categories)
-    run_test("报告评分", test_report_generator_score)
-    run_test("等保三级报告", test_report_generator_level3)
-    run_test("等保2.0检查类别查询", test_report_generator_djcp2_categories)
-    run_test("等保2.0检查项查询", test_report_generator_djcp2_items)
-    run_test("报告风险项识别", test_report_generator_risk_items)
-    run_test("报告整改建议", test_report_generator_recommendations)
 
     # 性能测试
     print("\n--- 性能测试 ---")

@@ -6,13 +6,19 @@
           <el-icon><ArrowLeft /></el-icon>
           返回知识库
         </el-button>
-        <h2>{{ kbName }} - 文档管理</h2>
+        <h2>{{ kbName }}</h2>
       </div>
       <div class="header-right">
-        <el-button v-if="selectedDocIds.length > 0" type="danger" @click="batchDelete" :loading="batchDeleting">
-          批量删除 ({{ selectedDocIds.length }})
+        <template v-if="checkedCount > 0">
+          <el-button type="danger" @click="batchDelete" :loading="batchDeleting">
+            批量删除 ({{ checkedCount }})
+          </el-button>
+          <el-button @click="clearSelection">取消选择</el-button>
+        </template>
+        <el-button type="primary" @click="showUploadDialog = true">
+          <el-icon><UploadFilled /></el-icon>
+          上传文档
         </el-button>
-        <el-button type="primary" @click="showUploadDialog = true">上传文档</el-button>
         <el-button @click="handleRebuildIndex" :loading="rebuilding">重建索引</el-button>
       </div>
     </div>
@@ -28,7 +34,8 @@
       <div class="toolbar-actions">
         <el-button text size="small" @click="expandAll">全部展开</el-button>
         <el-button text size="small" @click="collapseAll">全部折叠</el-button>
-        <span class="doc-stats">共 {{ totalDocCount }} 个文档</span>
+        <el-divider direction="vertical" />
+        <span class="doc-stats">共 {{ totalDocCount }} 个文档，{{ totalFolderCount }} 个文件夹</span>
       </div>
     </div>
 
@@ -52,13 +59,12 @@
         :expand-on-click-node="false"
         :filter-node-method="filterNode"
         show-checkbox
-        :check-strictly="true"
         @check="handleTreeCheck"
         @node-click="handleNodeClick"
         @node-contextmenu="handleContextMenu"
         highlight-current
         class="doc-tree"
-        :indent="20"
+        :indent="16"
       >
         <template #default="{ node, data }">
           <div
@@ -70,14 +76,14 @@
             }"
           >
             <div class="node-left">
-              <el-icon v-if="data.is_folder" class="node-icon folder-icon" :class="{ 'is-expanded': node.expanded }">
-                <Folder />
-              </el-icon>
-              <el-icon v-else class="node-icon" :class="fileIconClass(data.file_type)">
-                <component :is="fileIconComponent(data.file_type)" />
-              </el-icon>
+              <div v-if="data.is_folder" class="node-icon-wrapper folder-icon-wrapper" :class="{ 'is-expanded': node.expanded }">
+                <el-icon :size="16"><Folder /></el-icon>
+              </div>
+              <div v-else class="node-icon-wrapper" :class="fileIconWrapperClass(data.file_type)">
+                <el-icon :size="14"><component :is="fileIconComponent(data.file_type)" /></el-icon>
+              </div>
               <span class="node-label" :title="data.label">{{ data.short_name || data.label }}</span>
-              <el-tag v-if="data.is_folder" size="small" type="info" class="folder-count">
+              <el-tag v-if="data.is_folder" size="small" type="info" class="folder-count" round>
                 {{ countFolderDocs(data) }}
               </el-tag>
             </div>
@@ -86,7 +92,8 @@
                 :type="statusTagType(data.status)"
                 size="small"
                 class="status-tag"
-                effect="light"
+                effect="plain"
+                round
               >
                 {{ statusLabel(data.status) }}
               </el-tag>
@@ -95,12 +102,12 @@
               <span class="node-meta">{{ formatTime(data.created_at) }}</span>
               <div class="node-actions">
                 <el-tooltip content="切片详情" placement="top" :show-after="500">
-                  <el-button text size="small" type="primary" @click.stop="viewChunks(data)">
+                  <el-button text size="small" @click.stop="viewChunks(data)">
                     <el-icon><View /></el-icon>
                   </el-button>
                 </el-tooltip>
                 <el-tooltip content="重新处理" placement="top" :show-after="500">
-                  <el-button text size="small" type="warning" @click.stop="reprocessDoc(data)">
+                  <el-button text size="small" @click.stop="reprocessDoc(data)">
                     <el-icon><RefreshRight /></el-icon>
                   </el-button>
                 </el-tooltip>
@@ -231,7 +238,7 @@
 </template>
 
 <script setup>
-import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
+import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { kbApi } from '../api'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -249,6 +256,7 @@ const docTreeData = ref([])
 const loading = ref(false)
 const rebuilding = ref(false)
 const selectedDocIds = ref([])
+const selectedFolderIds = ref([])
 const batchDeleting = ref(false)
 const treeRef = ref(null)
 const filterText = ref('')
@@ -308,6 +316,20 @@ const totalDocCount = computed(() => {
   return count
 })
 
+const totalFolderCount = computed(() => {
+  let count = 0
+  function countFolders(nodes) {
+    for (const node of nodes) {
+      if (node.is_folder) count++
+      if (node.children) countFolders(node.children)
+    }
+  }
+  countFolders(docTreeData.value)
+  return count
+})
+
+const checkedCount = computed(() => selectedDocIds.value.length + selectedFolderIds.value.length)
+
 watch(filterText, (val) => {
   treeRef.value?.filter(val)
 })
@@ -328,7 +350,7 @@ function hideContextMenu() {
   contextMenu.value.visible = false
 }
 
-function hideContextMenuOnOthers(e) {
+function hideContextMenuOnOthers() {
   if (contextMenu.value.visible) {
     contextMenu.value.visible = false
   }
@@ -416,7 +438,19 @@ function countFolderDocs(data) {
   return count
 }
 
-function fileIconClass(fileType) {
+function collectDocIdsFromFolder(data) {
+  const docIds = []
+  function walk(nodes) {
+    for (const n of nodes) {
+      if (!n.is_folder) docIds.push(n.id)
+      if (n.children) walk(n.children)
+    }
+  }
+  walk(data.children || [])
+  return docIds
+}
+
+function fileIconWrapperClass(fileType) {
   const typeMap = {
     pdf: 'file-pdf',
     docx: 'file-word', doc: 'file-word',
@@ -469,14 +503,7 @@ async function deleteDoc(data) {
 }
 
 async function deleteFolder(data) {
-  const docIds = []
-  function collectIds(nodes) {
-    for (const n of nodes) {
-      if (!n.is_folder) docIds.push(n.id)
-      if (n.children) collectIds(n.children)
-    }
-  }
-  collectIds(data.children || [])
+  const docIds = collectDocIdsFromFolder(data)
   if (docIds.length === 0) {
     ElMessage.info('该文件夹下没有文档')
     return
@@ -504,18 +531,57 @@ function handleTreeCheck() {
   if (!treeRef.value) return
   const checkedNodes = treeRef.value.getCheckedNodes()
   selectedDocIds.value = checkedNodes.filter(n => !n.is_folder).map(n => n.id)
+  selectedFolderIds.value = checkedNodes.filter(n => n.is_folder).map(n => n.id)
+}
+
+function clearSelection() {
+  treeRef.value?.setCheckedKeys([])
+  selectedDocIds.value = []
+  selectedFolderIds.value = []
 }
 
 async function batchDelete() {
-  if (selectedDocIds.value.length === 0) return
+  const allDocIds = [...selectedDocIds.value]
+  const folderNames = []
+
+  for (const folderId of selectedFolderIds.value) {
+    const folderNode = findNodeById(docTreeData.value, folderId)
+    if (folderNode) {
+      folderNames.push(folderNode.label)
+      const folderDocIds = collectDocIdsFromFolder(folderNode)
+      for (const id of folderDocIds) {
+        if (!allDocIds.includes(id)) {
+          allDocIds.push(id)
+        }
+      }
+    }
+  }
+
+  if (allDocIds.length === 0) {
+    ElMessage.info('没有可删除的文档')
+    return
+  }
+
+  const msgParts = []
+  if (selectedDocIds.value.length > 0) {
+    msgParts.push(`${selectedDocIds.value.length} 个文档`)
+  }
+  if (selectedFolderIds.value.length > 0) {
+    msgParts.push(`${selectedFolderIds.value.length} 个文件夹（含 ${allDocIds.length - selectedDocIds.value.length} 个文档）`)
+  }
+
   try {
-    await ElMessageBox.confirm(`确定删除选中的 ${selectedDocIds.value.length} 个文档？`, '批量删除确认', { type: 'warning' })
+    await ElMessageBox.confirm(
+      `确定删除选中的 ${msgParts.join(' 和 ')}？共计 ${allDocIds.length} 个文档将被删除。`,
+      '批量删除确认',
+      { type: 'warning' }
+    )
     batchDeleting.value = true
-    const res = await kbApi.batchDeleteDocuments(kbId, selectedDocIds.value)
+    const res = await kbApi.batchDeleteDocuments(kbId, allDocIds)
     if (res.code === 200) {
       const data = res.data
       ElMessage.success(`删除完成：成功${data.success_count}个${data.fail_count > 0 ? '，失败' + data.fail_count + '个' : ''}`)
-      selectedDocIds.value = []
+      clearSelection()
       await loadDocs()
     }
   } catch (e) {
@@ -525,6 +591,17 @@ async function batchDelete() {
   } finally {
     batchDeleting.value = false
   }
+}
+
+function findNodeById(nodes, id) {
+  for (const node of nodes) {
+    if (node.id === id) return node
+    if (node.children) {
+      const found = findNodeById(node.children, id)
+      if (found) return found
+    }
+  }
+  return null
 }
 
 async function reprocessDoc(data) {
@@ -674,7 +751,7 @@ async function handleUpload() {
 
 <style scoped>
 .kb-docs-container {
-  padding: 24px;
+  padding: 20px;
   height: 100%;
   display: flex;
   flex-direction: column;
@@ -691,19 +768,20 @@ async function handleUpload() {
 .header-left {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 8px;
 }
 
 .header-left h2 {
   margin: 0;
   font-size: 18px;
   font-weight: 600;
-  color: #1f2937;
+  color: var(--el-text-color-primary);
 }
 
 .header-right {
   display: flex;
   gap: 8px;
+  align-items: center;
 }
 
 .docs-toolbar {
@@ -715,28 +793,28 @@ async function handleUpload() {
 }
 
 .filter-input {
-  width: 280px;
+  width: 260px;
 }
 
 .toolbar-actions {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 4px;
 }
 
 .doc-stats {
   font-size: 13px;
-  color: #6b7280;
+  color: var(--el-text-color-secondary);
   margin-left: 8px;
 }
 
 .docs-content {
   flex: 1;
   overflow-y: auto;
-  background: #fff;
-  border-radius: 8px;
-  border: 1px solid #e5e7eb;
-  padding: 16px;
+  background: var(--el-bg-color);
+  border-radius: 10px;
+  border: 1px solid var(--el-border-color-lighter);
+  padding: 12px;
 }
 
 .loading-state {
@@ -745,7 +823,7 @@ async function handleUpload() {
   justify-content: center;
   gap: 8px;
   padding: 40px;
-  color: #6b7280;
+  color: var(--el-text-color-secondary);
 }
 
 .empty-state {
@@ -754,26 +832,32 @@ async function handleUpload() {
 
 .doc-tree {
   width: 100%;
+  --el-tree-node-content-height: 36px;
 }
 
 .doc-tree :deep(.el-tree-node__content) {
   height: auto;
-  min-height: 36px;
-  padding: 2px 0;
-  border-radius: 4px;
-  transition: background-color 0.2s ease;
+  min-height: 40px;
+  padding: 4px 0;
+  border-radius: 6px;
+  transition: background-color 0.15s ease;
 }
 
 .doc-tree :deep(.el-tree-node__content:hover) {
-  background-color: #f5f7fa;
+  background-color: var(--el-fill-color-light);
 }
 
 .doc-tree :deep(.el-tree-node.is-current > .el-tree-node__content) {
-  background-color: #ecf5ff;
+  background-color: var(--el-color-primary-light-9);
 }
 
 .doc-tree :deep(.el-tree-node__expand-icon) {
-  transition: transform 0.25s ease-in-out;
+  transition: transform 0.2s ease-in-out;
+  color: var(--el-text-color-placeholder);
+}
+
+.doc-tree :deep(.el-checkbox) {
+  margin-right: 4px;
 }
 
 .doc-tree-node {
@@ -781,7 +865,7 @@ async function handleUpload() {
   align-items: center;
   justify-content: space-between;
   width: 100%;
-  padding: 4px 0;
+  padding: 2px 0;
   gap: 8px;
 }
 
@@ -796,32 +880,61 @@ async function handleUpload() {
 .node-left {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   min-width: 0;
   flex-shrink: 1;
 }
 
-.node-icon {
+.node-icon-wrapper {
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   flex-shrink: 0;
-  font-size: 16px;
-  transition: color 0.2s ease, transform 0.25s ease;
+  transition: all 0.2s ease;
 }
 
-.folder-icon {
-  color: #e6a23c;
+.folder-icon-wrapper {
+  background: var(--el-color-warning-light-8);
+  color: var(--el-color-warning-dark-2);
 }
 
-.folder-icon.is-expanded {
-  color: #f5a623;
-  transform: rotate(0deg);
+.folder-icon-wrapper.is-expanded {
+  background: var(--el-color-warning-light-7);
+  transform: scale(1.05);
 }
 
-.file-pdf { color: #f56c6c; }
-.file-word { color: #409eff; }
-.file-excel { color: #67c23a; }
-.file-ppt { color: #e6a23c; }
-.file-text { color: #909399; }
-.file-default { color: #409eff; }
+.file-pdf {
+  background: var(--el-color-danger-light-8);
+  color: var(--el-color-danger-dark-2);
+}
+
+.file-word {
+  background: var(--el-color-primary-light-8);
+  color: var(--el-color-primary-dark-2);
+}
+
+.file-excel {
+  background: var(--el-color-success-light-8);
+  color: var(--el-color-success-dark-2);
+}
+
+.file-ppt {
+  background: var(--el-color-warning-light-8);
+  color: var(--el-color-warning-dark-2);
+}
+
+.file-text {
+  background: var(--el-fill-color);
+  color: var(--el-text-color-secondary);
+}
+
+.file-default {
+  background: var(--el-color-primary-light-8);
+  color: var(--el-color-primary-dark-2);
+}
 
 .node-label {
   overflow: hidden;
@@ -829,12 +942,13 @@ async function handleUpload() {
   white-space: nowrap;
   max-width: 320px;
   font-size: 14px;
+  color: var(--el-text-color-primary);
 }
 
 .folder-count {
-  margin-left: 4px;
+  margin-left: 2px;
   font-size: 11px;
-  padding: 0 4px;
+  padding: 0 6px;
   height: 18px;
   line-height: 18px;
 }
@@ -845,17 +959,16 @@ async function handleUpload() {
   gap: 8px;
   flex-shrink: 0;
   opacity: 0;
-  transition: opacity 0.2s ease;
+  transition: opacity 0.15s ease;
 }
 
-.doc-tree-node:hover .node-right,
-.doc-tree-node.is-folder .folder-right {
+.doc-tree-node:hover .node-right {
   opacity: 1;
 }
 
 .folder-right {
   opacity: 0;
-  transition: opacity 0.2s ease;
+  transition: opacity 0.15s ease;
 }
 
 .doc-tree-node:hover .folder-right {
@@ -863,13 +976,14 @@ async function handleUpload() {
 }
 
 .status-tag {
-  min-width: 56px;
+  min-width: 52px;
   text-align: center;
+  font-size: 12px;
 }
 
 .node-meta {
   font-size: 12px;
-  color: #9ca3af;
+  color: var(--el-text-color-placeholder);
   white-space: nowrap;
 }
 
@@ -882,10 +996,10 @@ async function handleUpload() {
 .context-menu {
   position: fixed;
   z-index: 9999;
-  background: #fff;
-  border: 1px solid #e5e7eb;
-  border-radius: 6px;
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.12);
+  background: var(--el-bg-color-overlay);
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 8px;
+  box-shadow: var(--el-box-shadow-light);
   padding: 4px 0;
   min-width: 160px;
 }
@@ -896,26 +1010,26 @@ async function handleUpload() {
   gap: 8px;
   padding: 8px 16px;
   font-size: 13px;
-  color: #374151;
+  color: var(--el-text-color-regular);
   cursor: pointer;
   transition: background-color 0.15s ease;
 }
 
 .context-menu-item:hover {
-  background-color: #f5f7fa;
+  background-color: var(--el-fill-color-light);
 }
 
 .context-menu-item.danger {
-  color: #f56c6c;
+  color: var(--el-color-danger);
 }
 
 .context-menu-item.danger:hover {
-  background-color: #fef0f0;
+  background-color: var(--el-color-danger-light-9);
 }
 
 .context-menu-divider {
   height: 1px;
-  background: #e5e7eb;
+  background: var(--el-border-color-lighter);
   margin: 4px 0;
 }
 
@@ -923,8 +1037,8 @@ async function handleUpload() {
   margin-top: 12px;
   max-height: 200px;
   overflow-y: auto;
-  border: 1px solid #e5e7eb;
-  border-radius: 6px;
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 8px;
   padding: 8px;
 }
 
@@ -937,7 +1051,7 @@ async function handleUpload() {
 }
 
 .upload-file-name {
-  color: #374151;
+  color: var(--el-text-color-primary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -949,7 +1063,7 @@ async function handleUpload() {
   align-items: center;
   margin-bottom: 12px;
   font-size: 13px;
-  color: #6b7280;
+  color: var(--el-text-color-secondary);
 }
 
 .chunks-list {
@@ -961,14 +1075,14 @@ async function handleUpload() {
 }
 
 .chunk-item {
-  border: 1px solid #e5e7eb;
-  border-radius: 6px;
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 8px;
   padding: 10px 12px;
   transition: border-color 0.2s ease;
 }
 
 .chunk-item:hover {
-  border-color: #c0c4cc;
+  border-color: var(--el-border-color);
 }
 
 .chunk-header {
@@ -981,33 +1095,33 @@ async function handleUpload() {
 .chunk-index {
   font-weight: 600;
   font-size: 13px;
-  color: #374151;
+  color: var(--el-text-color-primary);
 }
 
 .chunk-hash {
   font-size: 11px;
-  color: #9ca3af;
+  color: var(--el-text-color-placeholder);
   font-family: monospace;
 }
 
 .chunk-content {
   font-size: 13px;
-  color: #4b5563;
+  color: var(--el-text-color-regular);
   line-height: 1.6;
   white-space: pre-wrap;
   word-break: break-all;
   max-height: 120px;
   overflow-y: auto;
-  background: #f9fafb;
+  background: var(--el-fill-color-lighter);
   padding: 8px;
-  border-radius: 4px;
+  border-radius: 6px;
 }
 
 .doc-tree-node.status-failed .node-label {
-  color: #f56c6c;
+  color: var(--el-color-danger);
 }
 
 .doc-tree-node.status-processing .node-label {
-  color: #e6a23c;
+  color: var(--el-color-warning);
 }
 </style>

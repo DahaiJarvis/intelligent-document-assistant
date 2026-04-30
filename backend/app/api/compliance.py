@@ -1,7 +1,7 @@
 """
 合规与安全模块API
 
-提供PII识别、数据脱敏、合规审计、权限管理、安全审计报告等接口。
+提供PII识别、数据脱敏、合规审计、权限管理等接口。
 
 接口列表：
 1. POST /api/compliance/pii/detect - PII识别
@@ -15,12 +15,9 @@
 9. GET /api/compliance/permission/check - 检查文档权限
 10. GET /api/compliance/permission/document/<id> - 获取文档权限列表
 11. GET /api/compliance/permission/logs - 获取权限变更日志
-12. POST /api/compliance/security-report/djcp2 - 生成等保2.0审计报告
-13. GET /api/compliance/security-report/djcp2/categories - 获取等保2.0检查类别
-14. GET /api/compliance/security-report/djcp2/items - 获取等保2.0检查项
-15. GET /api/compliance/pii/types - 获取PII类型定义
-16. GET /api/compliance/mask/strategies - 获取脱敏策略配置
-17. GET /api/compliance/mask/scenarios - 获取脱敏场景列表
+12. GET /api/compliance/pii/types - 获取PII类型定义
+13. GET /api/compliance/mask/strategies - 获取脱敏策略配置
+14. GET /api/compliance/mask/scenarios - 获取脱敏场景列表
 """
 
 from flask import Blueprint, jsonify, request
@@ -29,7 +26,6 @@ from app.core.compliance_auditor import ComplianceAuditor
 from app.core.compliance_rules import ComplianceRuleManager
 from app.core.data_masker import DataMasker
 from app.core.pii_detector import PIIDetector
-from app.core.security_audit_report import SecurityAuditReportGenerator
 from app.security.auth import login_required
 from app.services.document_permission_service import DocumentPermissionService
 from app.utils.logger import logger
@@ -385,67 +381,3 @@ def get_permission_logs():
     )
 
     return jsonify({"code": 200, "data": result})
-
-
-@compliance_bp.route("/security-report/djcp2", methods=["POST"])
-@login_required
-def generate_djcp2_report():
-    """
-    生成等保2.0合规审计报告
-
-    请求体：
-    {
-        "organization_name": "组织名称",
-        "system_name": "系统名称",
-        "protection_level": 2,  // 2或3
-        "assessor": "评估人员",
-        "compliance_data": {}  // 可选，各检查项的合规状态
-    }
-    """
-    data = request.get_json()
-    if not data:
-        return jsonify({"code": 400, "message": "请求体不能为空"}), 400
-
-    organization_name = data.get("organization_name", "")
-    system_name = data.get("system_name", "")
-    protection_level = data.get("protection_level", 2)
-    assessor = data.get("assessor")
-    compliance_data = data.get("compliance_data")
-
-    if not organization_name or not system_name:
-        return jsonify({"code": 400, "message": "组织名称和系统名称不能为空"}), 400
-
-    generator = SecurityAuditReportGenerator()
-    report = generator.generate_djcp2_report(
-        organization_name=organization_name,
-        system_name=system_name,
-        protection_level=int(protection_level),
-        assessor=assessor,
-        compliance_data=compliance_data,
-    )
-
-    return jsonify({"code": 200, "data": report})
-
-
-@compliance_bp.route("/security-report/djcp2/categories", methods=["GET"])
-@login_required
-def get_djcp2_categories():
-    """获取等保2.0检查类别"""
-    generator = SecurityAuditReportGenerator()
-    categories = generator.get_djcp2_categories()
-    return jsonify({"code": 200, "data": categories})
-
-
-@compliance_bp.route("/security-report/djcp2/items", methods=["GET"])
-@login_required
-def get_djcp2_items():
-    """
-    获取等保2.0检查项
-
-    查询参数：
-    - category: 检查类别(可选)
-    """
-    category = request.args.get("category")
-    generator = SecurityAuditReportGenerator()
-    items = generator.get_djcp2_items(category)
-    return jsonify({"code": 200, "data": {"items": items, "total": len(items)}})

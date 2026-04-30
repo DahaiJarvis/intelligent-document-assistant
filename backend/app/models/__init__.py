@@ -8,10 +8,6 @@ from app.models.department import Department, department_members
 from app.models.kb_permission import KBPermission
 from app.models.workflow import Workflow, WorkflowExecution
 from app.models.document_permission import DocumentPermission, PermissionChangeLog
-from app.models.platform import (
-    APIKey, Plugin, Tenant, TenantQuota, BillingRecord,
-    PluginInstallation, APIAccessLog,
-)
 
 __all__ = [
     "User",
@@ -31,11 +27,4 @@ __all__ = [
     "WorkflowExecution",
     "DocumentPermission",
     "PermissionChangeLog",
-    "APIKey",
-    "Plugin",
-    "Tenant",
-    "TenantQuota",
-    "BillingRecord",
-    "PluginInstallation",
-    "APIAccessLog",
 ]

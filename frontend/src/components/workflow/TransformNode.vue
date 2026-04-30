@@ -21,8 +21,8 @@ defineProps({ data: { type: Object, default: () => ({}) } })
 
 <style scoped>
 .wf-node-transform {
-  background: #f4f4f5;
-  border: 2px solid #909399;
+  background: #f8fafc;
+  border: 2px solid #64748b;
   border-radius: 8px;
   padding: 10px 16px;
   min-width: 140px;
@@ -34,7 +34,7 @@ defineProps({ data: { type: Object, default: () => ({}) } })
   margin-bottom: 4px;
 }
 .node-icon { font-size: 14px; }
-.node-label { font-size: 13px; font-weight: 600; color: #303133; }
+.node-label { font-size: 13px; font-weight: 600; color: #1e293b; }
 .node-detail {
   display: flex;
   gap: 4px;
@@ -44,7 +44,7 @@ defineProps({ data: { type: Object, default: () => ({}) } })
   font-size: 10px;
   padding: 1px 6px;
   border-radius: 3px;
-  background: rgba(144, 147, 153, 0.1);
-  color: #909399;
+  background: rgba(100, 116, 139, 0.1);
+  color: #64748b;
 }
 </style>
