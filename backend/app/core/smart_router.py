@@ -5,6 +5,7 @@ from app.core.agent_graph import AgentGraph
 from app.core.deep_fusion_retriever import DeepFusionRetriever
 from app.core.llm_client import LLMClient
 from app.core.tool_registry import AgentToolRegistry
+from app.core.tracing import get_trace_id
 from app.utils.logger import logger
 
 
@@ -49,17 +50,20 @@ class SmartRouter:
         has_files: bool = False,
         file_contexts: Optional[List[Dict]] = None,
     ) -> Dict[str, Any]:
-        intent, intent_info = IntentDetector.detect(query, has_files=has_files)
-        logger.info("SmartRouter: query='%s' → intent=%s, info=%s", query[:50], intent.value, intent_info)
+        from app.core.tracing import Span
 
-        if intent == IntentType.KNOWLEDGE_QA:
-            return self._handle_rag_query(query, knowledge_base_id, user_id, session_id, has_files=has_files, file_contexts=file_contexts)
-        elif intent == IntentType.TOOL_CALL:
-            return self._handle_agent_query(query, knowledge_base_id, user_id, session_id, intent_info=intent_info)
-        elif intent == IntentType.CHITCHAT:
-            return self._handle_chitchat(query, user_id, session_id)
-        else:
-            return self._handle_rag_query(query, knowledge_base_id, user_id, session_id, has_files=has_files, file_contexts=file_contexts)
+        with Span("smart_router.route", attributes={"query_length": len(query), "has_kb": knowledge_base_id is not None}):
+            intent, intent_info = IntentDetector.detect(query, has_files=has_files)
+            logger.info("SmartRouter: query='%s' → intent=%s, info=%s", query[:50], intent.value, intent_info)
+
+            if intent == IntentType.KNOWLEDGE_QA:
+                return self._handle_rag_query(query, knowledge_base_id, user_id, session_id, has_files=has_files, file_contexts=file_contexts)
+            elif intent == IntentType.TOOL_CALL:
+                return self._handle_agent_query(query, knowledge_base_id, user_id, session_id, intent_info=intent_info)
+            elif intent == IntentType.CHITCHAT:
+                return self._handle_chitchat(query, user_id, session_id)
+            else:
+                return self._handle_rag_query(query, knowledge_base_id, user_id, session_id, has_files=has_files, file_contexts=file_contexts)
 
     def route_stream(
         self,
@@ -93,6 +97,7 @@ class SmartRouter:
     ) -> Dict[str, Any]:
         sources = []
         context = ""
+        has_degradation = False
 
         kb_ids = self._resolve_kb_ids(knowledge_base_id, user_id, has_files)
         if kb_ids:
@@ -101,6 +106,7 @@ class SmartRouter:
                 for kb_id in kb_ids:
                     results = self._retriever.retrieve(kb_id, query, top_k=5)
                     all_results.extend(results)
+                has_degradation, all_results = self._filter_degradation_marker(all_results)
                 all_results.sort(key=lambda x: x.get("score", 0), reverse=True)
                 sources = all_results[:10]
                 context = "\n\n".join(
@@ -110,7 +116,7 @@ class SmartRouter:
                 logger.error("RAG retrieval failed: %s", str(e))
 
         file_context_str = self._build_file_context(file_contexts)
-        prompt = self._build_rag_prompt(query, context, file_context_str)
+        prompt = self._build_rag_prompt(query, context, file_context_str, has_degradation=has_degradation)
         messages = [{"role": "user", "content": prompt}]
         result = self._llm.chat(messages, temperature=0.7)
 
@@ -119,6 +125,7 @@ class SmartRouter:
             "route_type": "rag",
             "sources": sources,
             "token_count": result.get("total_tokens", 0),
+            "trace_id": get_trace_id(),
         }
 
     def _handle_rag_query_stream(
@@ -126,6 +133,7 @@ class SmartRouter:
     ) -> Generator[Dict[str, Any], None, None]:
         sources = []
         context = ""
+        has_degradation = False
 
         kb_ids = self._resolve_kb_ids(knowledge_base_id, user_id, has_files)
         if kb_ids:
@@ -134,6 +142,7 @@ class SmartRouter:
                 for kb_id in kb_ids:
                     results = self._retriever.retrieve(kb_id, query, top_k=5)
                     all_results.extend(results)
+                has_degradation, all_results = self._filter_degradation_marker(all_results)
                 all_results.sort(key=lambda x: x.get("score", 0), reverse=True)
                 sources = all_results[:10]
                 context = "\n\n".join(
@@ -144,7 +153,7 @@ class SmartRouter:
                 logger.error("RAG retrieval failed: %s", str(e))
 
         file_context_str = self._build_file_context(file_contexts)
-        prompt = self._build_rag_prompt(query, context, file_context_str)
+        prompt = self._build_rag_prompt(query, context, file_context_str, has_degradation=has_degradation)
         messages = [{"role": "user", "content": prompt}]
 
         full_response = ""
@@ -171,6 +180,7 @@ class SmartRouter:
             intent_info=intent_info,
         )
         result["route_type"] = "agent"
+        result["trace_id"] = get_trace_id()
         return result
 
     def _handle_agent_query_stream(
@@ -198,6 +208,7 @@ class SmartRouter:
             "route_type": "chitchat",
             "sources": [],
             "token_count": result.get("total_tokens", 0),
+            "trace_id": get_trace_id(),
         }
 
     def _handle_chitchat_stream(
@@ -233,7 +244,27 @@ class SmartRouter:
         return "\n\n".join(parts)
 
     @staticmethod
-    def _build_rag_prompt(query: str, context: str, file_context: str = "") -> str:
+    def _filter_degradation_marker(results: List[Dict[str, Any]]) -> tuple:
+        """
+        过滤Self-RAG降级标记，返回(是否降级, 过滤后结果)
+
+        当检索结果中包含degradation_marker时，表示Self-RAG评估
+        检索相关性不足，需要提示LLM避免幻觉。
+        """
+        has_degradation = any(
+            r.get("id") == "degradation_marker"
+            or r.get("metadata", {}).get("type") == "system_degradation"
+            for r in results
+        )
+        filtered = [
+            r for r in results
+            if r.get("id") != "degradation_marker"
+            and r.get("metadata", {}).get("type") != "system_degradation"
+        ]
+        return has_degradation, filtered
+
+    @staticmethod
+    def _build_rag_prompt(query: str, context: str, file_context: str = "", has_degradation: bool = False) -> str:
         sections = []
 
         if file_context:
@@ -241,6 +272,25 @@ class SmartRouter:
 
         if context:
             sections.append(f"知识库检索结果：\n{context}")
+
+        if has_degradation:
+            if sections:
+                ref_text = "\n\n".join(sections)
+                return (
+                    f"请基于以下参考资料回答用户问题。\n\n"
+                    f"重要提示：当前检索结果与您的问题相关性较低，以下参考资料可能不能直接回答您的问题。"
+                    f"请优先明确告知用户未找到直接相关的信息，然后可以基于参考资料中可能相关的部分进行推测性回答，"
+                    f"但必须明确标注哪些是推测内容。切勿基于不相关内容编造答案。\n\n"
+                    f"{ref_text}\n\n"
+                    f"用户问题：{query}\n\n"
+                    f"请给出诚实、准确的回答。"
+                )
+            return (
+                f"用户问题：{query}\n\n"
+                f"当前没有检索到与您问题相关的知识库内容。"
+                f"请明确告知用户未找到相关信息，避免编造答案。"
+                f"如果可以根据通用知识回答，请明确说明这是基于通用知识而非知识库内容。"
+            )
 
         if sections:
             ref_text = "\n\n".join(sections)

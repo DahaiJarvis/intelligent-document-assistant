@@ -8,12 +8,32 @@ from app.services.permission_service import PermissionService
 from app.services.audit_service import AuditService
 from app.extensions import limiter
 
-kb_bp = Blueprint("knowledge_base", __name__, url_prefix="/api/knowledge-bases")
+kb_bp = Blueprint("knowledge_base", __name__, url_prefix="/api/v1/knowledge-bases")
 
 
 @kb_bp.route("", methods=["GET"])
 @login_required
 def list_knowledge_bases():
+    """获取知识库列表
+    ---
+    tags:
+      - 知识库
+    security:
+      - BearerAuth: []
+      - CookieAuth: []
+    parameters:
+      - name: page
+        in: query
+        type: integer
+        default: 1
+      - name: per_page
+        in: query
+        type: integer
+        default: 20
+    responses:
+      200:
+        description: 知识库列表
+    """
     user = request.current_user
     page = request.args.get("page", 1, type=int)
     per_page = request.args.get("per_page", 20, type=int)
@@ -31,6 +51,56 @@ def list_knowledge_bases():
 @kb_bp.route("", methods=["POST"])
 @login_required
 def create_knowledge_base():
+    """创建知识库
+    ---
+    tags:
+      - 知识库
+    security:
+      - BearerAuth: []
+      - CookieAuth: []
+    parameters:
+      - in: body
+        name: body
+        required: true
+        schema:
+          type: object
+          required:
+            - name
+          properties:
+            name:
+              type: string
+              description: 知识库名称
+              example: 技术文档库
+            description:
+              type: string
+              description: 描述
+            chunk_strategy:
+              type: string
+              description: 分块策略
+              enum: [by_semantic, by_fixed, by_heading]
+              default: by_semantic
+            chunk_size:
+              type: integer
+              description: 分块大小
+              default: 512
+            chunk_overlap:
+              type: integer
+              description: 分块重叠
+              default: 50
+            access_level:
+              type: string
+              description: 访问级别
+              enum: [personal, department, public]
+              default: personal
+            department_id:
+              type: string
+              description: 部门ID（access_level为department时必填）
+    responses:
+      200:
+        description: 创建成功
+      400:
+        description: 参数错误
+    """
     data = request.get_json()
     if not data or not data.get("name"):
         return jsonify({"code": 400, "message": "知识库名称不能为空"}), 400

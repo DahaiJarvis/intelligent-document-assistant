@@ -1,0 +1,18 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "ida.fullname" . }}-config
+  labels:
+    {{- include "ida.labels" . | nindent 4 }}
+data:
+  FLASK_ENV: {{ .Values.config.flaskEnv | quote }}
+  LOG_LEVEL: {{ .Values.config.logLevel | quote }}
+  EMBEDDING_DIMENSION: {{ .Values.config.embeddingDimension | quote }}
+  DASHSCOPE_EMBEDDING_MODEL: {{ .Values.config.dashscopeEmbeddingModel | quote }}
+  DASHSCOPE_MODEL_NAME: {{ .Values.config.dashscopeModelName | quote }}
+  DATABASE_URL: "postgresql://{{ .Values.postgresql.auth.username }}:$(DB_PASSWORD)@{{ include "ida.fullname" . }}-postgresql:5432/{{ .Values.postgresql.auth.database }}"
+  REDIS_HOST: "{{ include "ida.fullname" . }}-redis-master"
+  REDIS_PORT: "6379"
+  VECTOR_STORE_TYPE: "milvus"
+  MILVUS_HOST: "{{ include "ida.fullname" . }}-milvus"
+  MILVUS_PORT: "19530"

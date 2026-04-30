@@ -238,17 +238,21 @@ class DocumentProcessor(SingletonService):
         else:
             chunks = chunk_fn(text, chunk_size, chunk_overlap)
 
+        enriched_metadata = self._enrich_chunk_metadata(text, metadata)
+
         result = []
         for i, chunk_data in enumerate(chunks):
             if isinstance(chunk_data, dict):
                 chunk_content = chunk_data["content"]
-                chunk_meta = dict(metadata) if metadata else {}
+                chunk_meta = dict(enriched_metadata)
                 chunk_meta["chunk_index"] = i
                 chunk_meta["chunk_strategy"] = strategy
                 chunk_meta["content_hash"] = generate_hash(chunk_content)
                 for key in ("level", "chapter_title", "paragraph_index", "parent_chunk_index"):
                     if key in chunk_data:
                         chunk_meta[key] = chunk_data[key]
+                if "chapter_title" not in chunk_meta and "chapter_title" in chunk_data:
+                    chunk_meta["chapter_title"] = chunk_data["chapter_title"]
 
                 result.append({
                     "content": chunk_content,
@@ -258,7 +262,7 @@ class DocumentProcessor(SingletonService):
                 })
             else:
                 chunk_content = chunk_data
-                chunk_meta = dict(metadata) if metadata else {}
+                chunk_meta = dict(enriched_metadata)
                 chunk_meta["chunk_index"] = i
                 chunk_meta["chunk_strategy"] = strategy
                 chunk_meta["content_hash"] = generate_hash(chunk_content)
@@ -271,6 +275,119 @@ class DocumentProcessor(SingletonService):
                 })
 
         return result
+
+    def _enrich_chunk_metadata(
+        self,
+        text: str,
+        base_metadata: Optional[Dict] = None,
+    ) -> Dict[str, Any]:
+        """
+        为分块注入结构化元数据
+
+        增强字段：
+        - chapter_title: 所属章节标题（从文本结构推断）
+        - document_type: 文档类型标签
+        - key_entities: 关键实体列表（基于规则提取）
+        - timestamp: 处理时间戳
+        """
+        from datetime import datetime, timezone
+
+        metadata = dict(base_metadata) if base_metadata else {}
+
+        metadata["timestamp"] = datetime.now(timezone.utc).isoformat()
+
+        if "document_type" not in metadata:
+            metadata["document_type"] = self._infer_document_type(text)
+
+        if "chapter_title" not in metadata:
+            chapter = self._extract_chapter_title(text)
+            if chapter:
+                metadata["chapter_title"] = chapter
+
+        if "key_entities" not in metadata:
+            entities = self._extract_key_entities(text)
+            if entities:
+                metadata["key_entities"] = ",".join(entities[:10])
+
+        return metadata
+
+    @staticmethod
+    def _infer_document_type(text: str) -> str:
+        """推断文档类型标签"""
+        text_lower = text[:2000].lower()
+
+        type_indicators = {
+            "api_doc": ["api", "endpoint", "request", "response", "http", "rest"],
+            "tutorial": ["tutorial", "getting started", "quickstart", "how to", "guide"],
+            "reference": ["reference", "parameter", "return value", "description", "class "],
+            "specification": ["specification", "spec", "requirement", "shall", "must"],
+            "changelog": ["changelog", "release note", "version", "fixed", "added", "changed"],
+            "faq": ["faq", "frequently asked", "question", "answer"],
+            "research": ["abstract", "introduction", "conclusion", "references", "methodology"],
+        }
+
+        best_type = "general"
+        best_score = 0
+        for doc_type, keywords in type_indicators.items():
+            score = sum(1 for kw in keywords if kw in text_lower)
+            if score > best_score:
+                best_score = score
+                best_type = doc_type
+
+        return best_type
+
+    @staticmethod
+    def _extract_chapter_title(text: str) -> str:
+        """从文本开头提取章节标题"""
+        import re
+
+        lines = text.strip().split("\n")
+        for line in lines[:5]:
+            line = line.strip()
+            if not line:
+                continue
+
+            heading_match = re.match(r"^(#{1,6}\s+)(.+)$", line)
+            if heading_match:
+                return heading_match.group(2).strip()
+
+            chapter_match = re.match(r"^(第[一二三四五六七八九十百千\d]+[章节篇部].*)", line)
+            if chapter_match:
+                return chapter_match.group(1).strip()
+
+            numbered_match = re.match(r"^(\d+\.[\d.]*\s+.+)", line)
+            if numbered_match:
+                return numbered_match.group(1).strip()
+
+            if len(line) < 80 and not line.endswith(("。", ".", "，", ",", "；", ";")):
+                return line
+
+        return ""
+
+    @staticmethod
+    def _extract_key_entities(text: str) -> List[str]:
+        """基于规则提取关键实体"""
+        import re
+
+        entities = []
+
+        capitalized = re.findall(r"\b[A-Z][a-zA-Z]+(?:[A-Z][a-zA-Z]+)*\b", text)
+        seen = set()
+        for word in capitalized:
+            if word.lower() not in seen and len(word) > 2:
+                seen.add(word.lower())
+                entities.append(word)
+            if len(entities) >= 10:
+                break
+
+        chinese_entities = re.findall(r"[\u4e00-\u9fff]{2,6}(?:系统|平台|框架|模块|服务|组件|引擎|模型|算法|协议|接口)", text)
+        for entity in chinese_entities:
+            if entity not in entities:
+                entities.append(entity)
+            if len(entities) >= 10:
+                break
+
+        return entities
 
     def detect_changes(
         self, old_chunks: List[Dict], new_chunks: List[Dict]

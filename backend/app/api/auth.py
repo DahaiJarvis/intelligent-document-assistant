@@ -5,7 +5,7 @@ from app.security.auth import JWTManager, super_admin_required
 from app.security.csrf import CSRFProtector
 from app.extensions import limiter
 
-auth_bp = Blueprint("auth", __name__, url_prefix="/api/auth")
+auth_bp = Blueprint("auth", __name__, url_prefix="/api/v1/auth")
 
 
 def _set_token_cookies(response, access_token: str, refresh_token: str):
@@ -37,20 +37,72 @@ def _set_token_cookies(response, access_token: str, refresh_token: str):
         httponly=True,
         secure=secure_flag,
         samesite=samesite_value,
-        path="/api/auth/refresh",
+        path="/api/v1/auth/refresh",
         max_age=current_app.config.get("JWT_REFRESH_TOKEN_EXPIRES", 604800),
     )
 
 
 def _clear_token_cookies(response):
     response.delete_cookie("access_token", path="/api")
-    response.delete_cookie("refresh_token", path="/api/auth/refresh")
+    response.delete_cookie("refresh_token", path="/api/v1/auth/refresh")
     response.delete_cookie("csrf_token", path="/api")
 
 
 @auth_bp.route("/register", methods=["POST"])
 @super_admin_required
 def register():
+    """注册新用户
+    ---
+    tags:
+      - 认证
+    security:
+      - BearerAuth: []
+    parameters:
+      - in: body
+        name: body
+        required: true
+        schema:
+          type: object
+          required:
+            - username
+            - password
+          properties:
+            username:
+              type: string
+              description: 用户名
+              example: newuser
+            password:
+              type: string
+              description: 密码
+              example: password123
+            email:
+              type: string
+              description: 邮箱（可选）
+              example: user@example.com
+            role:
+              type: string
+              description: 角色，默认user
+              enum: [user, admin, super_admin]
+              example: user
+    responses:
+      200:
+        description: 注册成功
+        schema:
+          type: object
+          properties:
+            code:
+              type: integer
+              example: 200
+            message:
+              type: string
+              example: 用户创建成功
+            data:
+              type: object
+      400:
+        description: 参数错误
+      403:
+        description: 无权限（需要超级管理员）
+    """
     data = request.get_json()
     if not data or not data.get("username") or not data.get("password"):
         return jsonify({"code": 400, "message": "用户名和密码不能为空"}), 400
@@ -68,13 +120,49 @@ def register():
 @auth_bp.route("/login", methods=["POST"])
 @limiter.limit("5/minute")
 def login():
-    """
-    用户登录 - 返回用户信息并设置HttpOnly Cookie
-
-    安全设计：
-    - Access Token和Refresh Token通过HttpOnly Cookie下发
-    - CSRF Token通过非HttpOnly Cookie下发，前端读取后放入请求头
-    - 响应体中不再包含Token明文，仅返回用户信息
+    """用户登录
+    ---
+    tags:
+      - 认证
+    parameters:
+      - in: body
+        name: body
+        required: true
+        schema:
+          type: object
+          required:
+            - username
+            - password
+          properties:
+            username:
+              type: string
+              description: 用户名
+              example: admin
+            password:
+              type: string
+              description: 密码
+              example: admin123
+    responses:
+      200:
+        description: 登录成功，JWT令牌通过HttpOnly Cookie下发
+        schema:
+          type: object
+          properties:
+            code:
+              type: integer
+              example: 200
+            message:
+              type: string
+              example: 登录成功
+            data:
+              type: object
+              properties:
+                user:
+                  type: object
+                csrf_token:
+                  type: string
+      401:
+        description: 用户名或密码错误
     """
     data = request.get_json()
     if not data or not data.get("username") or not data.get("password"):
@@ -125,10 +213,40 @@ def login():
 
 @auth_bp.route("/refresh", methods=["POST"])
 def refresh():
-    """
-    刷新Access Token - 从HttpOnly Cookie中读取Refresh Token
-
-    优先从Cookie中读取Refresh Token，兼容旧的请求体方式。
+    """刷新Access Token
+    ---
+    tags:
+      - 认证
+    parameters:
+      - in: body
+        name: body
+        required: false
+        schema:
+          type: object
+          properties:
+            refresh_token:
+              type: string
+              description: Refresh Token（优先从Cookie读取，此字段为兼容旧版）
+    responses:
+      200:
+        description: 刷新成功，新Access Token通过Cookie下发
+        schema:
+          type: object
+          properties:
+            code:
+              type: integer
+              example: 200
+            data:
+              type: object
+              properties:
+                access_token:
+                  type: string
+                csrf_token:
+                  type: string
+      400:
+        description: Refresh Token不能为空
+      401:
+        description: Token无效或已过期
     """
     refresh_token = request.cookies.get("refresh_token")
 
@@ -186,7 +304,23 @@ def refresh():
 
 @auth_bp.route("/logout", methods=["POST"])
 def logout():
-    """用户登出 - 清除所有Token Cookie"""
+    """用户登出
+    ---
+    tags:
+      - 认证
+    responses:
+      200:
+        description: 登出成功，清除所有Token Cookie
+        schema:
+          type: object
+          properties:
+            code:
+              type: integer
+              example: 200
+            message:
+              type: string
+              example: 登出成功
+    """
     response = jsonify({"code": 200, "message": "登出成功"})
     _clear_token_cookies(response)
     return response
@@ -194,6 +328,29 @@ def logout():
 
 @auth_bp.route("/me", methods=["GET"])
 def get_current_user():
+    """获取当前登录用户信息
+    ---
+    tags:
+      - 认证
+    security:
+      - BearerAuth: []
+      - CookieAuth: []
+    responses:
+      200:
+        description: 成功获取用户信息
+        schema:
+          type: object
+          properties:
+            code:
+              type: integer
+              example: 200
+            data:
+              type: object
+      401:
+        description: 未登录或登录已过期
+      404:
+        description: 用户不存在
+    """
     user = JWTManager.get_current_user()
     if user is None:
         return jsonify({"code": 401, "message": "未登录或登录已过期"}), 401

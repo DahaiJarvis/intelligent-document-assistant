@@ -1,6 +1,9 @@
 import json
 import os
+import atexit
+import shutil
 import tempfile
+import time
 import uuid
 from flask import Blueprint, request, jsonify, Response, stream_with_context
 
@@ -13,7 +16,45 @@ from app.utils.logger import logger
 
 ALLOWED_PARSE_EXTENSIONS = {"pdf", "docx", "doc", "txt", "md", "csv", "xlsx", "xls"}
 
-qa_bp = Blueprint("qa", __name__, url_prefix="/api/qa")
+qa_bp = Blueprint("qa", __name__, url_prefix="/api/v1/qa")
+
+_active_temp_dirs: set = set()
+_atexit_registered = False
+
+
+def _cleanup_temp_dirs():
+    """atexit回调：进程退出时清理所有活跃的临时目录"""
+    for tmp_dir in list(_active_temp_dirs):
+        try:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        except Exception:
+            pass
+    _active_temp_dirs.clear()
+
+
+def _register_atexit():
+    """注册atexit清理回调（仅注册一次）"""
+    global _atexit_registered
+    if not _atexit_registered:
+        atexit.register(_cleanup_temp_dirs)
+        _atexit_registered = True
+
+
+def _create_tracked_temp_dir() -> str:
+    """创建受追踪的临时目录，确保异常退出时也能被清理"""
+    _register_atexit()
+    tmp_dir = tempfile.mkdtemp()
+    _active_temp_dirs.add(tmp_dir)
+    return tmp_dir
+
+
+def _remove_tracked_temp_dir(tmp_dir: str):
+    """清理并移除受追踪的临时目录"""
+    try:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    except Exception:
+        pass
+    _active_temp_dirs.discard(tmp_dir)
 
 
 @qa_bp.route("/parse-files", methods=["POST"])
@@ -35,7 +76,7 @@ def parse_files():
             results.append({"filename": f.filename, "success": False, "error": f"不支持的文件类型: {ext}"})
             continue
 
-        tmp_dir = tempfile.mkdtemp()
+        tmp_dir = _create_tracked_temp_dir()
         tmp_path = os.path.join(tmp_dir, f"{uuid.uuid4().hex}.{ext}")
         try:
             f.save(tmp_path)
@@ -58,11 +99,7 @@ def parse_files():
             logger.error("Failed to parse file %s: %s", f.filename, str(e))
             results.append({"filename": f.filename, "success": False, "error": str(e)})
         finally:
-            try:
-                import shutil
-                shutil.rmtree(tmp_dir, ignore_errors=True)
-            except OSError:
-                pass
+            _remove_tracked_temp_dir(tmp_dir)
 
     return jsonify({"code": 200, "data": results})
 
@@ -71,15 +108,67 @@ def parse_files():
 @login_required
 @limiter.limit("30/minute")
 def ask():
-    """
-    智能问答接口 - 接收用户问题并返回回答
-
-    请求体：
-    {
-        "query": "用户问题",
-        "knowledge_base_id": "知识库ID（可选）",
-        "session_id": "会话ID（可选）"
-    }
+    """智能问答
+    ---
+    tags:
+      - 问答
+    security:
+      - BearerAuth: []
+      - CookieAuth: []
+    parameters:
+      - in: body
+        name: body
+        required: true
+        schema:
+          type: object
+          required:
+            - query
+          properties:
+            query:
+              type: string
+              description: 用户问题
+              example: 什么是机器学习？
+            knowledge_base_id:
+              type: string
+              description: 知识库ID（可选）
+            session_id:
+              type: string
+              description: 会话ID（可选，不传则创建新会话）
+            has_files:
+              type: boolean
+              description: 是否包含文件上下文
+              example: false
+            file_contexts:
+              type: array
+              description: 文件上下文列表
+              items:
+                type: object
+    responses:
+      200:
+        description: 问答结果
+        schema:
+          type: object
+          properties:
+            code:
+              type: integer
+              example: 200
+            data:
+              type: object
+              properties:
+                answer:
+                  type: string
+                sources:
+                  type: array
+                  items:
+                    type: object
+                session_id:
+                  type: string
+                message_id:
+                  type: string
+                trace_id:
+                  type: string
+      400:
+        description: 问题不能为空
     """
     data = request.get_json()
     if not data or not data.get("query"):
@@ -104,16 +193,35 @@ def ask():
 @login_required
 @limiter.limit("30/minute")
 def ask_stream():
-    """
-    流式问答接口 - 通过SSE协议实时推送生成内容
-
-    请求体同 /ask 接口，响应为SSE事件流。
-    事件类型：
-    - route: 路由决策信息
-    - sources: 检索到的来源
-    - content: 生成内容片段
-    - thought/plan/act/observe: Agent推理过程
-    - done: 生成完成
+    """流式问答（SSE）
+    ---
+    tags:
+      - 问答
+    security:
+      - BearerAuth: []
+      - CookieAuth: []
+    parameters:
+      - in: body
+        name: body
+        required: true
+        schema:
+          type: object
+          required:
+            - query
+          properties:
+            query:
+              type: string
+              description: 用户问题
+              example: 什么是深度学习？
+            knowledge_base_id:
+              type: string
+              description: 知识库ID（可选）
+            session_id:
+              type: string
+              description: 会话ID（可选）
+    responses:
+      200:
+        description: SSE事件流，事件类型包括route/sources/content/thought/plan/act/observe/done
     """
     data = request.get_json()
     if not data or not data.get("query"):
@@ -148,6 +256,28 @@ def ask_stream():
 @qa_bp.route("/sessions", methods=["GET"])
 @login_required
 def list_sessions():
+    """获取用户会话列表
+    ---
+    tags:
+      - 问答
+    security:
+      - BearerAuth: []
+      - CookieAuth: []
+    parameters:
+      - name: page
+        in: query
+        type: integer
+        default: 1
+        description: 页码
+      - name: per_page
+        in: query
+        type: integer
+        default: 20
+        description: 每页数量
+    responses:
+      200:
+        description: 会话列表
+    """
     user = request.current_user
     page = request.args.get("page", 1, type=int)
     per_page = request.args.get("per_page", 20, type=int)
@@ -233,3 +363,100 @@ def analyze_image():
         return jsonify({"code": 200, "data": result["result"]})
     else:
         return jsonify({"code": 500, "message": result["result"]}), 500
+
+
+@qa_bp.route("/feedback", methods=["POST"])
+@login_required
+def submit_feedback():
+    """提交用户反馈
+    ---
+    tags:
+      - 问答
+    security:
+      - BearerAuth: []
+      - CookieAuth: []
+    parameters:
+      - in: body
+        name: body
+        required: true
+        schema:
+          type: object
+          required:
+            - message_id
+            - feedback
+          properties:
+            message_id:
+              type: string
+              description: 消息ID
+            feedback:
+              type: string
+              description: 反馈类型
+              enum: [positive, negative]
+    responses:
+      200:
+        description: 反馈已提交
+      400:
+        description: 参数错误
+      404:
+        description: 消息不存在
+    """
+    data = request.get_json()
+    if not data or not data.get("message_id") or not data.get("feedback"):
+        return jsonify({"code": 400, "message": "message_id和feedback不能为空"}), 400
+
+    message_id = data["message_id"]
+    feedback = data["feedback"]
+
+    if feedback not in ("positive", "negative"):
+        return jsonify({"code": 400, "message": "feedback必须为positive或negative"}), 400
+
+    from app.models.chat import ChatMessage
+    from app.extensions import db
+
+    message = ChatMessage.query.get(message_id)
+    if message is None:
+        return jsonify({"code": 404, "message": "消息不存在"}), 404
+
+    message.feedback = feedback
+    db.session.commit()
+
+    try:
+        from app.core.adaptive_weight_learner import AdaptiveWeightLearner
+        learner = AdaptiveWeightLearner.get_instance()
+        learner.record_feedback(
+            message_id=message_id,
+            feedback=feedback,
+            retrieval_sources=message.retrieval_sources,
+        )
+    except Exception as e:
+        logger.warning("Adaptive weight update failed: %s", str(e))
+
+    return jsonify({"code": 200, "message": "反馈已提交"})
+
+
+@qa_bp.route("/adaptive-weights", methods=["GET"])
+@login_required
+@admin_required
+def get_adaptive_weights():
+    """获取自适应权重统计信息（管理员接口）"""
+    try:
+        from app.core.adaptive_weight_learner import AdaptiveWeightLearner
+        learner = AdaptiveWeightLearner.get_instance()
+        stats = learner.get_stats()
+        return jsonify({"code": 200, "data": stats})
+    except Exception as e:
+        return jsonify({"code": 500, "message": str(e)}), 500
+
+
+@qa_bp.route("/adaptive-weights/reset", methods=["POST"])
+@login_required
+@admin_required
+def reset_adaptive_weights():
+    """重置自适应权重为默认值（管理员接口）"""
+    try:
+        from app.core.adaptive_weight_learner import AdaptiveWeightLearner
+        learner = AdaptiveWeightLearner.get_instance()
+        learner.reset_weights()
+        return jsonify({"code": 200, "message": "权重已重置"})
+    except Exception as e:
+        return jsonify({"code": 500, "message": str(e)}), 500

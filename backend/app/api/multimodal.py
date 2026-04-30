@@ -15,7 +15,7 @@ from flask import Blueprint, jsonify, request
 from app.security.auth import login_required
 from app.utils.logger import logger
 
-multimodal_bp = Blueprint("multimodal", __name__, url_prefix="/api/multimodal")
+multimodal_bp = Blueprint("multimodal", __name__, url_prefix="/api/v1/multimodal")
 
 
 @multimodal_bp.route("/analyze-image", methods=["POST"])

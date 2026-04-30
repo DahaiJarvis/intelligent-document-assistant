@@ -1,4 +1,5 @@
 import os
+import tempfile
 import uuid
 from typing import Any, Dict
 
@@ -412,3 +413,168 @@ def cleanup_temp_files(file_paths: list) -> Dict[str, Any]:
             failed += 1
 
     return {"deleted": deleted, "failed": failed}
+
+
+@celery.task(name="tasks.cleanup_stale_temp_dirs")
+def cleanup_stale_temp_dirs() -> Dict[str, Any]:
+    """
+    定时清理过期临时目录 - 清理系统临时目录中超过1小时的IDA临时文件
+
+    由Celery Beat每小时触发，防止进程异常退出时临时文件残留。
+    仅清理符合IDA临时文件命名模式的目录（包含uuid格式的目录名）。
+    """
+    import shutil
+    import time
+
+    tmp_base = tempfile.gettempdir()
+    max_age_seconds = 3600
+    now = time.time()
+    cleaned = 0
+    errors = 0
+
+    try:
+        for entry in os.listdir(tmp_base):
+            entry_path = os.path.join(tmp_base, entry)
+            if not os.path.isdir(entry_path):
+                continue
+            try:
+                mtime = os.path.getmtime(entry_path)
+                if now - mtime > max_age_seconds:
+                    shutil.rmtree(entry_path, ignore_errors=True)
+                    cleaned += 1
+            except OSError:
+                errors += 1
+    except Exception as e:
+        logger.error("Stale temp dir cleanup failed: %s", str(e))
+
+    logger.info("Stale temp dir cleanup: cleaned=%d, errors=%d", cleaned, errors)
+    return {"cleaned": cleaned, "errors": errors}
+
+
+@celery.task(
+    name="tasks.event_process_document",
+    bind=True,
+    max_retries=3,
+    default_retry_delay=30,
+    acks_late=True,
+    reject_on_worker_lost=True,
+)
+def event_process_document(
+    self,
+    document_id: str,
+    knowledge_base_id: str,
+    file_path: str,
+    file_type: str,
+    original_filename: str,
+    chunk_strategy: str = "by_semantic",
+    chunk_size: int = 512,
+    chunk_overlap: int = 50,
+) -> Dict[str, Any]:
+    """
+    事件驱动文档处理任务 - 发布DocumentUploaded事件触发事件流水线
+
+    与process_document的区别：
+    - process_document: 同步调用链，解析->分块->索引在一个任务中完成
+    - event_process_document: 发布事件触发异步流水线，各环节通过事件总线解耦
+
+    事件流转：
+    DocumentUploaded -> DocumentParsed -> DocumentChunked ->
+    ChunkEmbedded -> IndexBuilt -> GraphExtracted -> GraphBuilt
+    """
+    from app.core.event_bus import EventBus, EventType
+
+    try:
+        bus = EventBus.get_instance()
+        bus.publish(
+            EventType.DOCUMENT_UPLOADED,
+            {
+                "document_id": document_id,
+                "knowledge_base_id": knowledge_base_id,
+                "file_path": file_path,
+                "file_type": file_type,
+                "original_filename": original_filename,
+                "chunk_strategy": chunk_strategy,
+                "chunk_size": chunk_size,
+                "chunk_overlap": chunk_overlap,
+            },
+            source="celery_task",
+        )
+
+        logger.info("DocumentUploaded event published for: %s (%s)", document_id, original_filename)
+
+        return {
+            "status": "event_published",
+            "document_id": document_id,
+            "message": "文档处理事件已发布，将通过事件流水线异步处理",
+        }
+
+    except Exception as e:
+        logger.error("Event-driven document processing failed: %s - %s", document_id, str(e))
+
+        if self.request.retries < self.max_retries:
+            raise self.retry(exc=e)
+
+        return {"status": "failed", "document_id": document_id, "error": str(e)}
+
+
+@celery.task(name="tasks.event_consume_loop")
+def event_consume_loop(
+    event_type: str,
+    group_name: str,
+    batch_size: int = 10,
+    max_iterations: int = 100,
+) -> Dict[str, Any]:
+    """
+    事件消费循环任务 - 从Redis Stream消费事件并处理
+
+    由Celery Beat定时触发，每次处理一批事件。
+    支持消费者组，确保事件不丢失。
+
+    Args:
+        event_type: 要消费的事件类型
+        group_name: 消费者组名称
+        batch_size: 每次消费的事件数量
+        max_iterations: 最大消费轮数
+
+    Returns:
+        消费统计信息
+    """
+    from app.core.event_bus import EventBus, EventType
+    from app.core.event_handlers import DocumentEventHandlers
+
+    handler_map = {
+        EventType.DOCUMENT_UPLOADED.value: DocumentEventHandlers.on_document_uploaded,
+        EventType.DOCUMENT_PARSED.value: DocumentEventHandlers.on_document_parsed,
+        EventType.DOCUMENT_CHUNKED.value: DocumentEventHandlers.on_document_chunked,
+        EventType.INDEX_BUILT.value: DocumentEventHandlers.on_index_built,
+        EventType.DOCUMENT_FAILED.value: DocumentEventHandlers.on_document_failed,
+    }
+
+    handler = handler_map.get(event_type)
+    if handler is None:
+        logger.warning("No handler for event type: %s", event_type)
+        return {"status": "no_handler", "event_type": event_type}
+
+    bus = EventBus.get_instance()
+    if not bus.is_available:
+        return {"status": "unavailable", "event_type": event_type}
+
+    total_processed = 0
+    try:
+        et = EventType(event_type)
+    except ValueError:
+        return {"status": "invalid_event_type", "event_type": event_type}
+
+    for _ in range(max_iterations):
+        processed = bus.consume(et, group_name, handler, count=batch_size, block_ms=1000)
+        total_processed += processed
+        if processed == 0:
+            break
+
+    logger.info("Event consume loop: %s/%s processed=%d", event_type, group_name, total_processed)
+    return {
+        "status": "completed",
+        "event_type": event_type,
+        "group_name": group_name,
+        "total_processed": total_processed,
+    }

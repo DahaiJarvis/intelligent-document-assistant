@@ -32,12 +32,18 @@ class QAService:
     5. 流式输出：支持SSE协议的流式问答
     """
 
-    def __init__(self):
-        self._llm = LLMClient.get_instance()
-        self._retriever = DeepFusionRetriever.get_instance()
-        self._defense_pipeline = InjectionDefensePipeline()
+    def __init__(
+        self,
+        llm: Optional[LLMClient] = None,
+        retriever: Optional[DeepFusionRetriever] = None,
+        defense_pipeline: Optional[InjectionDefensePipeline] = None,
+        smart_router: Optional[SmartRouter] = None,
+    ):
+        self._llm = llm or LLMClient.get_instance()
+        self._retriever = retriever or DeepFusionRetriever.get_instance()
+        self._defense_pipeline = defense_pipeline or InjectionDefensePipeline()
         self._tool_registry = self._init_tool_registry()
-        self._smart_router = SmartRouter(
+        self._smart_router = smart_router or SmartRouter(
             llm=self._llm,
             retriever=self._retriever,
             tool_registry=self._tool_registry,
@@ -209,6 +215,24 @@ class QAService:
         Returns:
             包含response、sources、route_type等信息的字典
         """
+        from app.core.tracing import Span
+
+        with Span("qa_service.ask", attributes={"user_id": user_id, "has_kb": knowledge_base_id is not None}):
+            return self._ask_impl(
+                query, user_id, knowledge_base_id, session_id,
+                has_files, file_contexts,
+            )
+
+    def _ask_impl(
+        self,
+        query: str,
+        user_id: str,
+        knowledge_base_id: Optional[str] = None,
+        session_id: Optional[str] = None,
+        has_files: bool = False,
+        file_contexts: Optional[List[Dict]] = None,
+    ) -> Dict[str, Any]:
+        """ask的实际实现"""
         injection_detected, injection_reason = PromptInjectionDetector.detect(query)
         if injection_detected:
             logger.warning("Prompt injection blocked: %s", injection_reason)
@@ -259,6 +283,10 @@ class QAService:
         )
 
         sources_json = json.dumps(result.get("sources", []), ensure_ascii=False)
+        retrieval_source_types = list(set(
+            s.get("source", "unknown") for s in result.get("sources", []) if isinstance(s, dict)
+        ))
+        retrieval_sources_json = json.dumps(retrieval_source_types, ensure_ascii=False)
         assistant_message = ChatMessage(
             session_id=session_id,
             role="assistant",
@@ -266,6 +294,7 @@ class QAService:
             sources=sources_json,
             token_count=result.get("token_count", 0),
             route_type=result.get("route_type", "rag"),
+            retrieval_sources=retrieval_sources_json,
         )
         db.session.add(assistant_message)
 
@@ -294,6 +323,7 @@ class QAService:
             "route_type": result.get("route_type", "rag"),
             "session_id": session_id,
             "token_count": result.get("token_count", 0),
+            "trace_id": result.get("trace_id", ""),
         }
 
     def ask_stream(
@@ -376,12 +406,17 @@ class QAService:
             logger.info("Stream output filtered: %s", filter_stats)
 
         sources_json = json.dumps(sources, ensure_ascii=False)
+        retrieval_source_types = list(set(
+            s.get("source", "unknown") for s in sources if isinstance(s, dict)
+        ))
+        retrieval_sources_json = json.dumps(retrieval_source_types, ensure_ascii=False)
         assistant_message = ChatMessage(
             session_id=session_id,
             role="assistant",
             content=filtered_full_response,
             sources=sources_json,
             route_type=route_type,
+            retrieval_sources=retrieval_sources_json,
         )
         db.session.add(assistant_message)
 

@@ -423,3 +423,211 @@ class QueryRewriter(SingletonService):
             parts = new_parts
 
         return [p.strip() for p in parts if len(p.strip()) > 2][:3]
+
+    def corrective_expand(self, query: str) -> List[str]:
+        """
+        纠正性查询扩展 - 用于Self-RAG纠正策略
+
+        当检索结果相关性不足时，生成不同角度的替代查询，
+        扩大检索覆盖面以找到更相关的文档。
+
+        与普通expand_query的区别：
+        1. 更激进的扩展策略：生成更多替代查询
+        2. 侧重于查询意图的不同理解方式
+        3. 包含关键词提取和重组
+
+        Args:
+            query: 原始查询
+
+        Returns:
+            替代查询列表（2-3个）
+        """
+        expanded = []
+
+        if self._llm is not None:
+            llm_expanded = self._llm_corrective_expand(query)
+            if llm_expanded:
+                expanded.extend(llm_expanded)
+
+        rule_expanded = self._rule_corrective_expand(query)
+        expanded.extend(rule_expanded)
+
+        seen = set()
+        unique = []
+        for q in expanded:
+            if q not in seen and q != query:
+                seen.add(q)
+                unique.append(q)
+
+        return unique[:3]
+
+    def _llm_corrective_expand(self, query: str) -> List[str]:
+        """使用LLM生成纠正性扩展查询"""
+        if self._llm is None:
+            return []
+
+        prompt = (
+            "当前检索结果与用户查询的相关性不足，请从不同角度重新表述查询，"
+            "帮助检索到更相关的文档。\n\n"
+            "要求：\n"
+            "1. 生成2-3个不同角度的查询\n"
+            "2. 可以换用同义词、更具体或更宽泛的表述\n"
+            "3. 可以提取关键词重新组合\n"
+            "4. 每行一个查询，不要编号\n\n"
+            f"原始查询：{query}"
+        )
+
+        try:
+            result = self._llm.chat(
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.6,
+                max_tokens=200,
+            )
+            content = result.get("content", "").strip()
+            if content:
+                queries = [q.strip() for q in content.split("\n") if q.strip()]
+                return queries
+        except Exception as e:
+            logger.error("LLM corrective expansion failed: %s", str(e))
+
+        return []
+
+    @staticmethod
+    def _rule_corrective_expand(query: str) -> List[str]:
+        """
+        规则纠正性扩展 - 基于关键词提取和同义词替换
+
+        当LLM不可用时作为降级方案
+        """
+        expanded = []
+
+        keywords = re.findall(r"[\u4e00-\u9fff]{2,6}|[A-Za-z]{2,20}", query)
+        if len(keywords) >= 2:
+            reordered = " ".join(reversed(keywords))
+            expanded.append(reordered)
+
+        synonym_map = {
+            "如何": ["怎么", "怎样", "什么方法"],
+            "什么是": ["介绍一下", "解释一下", "说明"],
+            "原理": ["机制", "原理", "工作机制", "实现方式"],
+            "方法": ["方式", "途径", "方案", "步骤"],
+            "区别": ["差异", "不同", "对比", "区分"],
+            "原因": ["为什么", "起因", "因素"],
+            "作用": ["功能", "用途", "效果"],
+            "特点": ["特征", "特性", "优势"],
+        }
+
+        for word, syns in synonym_map.items():
+            if word in query:
+                for syn in syns[:1]:
+                    new_query = query.replace(word, syn)
+                    if new_query != query:
+                        expanded.append(new_query)
+                break
+
+        if len(query) > 8:
+            core = query[:len(query) // 2]
+            expanded.append(core)
+
+        return expanded[:3]
+
+    def expand_query(self, query: str, num_expansions: int = 3, include_pseudo_doc: bool = True) -> Dict[str, Any]:
+        """
+        公开的查询扩展接口 - 生成同义查询和伪文档
+
+        用于DeepFusionRetriever的多查询并行检索，提升短查询和模糊查询的召回率。
+
+        工作流程：
+        1. 使用LLM生成同义查询（2-3个不同角度的表达）
+        2. 可选生成伪文档（Pseudo-document）：LLM根据查询生成假设性回答，
+           用假设性回答的向量进行检索，因为假设性回答与真实文档在向量空间中更接近
+        3. 并行检索所有扩展查询，合并去重后返回
+
+        Args:
+            query: 原始查询
+            num_expansions: 生成的同义查询数量，默认3
+            include_pseudo_doc: 是否生成伪文档，默认True
+
+        Returns:
+            {
+                "original_query": str,
+                "expanded_queries": List[str],
+                "pseudo_document": Optional[str],
+                "all_queries": List[str]  # 原始查询 + 扩展查询
+            }
+        """
+        result = {
+            "original_query": query,
+            "expanded_queries": [],
+            "pseudo_document": None,
+            "all_queries": [query],
+        }
+
+        expanded = self._expand_query(query)
+        if expanded:
+            result["expanded_queries"] = expanded[:num_expansions]
+            result["all_queries"] = [query] + result["expanded_queries"]
+
+        if include_pseudo_doc:
+            pseudo_doc = self._generate_pseudo_document(query)
+            if pseudo_doc:
+                result["pseudo_document"] = pseudo_doc
+
+        return result
+
+    def _generate_pseudo_document(self, query: str) -> Optional[str]:
+        """
+        生成伪文档（Pseudo-document）
+
+        让LLM根据查询生成假设性回答，用假设性回答的向量代替查询向量进行检索。
+        原理：假设性回答与真实文档在向量空间中更接近，能显著提升短查询和模糊查询的召回率。
+
+        与HyDE的区别：
+        - HyDE侧重于生成完整的假设性文档
+        - 伪文档更精简，聚焦于查询相关的关键信息
+
+        Args:
+            query: 原始查询
+
+        Returns:
+            伪文档文本，失败时返回None
+        """
+        if self._llm is None:
+            return self._rule_pseudo_document(query)
+
+        prompt = (
+            "请根据以下问题，生成一段简短的假设性回答（50-100字）。\n"
+            "要求：\n"
+            "1. 回答应包含可能出现在真实文档中的关键词和专业术语\n"
+            "2. 不需要确保事实正确，重点是覆盖相关术语和概念\n"
+            "3. 直接输出回答内容，不要加前缀说明\n\n"
+            f"问题：{query}"
+        )
+
+        try:
+            result = self._llm.chat(
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.3,
+                max_tokens=200,
+            )
+            content = result.get("content", "").strip()
+            if content and len(content) > 10:
+                logger.debug("Pseudo-document generated for query: %s -> %s", query[:30], content[:50])
+                return content
+        except Exception as e:
+            logger.error("Pseudo-document generation failed: %s", str(e))
+
+        return self._rule_pseudo_document(query)
+
+    @staticmethod
+    def _rule_pseudo_document(query: str) -> Optional[str]:
+        """
+        规则伪文档生成 - 当LLM不可用时的降级方案
+
+        通过提取查询关键词并组合成简短描述
+        """
+        keywords = re.findall(r"[\u4e00-\u9fff]{2,6}|[A-Za-z]{2,20}|\d+", query)
+        if len(keywords) >= 2:
+            pseudo = "关于" + "、".join(keywords[:5]) + "的相关内容介绍和说明。"
+            return pseudo
+        return None

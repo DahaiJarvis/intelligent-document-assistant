@@ -2,29 +2,87 @@ import time
 from flask import request, g
 from app.utils.logger import logger
 
+
+class TracingMiddleware:
+    """
+    链路追踪中间件 - 为每个请求注入trace_id
+
+    从请求头读取或自动生成trace_id，存入context_var，
+    在响应头中返回trace_id，便于前端关联日志。
+    """
+
+    def __init__(self, app):
+        self.app = app
+        app.before_request(self._before_request)
+        app.after_request(self._after_request)
+
+    def _before_request(self):
+        from app.core.tracing import set_trace_id, generate_trace_id
+
+        incoming_trace = request.headers.get("X-Trace-ID", "")
+        trace_id = incoming_trace if incoming_trace else generate_trace_id()
+        set_trace_id(trace_id)
+        g.trace_id = trace_id
+
+    def _after_request(self, response):
+        from app.core.tracing import get_trace_info
+
+        trace_info = get_trace_info()
+        for key, value in trace_info.items():
+            response.headers.setdefault(key, value)
+
+        return response
+
 AUDIT_ACTIONS = {
     "POST": {
         "/api/auth/login": ("login", "auth"),
         "/api/auth/register": ("register", "user"),
         "/api/auth/refresh": ("token_refresh", "auth"),
+        "/api/auth/logout": ("logout", "auth"),
         "/api/knowledge-bases": ("create", "knowledge_base"),
+        "/api/knowledge-bases/documents": ("upload", "document"),
+        "/api/knowledge-bases/documents/batch": ("batch_upload", "document"),
+        "/api/knowledge-bases/documents/batch-delete": ("batch_delete", "document"),
+        "/api/knowledge-bases/rebuild-index": ("rebuild_index", "knowledge_base"),
+        "/api/knowledge-bases/permissions": ("grant_permission", "kb_permission"),
+        "/api/knowledge-bases/cache/invalidate": ("cache_invalidate", "knowledge_base"),
+        "/api/knowledge-bases/advanced-parse": ("advanced_parse", "document"),
+        "/api/knowledge-bases/reprocess": ("reprocess", "document"),
         "/api/qa/ask": ("ask", "qa"),
         "/api/qa/ask/stream": ("ask_stream", "qa"),
         "/api/qa/sessions": ("create", "session"),
+        "/api/qa/parse-files": ("parse_files", "document"),
+        "/api/qa/analyze-image": ("analyze_image", "multimodal"),
+        "/api/graph/build": ("build_graph", "knowledge_graph"),
+        "/api/graph/configure": ("configure_graph", "knowledge_graph"),
+        "/api/graph/communities/detect": ("detect_communities", "knowledge_graph"),
+        "/api/workflow": ("create", "workflow"),
+        "/api/workflow/execute": ("execute", "workflow"),
+        "/api/users/change-password": ("change_password", "user"),
+        "/api/users/reset-password": ("reset_password", "user"),
+        "/api/users/toggle-active": ("toggle_active", "user"),
         "/api/admin/departments": ("create", "department"),
-        "/api/admin/departments": ("add_member", "department"),
+        "/api/admin/departments/members": ("add_member", "department"),
+        "/api/multimodal/analyze-image": ("analyze_image", "multimodal"),
+        "/api/multimodal/transcribe-audio": ("transcribe_audio", "multimodal"),
     },
     "PUT": {
         "/api/knowledge-bases": ("update", "knowledge_base"),
         "/api/users": ("update", "user"),
         "/api/admin/departments": ("update", "department"),
         "/api/admin/knowledge-bases": ("admin_update", "knowledge_base"),
+        "/api/workflow": ("update", "workflow"),
     },
     "DELETE": {
         "/api/knowledge-bases": ("delete", "knowledge_base"),
+        "/api/knowledge-bases/documents": ("delete", "document"),
+        "/api/knowledge-bases/permissions": ("revoke_permission", "kb_permission"),
         "/api/qa/sessions": ("delete", "session"),
+        "/api/graph": ("delete_graph", "knowledge_graph"),
         "/api/admin/departments": ("delete", "department"),
+        "/api/admin/departments/members": ("remove_member", "department"),
         "/api/admin/knowledge-bases": ("admin_delete", "knowledge_base"),
+        "/api/workflow": ("delete", "workflow"),
     },
 }
 
@@ -204,7 +262,7 @@ class SecurityHeadersMiddleware:
         if not self.app.config.get("FORCE_HTTPS", False):
             return None
 
-        if request.path.startswith("/api/monitoring/health"):
+        if request.path.startswith("/api/monitoring/health") or request.path.startswith("/api/v1/monitoring/health"):
             return None
 
         forwarded_proto = request.headers.get("X-Forwarded-Proto", "").lower()

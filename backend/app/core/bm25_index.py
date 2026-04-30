@@ -182,12 +182,35 @@ class BM25Index(SingletonService):
         index["N"] = N
 
     def delete_documents(self, knowledge_base_id: str, document_ids: List[str]) -> None:
+        """增量删除文档并重新计算IDF，避免全量重建"""
         index = self._indexes.get(knowledge_base_id)
         if index is None:
             return
         for doc_id in document_ids:
             index["corpus"].pop(doc_id, None)
             index["doc_lengths"].pop(doc_id, None)
+
+        if not index["corpus"]:
+            self.delete_index(knowledge_base_id)
+            return
+
+        df = defaultdict(int)
+        for doc_tokens in index["corpus"].values():
+            seen_terms = set(doc_tokens)
+            for term in seen_terms:
+                df[term] += 1
+
+        N = len(index["corpus"])
+        total_length = sum(index["doc_lengths"].values())
+        avgdl = total_length / N if N > 0 else 1
+
+        idf = {}
+        for term, freq in df.items():
+            idf[term] = math.log((N - freq + 0.5) / (freq + 0.5) + 1)
+
+        index["idf"] = idf
+        index["avgdl"] = avgdl
+        index["N"] = N
 
     def delete_index(self, knowledge_base_id: str) -> None:
         self._indexes.pop(knowledge_base_id, None)

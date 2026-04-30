@@ -1,0 +1,33 @@
+{{- if .Values.persistence.uploads.enabled -}}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "ida.fullname" . }}-uploads
+  labels:
+    {{- include "ida.labels" . | nindent 4 }}
+spec:
+  accessModes:
+    - ReadWriteOnce
+  {{- if .Values.persistence.uploads.storageClassName }}
+  storageClassName: {{ .Values.persistence.uploads.storageClassName }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.persistence.uploads.size }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "ida.fullname" . }}-knowledge-graphs
+  labels:
+    {{- include "ida.labels" . | nindent 4 }}
+spec:
+  accessModes:
+    - ReadWriteOnce
+  {{- if .Values.persistence.knowledgeGraphs.storageClassName }}
+  storageClassName: {{ .Values.persistence.knowledgeGraphs.storageClassName }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.persistence.knowledgeGraphs.size }}
+{{- end -}}

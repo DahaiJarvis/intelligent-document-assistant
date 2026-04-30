@@ -11,17 +11,17 @@ class TestSecurityHeaders:
         self.client = self.app.test_client()
 
     def test_basic_security_headers_present(self):
-        resp = self.client.get("/api/monitoring/health")
+        resp = self.client.get("/api/v1/monitoring/health")
         assert resp.headers.get("X-Content-Type-Options") == "nosniff"
         assert resp.headers.get("X-Frame-Options") == "DENY"
         assert resp.headers.get("Referrer-Policy") == "strict-origin-when-cross-origin"
 
     def test_xss_protection_disabled(self):
-        resp = self.client.get("/api/monitoring/health")
+        resp = self.client.get("/api/v1/monitoring/health")
         assert resp.headers.get("X-XSS-Protection") == "0"
 
     def test_csp_header_present(self):
-        resp = self.client.get("/api/monitoring/health")
+        resp = self.client.get("/api/v1/monitoring/health")
         csp = resp.headers.get("Content-Security-Policy", "")
         assert "default-src 'self'" in csp
         assert "frame-ancestors 'none'" in csp
@@ -29,11 +29,11 @@ class TestSecurityHeaders:
         assert "form-action 'self'" in csp
 
     def test_hsts_not_present_in_testing(self):
-        resp = self.client.get("/api/monitoring/health")
+        resp = self.client.get("/api/v1/monitoring/health")
         assert "Strict-Transport-Security" not in resp.headers
 
     def test_permissions_policy_header(self):
-        resp = self.client.get("/api/monitoring/health")
+        resp = self.client.get("/api/v1/monitoring/health")
         pp = resp.headers.get("Permissions-Policy", "")
         assert "geolocation=()" in pp
         assert "microphone=()" in pp
@@ -46,21 +46,21 @@ class TestHTTPSEnforcement:
     def test_no_redirect_in_testing_mode(self):
         app = create_app("testing")
         client = app.test_client()
-        resp = client.get("/api/monitoring/health")
+        resp = client.get("/api/v1/monitoring/health")
         assert resp.status_code == 200
 
     def test_https_redirect_in_production(self):
         app = create_app("testing")
         app.config["FORCE_HTTPS"] = True
         client = app.test_client()
-        resp = client.get("/api/monitoring/health")
+        resp = client.get("/api/v1/monitoring/health")
         assert resp.status_code == 200
 
     def test_http_redirect_to_https_in_production(self):
         app = create_app("testing")
         app.config["FORCE_HTTPS"] = True
         client = app.test_client()
-        resp = client.get("/api/auth/me", follow_redirects=False)
+        resp = client.get("/api/v1/auth/me", follow_redirects=False)
         assert resp.status_code == 301
         location = resp.headers.get("Location", "")
         assert location.startswith("https://")
@@ -69,14 +69,14 @@ class TestHTTPSEnforcement:
         app = create_app("testing")
         app.config["FORCE_HTTPS"] = True
         client = app.test_client()
-        resp = client.get("/api/monitoring/health")
+        resp = client.get("/api/v1/monitoring/health")
         assert resp.status_code == 200
 
     def test_hsts_present_on_https_in_production(self):
         app = create_app("testing")
         app.config["FORCE_HTTPS"] = True
         with app.test_request_context(
-            "/api/monitoring/health",
+            "/api/v1/monitoring/health",
             base_url="https://localhost",
         ):
             from app.middleware.middleware import SecurityHeadersMiddleware
@@ -95,7 +95,7 @@ class TestHTTPSEnforcement:
         app.config["FORCE_HTTPS"] = True
         client = app.test_client()
         resp = client.get(
-            "/api/monitoring/health",
+            "/api/v1/monitoring/health",
             headers={"X-Forwarded-Proto": "https"},
         )
         hsts = resp.headers.get("Strict-Transport-Security", "")

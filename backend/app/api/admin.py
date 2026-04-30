@@ -4,7 +4,7 @@ from app.security.auth import login_required, admin_required, super_admin_requir
 from app.services.permission_service import DepartmentService, PermissionService
 from app.services.audit_service import AuditService
 
-admin_bp = Blueprint("admin", __name__, url_prefix="/api/admin")
+admin_bp = Blueprint("admin", __name__, url_prefix="/api/v1/admin")
 
 
 @admin_bp.route("/departments", methods=["GET"])

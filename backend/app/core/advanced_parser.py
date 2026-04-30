@@ -883,9 +883,10 @@ class UnstructuredParser(DocumentParserInterface):
 
 class BuiltInParser(DocumentParserInterface):
     """
-    内置基础解析器 - 使用已有的DocumentProcessor
+    内置基础解析器 - 直接使用PyMuPDF/python-docx/openpyxl等库解析文档
 
     作为MinerU和Unstructured.io都不可用时的回退方案。
+    不依赖DocumentProcessor，避免循环依赖风险。
     """
 
     def is_available(self) -> bool:
@@ -895,22 +896,113 @@ class BuiltInParser(DocumentParserInterface):
         return ["pdf", "docx", "doc", "xlsx", "xls", "md", "txt", "csv"]
 
     def parse(self, file_path: str, file_type: Optional[str] = None) -> Dict[str, Any]:
-        from app.core.document_processor import DocumentProcessor
+        if file_type is None:
+            _, ext = os.path.splitext(file_path)
+            file_type = ext.lstrip(".").lower()
 
-        processor = DocumentProcessor.get_instance()
-        result = processor.parse_document(file_path, file_type)
+        parsers = {
+            "pdf": self._parse_pdf,
+            "docx": self._parse_docx,
+            "doc": self._parse_docx,
+            "xlsx": self._parse_xlsx,
+            "xls": self._parse_xlsx,
+            "md": self._parse_text,
+            "txt": self._parse_text,
+            "csv": self._parse_text,
+        }
+
+        parser = parsers.get(file_type, self._parse_text)
+        text = parser(file_path)
+
+        sections = []
+        if text.strip():
+            sections = [{"type": "text", "content": text, "page": 1}]
 
         return {
-            "text": result["text"],
+            "text": text,
             "metadata": {
-                **result["metadata"],
+                "file_path": file_path,
+                "file_type": file_type,
                 "parser": "builtin",
             },
-            "sections": [{"type": "text", "content": result["text"]}],
+            "sections": sections,
             "tables": [],
             "images": [],
             "equations": [],
         }
+
+    @staticmethod
+    def _parse_pdf(file_path: str) -> str:
+        """使用PyMuPDF解析PDF文档"""
+        try:
+            import fitz
+            doc = fitz.open(file_path)
+            text_parts = []
+            for page_num in range(len(doc)):
+                page = doc.load_page(page_num)
+                text_parts.append(page.get_text())
+            doc.close()
+            return "\n\n".join(text_parts)
+        except ImportError:
+            logger.warning("PyMuPDF not installed, PDF parsing unavailable")
+            return ""
+        except Exception as e:
+            logger.error("PDF parsing failed: %s", str(e))
+            return ""
+
+    @staticmethod
+    def _parse_docx(file_path: str) -> str:
+        """使用python-docx解析Word文档"""
+        try:
+            from docx import Document
+            doc = Document(file_path)
+            paragraphs = [para.text for para in doc.paragraphs if para.text.strip()]
+            return "\n\n".join(paragraphs)
+        except ImportError:
+            logger.warning("python-docx not installed, DOCX parsing unavailable")
+            return ""
+        except Exception as e:
+            logger.error("DOCX parsing failed: %s", str(e))
+            return ""
+
+    @staticmethod
+    def _parse_xlsx(file_path: str) -> str:
+        """使用openpyxl解析Excel文档"""
+        try:
+            from openpyxl import load_workbook
+            wb = load_workbook(file_path, read_only=True, data_only=True)
+            text_parts = []
+            for sheet_name in wb.sheetnames:
+                ws = wb[sheet_name]
+                text_parts.append(f"[Sheet: {sheet_name}]")
+                for row in ws.iter_rows(values_only=True):
+                    cells = [str(cell) if cell is not None else "" for cell in row]
+                    if any(cells):
+                        text_parts.append("\t".join(cells))
+            wb.close()
+            return "\n".join(text_parts)
+        except ImportError:
+            logger.warning("openpyxl not installed, XLSX parsing unavailable")
+            return ""
+        except Exception as e:
+            logger.error("XLSX parsing failed: %s", str(e))
+            return ""
+
+    @staticmethod
+    def _parse_text(file_path: str) -> str:
+        """解析纯文本文件（txt/md/csv）"""
+        try:
+            encodings = ["utf-8", "gbk", "gb2312", "latin-1"]
+            for encoding in encodings:
+                try:
+                    with open(file_path, "r", encoding=encoding) as f:
+                        return f.read()
+                except UnicodeDecodeError:
+                    continue
+            return ""
+        except Exception as e:
+            logger.error("Text file parsing failed: %s", str(e))
+            return ""
 
 
 class AdvancedDocumentParser:

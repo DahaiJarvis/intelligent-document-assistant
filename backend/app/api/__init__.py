@@ -1,4 +1,4 @@
-from flask import Blueprint
+from flask import Blueprint, redirect, url_for, request
 
 from app.api.qa import qa_bp
 from app.api.knowledge_base import kb_bp
@@ -11,13 +11,72 @@ from app.api.workflow import workflow_bp
 from app.api.multimodal import multimodal_bp
 
 
+API_VERSION = "v1"
+
+_BLUEPRINT_MAPPING = {
+    "qa": qa_bp,
+    "knowledge_base": kb_bp,
+    "user": user_bp,
+    "auth": auth_bp,
+    "monitoring": monitoring_bp,
+    "graph": graph_bp,
+    "admin": admin_bp,
+    "workflow": workflow_bp,
+    "multimodal": multimodal_bp,
+}
+
+_LEGACY_PREFIX_MAP = {
+    "qa": "/api/qa",
+    "knowledge_base": "/api/knowledge-bases",
+    "user": "/api/users",
+    "auth": "/api/auth",
+    "monitoring": "/api/monitoring",
+    "graph": "/api/graph",
+    "admin": "/api/admin",
+    "workflow": "/api/workflows",
+    "multimodal": "/api/multimodal",
+}
+
+
 def register_blueprints(app):
-    app.register_blueprint(qa_bp)
-    app.register_blueprint(kb_bp)
-    app.register_blueprint(user_bp)
-    app.register_blueprint(auth_bp)
-    app.register_blueprint(monitoring_bp)
-    app.register_blueprint(graph_bp)
-    app.register_blueprint(admin_bp)
-    app.register_blueprint(workflow_bp)
-    app.register_blueprint(multimodal_bp)
+    """注册所有API蓝图，带版本号前缀"""
+    for name, bp in _BLUEPRINT_MAPPING.items():
+        app.register_blueprint(bp)
+
+    _register_legacy_redirects(app)
+
+
+def _register_legacy_redirects(app):
+    """
+    注册旧版API路径的301重定向
+
+    将 /api/xxx 请求重定向到 /api/v1/xxx，
+    兼容旧客户端，同时引导迁移到版本化API。
+    """
+    legacy_bp = Blueprint("legacy_api", __name__)
+
+    for name, old_prefix in _LEGACY_PREFIX_MAP.items():
+        bp = _BLUEPRINT_MAPPING[name]
+        new_prefix = bp.url_prefix
+
+        _make_legacy_redirect(legacy_bp, old_prefix, new_prefix)
+
+    app.register_blueprint(legacy_bp)
+
+
+def _make_legacy_redirect(legacy_bp, old_prefix, new_prefix):
+    """为旧版API路径创建301重定向规则"""
+    rule_path = old_prefix.strip("/") + "/<path:subpath>"
+
+    def redirect_view(subpath):
+        return redirect(f"/{new_prefix.strip('/')}/{subpath}", code=301)
+
+    endpoint_name = f"legacy_{old_prefix.strip('/').replace('/', '_')}"
+    legacy_bp.add_url_rule(f"/{rule_path}", endpoint=endpoint_name, view_func=redirect_view)
+
+    root_endpoint = f"legacy_{old_prefix.strip('/').replace('/', '_')}_root"
+
+    def redirect_root():
+        return redirect(f"/{new_prefix.strip('/')}/", code=301)
+
+    legacy_bp.add_url_rule(f"/{old_prefix.strip('/')}/", endpoint=root_endpoint, view_func=redirect_root)

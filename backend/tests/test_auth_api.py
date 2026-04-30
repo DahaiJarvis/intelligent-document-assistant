@@ -35,7 +35,7 @@ class TestAuthAPI:
             _db.session.commit()
 
     def _login(self, client, username="admin", password="admin123"):
-        return client.post("/api/auth/login", json={
+        return client.post("/api/v1/auth/login", json={
             "username": username,
             "password": password,
         })
@@ -70,7 +70,7 @@ class TestAuthAPI:
 
     def test_login_wrong_password(self):
         client = self.app.test_client()
-        resp = client.post("/api/auth/login", json={
+        resp = client.post("/api/v1/auth/login", json={
             "username": "admin",
             "password": "wrongpassword",
         })
@@ -79,13 +79,13 @@ class TestAuthAPI:
 
     def test_login_missing_fields(self):
         client = self.app.test_client()
-        resp = client.post("/api/auth/login", json={})
+        resp = client.post("/api/v1/auth/login", json={})
         data = resp.get_json()
         assert data["code"] == 400
 
     def test_login_nonexistent_user(self):
         client = self.app.test_client()
-        resp = client.post("/api/auth/login", json={
+        resp = client.post("/api/v1/auth/login", json={
             "username": "nonexistent",
             "password": "password123",
         })
@@ -96,34 +96,34 @@ class TestAuthAPI:
         client = self.app.test_client()
         self._login(client)
         assert self._has_cookie(client, "refresh_token")
-        resp = client.post("/api/auth/refresh")
+        resp = client.post("/api/v1/auth/refresh")
         data = resp.get_json()
         assert data["code"] == 200
 
     def test_refresh_token_invalid(self):
         client = self.app.test_client()
-        client.set_cookie("refresh_token", "invalid_token", path="/api/auth/refresh")
-        resp = client.post("/api/auth/refresh")
+        client.set_cookie("refresh_token", "invalid_token", path="/api/v1/auth/refresh")
+        resp = client.post("/api/v1/auth/refresh")
         data = resp.get_json()
         assert data["code"] == 401
 
     def test_get_current_user_via_cookie(self):
         client = self.app.test_client()
         self._login(client)
-        resp = client.get("/api/auth/me")
+        resp = client.get("/api/v1/auth/me")
         data = resp.get_json()
         assert data["code"] == 200
         assert "data" in data
 
     def test_get_current_user_unauthenticated(self):
         client = self.app.test_client()
-        resp = client.get("/api/auth/me")
+        resp = client.get("/api/v1/auth/me")
         data = resp.get_json()
         assert data["code"] == 401
 
     def test_register_requires_super_admin(self):
         client = self.app.test_client()
-        resp = client.post("/api/auth/register", json={
+        resp = client.post("/api/v1/auth/register", json={
             "username": "newuser",
             "password": "NewUser1234",
         })
@@ -137,7 +137,7 @@ class TestAuthAPI:
         headers = {}
         if csrf_token:
             headers["X-CSRF-Token"] = csrf_token
-        resp = client.post("/api/auth/register", json={
+        resp = client.post("/api/v1/auth/register", json={
             "username": "newuser",
             "password": "NewUser1234",
             "email": "newuser@test.com",
@@ -150,7 +150,7 @@ class TestAuthAPI:
         client = self.app.test_client()
         self._login(client)
         assert self._has_cookie(client, "access_token")
-        resp = client.post("/api/auth/logout")
+        resp = client.post("/api/v1/auth/logout")
         assert resp.status_code == 200
         set_cookie_headers = resp.headers.getlist("Set-Cookie")
         cleared_names = set()

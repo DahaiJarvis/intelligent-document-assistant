@@ -150,7 +150,7 @@ class Config:
     LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO")
     LOG_DIR = os.environ.get("LOG_DIR", "data/logs")
 
-    EMBEDDING_DIMENSION = int(os.environ.get("EMBEDDING_DIMENSION", 1536))
+    EMBEDDING_DIMENSION = int(os.environ.get("EMBEDDING_DIMENSION", 1024))
     CHUNK_SIZE = int(os.environ.get("CHUNK_SIZE", 512))
     CHUNK_OVERLAP = int(os.environ.get("CHUNK_OVERLAP", 50))
     TOP_K = int(os.environ.get("TOP_K", 5))

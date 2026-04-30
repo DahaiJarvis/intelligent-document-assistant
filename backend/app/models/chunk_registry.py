@@ -30,6 +30,9 @@ class ChunkRegistry(db.Model):
     vector_id = db.Column(db.String(100), nullable=True)
     bm25_indexed = db.Column(db.Boolean, default=False)
     kg_indexed = db.Column(db.Boolean, default=False)
+    chapter_title = db.Column(db.String(500), nullable=True)
+    document_type = db.Column(db.String(50), nullable=True)
+    key_entities = db.Column(db.Text, nullable=True)
     created_at = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
     updated_at = db.Column(
         db.DateTime,
@@ -54,6 +57,9 @@ class ChunkRegistry(db.Model):
             "vector_id": self.vector_id,
             "bm25_indexed": self.bm25_indexed,
             "kg_indexed": self.kg_indexed,
+            "chapter_title": self.chapter_title,
+            "document_type": self.document_type,
+            "key_entities": self.key_entities,
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
         }

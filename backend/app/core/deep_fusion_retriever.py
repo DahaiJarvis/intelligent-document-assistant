@@ -1,4 +1,4 @@
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from app.services.base import SingletonService
 from app.utils.logger import logger
@@ -49,6 +49,13 @@ class DeepFusionRetriever(SingletonService):
         self._enable_rewrite = True
         self._enable_rerank = True
 
+        self._enable_self_rag = True
+        self._relevance_threshold = 0.5
+        self._max_correction_rounds = 2
+
+        self._use_adaptive_weights = True
+        self._adaptive_learner = None
+
         self._graphrag_engine = None
         self._retrieval_cache = None
         self._long_doc_processor = None
@@ -59,10 +66,12 @@ class DeepFusionRetriever(SingletonService):
         self._init_graphrag()
         self._init_retrieval_cache()
         self._init_long_doc_processor()
+        self._init_adaptive_learner()
+        self._register_strategies()
 
         logger.info(
-            "DeepFusionRetriever initialized (graphrag=%s, multilevel_cache=%s, long_doc=%s)",
-            self._use_graphrag, self._use_multilevel_cache, self._use_long_doc,
+            "DeepFusionRetriever initialized (graphrag=%s, multilevel_cache=%s, long_doc=%s, adaptive=%s)",
+            self._use_graphrag, self._use_multilevel_cache, self._use_long_doc, self._use_adaptive_weights,
         )
 
     def _init_graphrag(self) -> None:
@@ -109,6 +118,46 @@ class DeepFusionRetriever(SingletonService):
             self._use_long_doc = False
             self._long_doc_processor = None
 
+    def _init_adaptive_learner(self) -> None:
+        """初始化自适应权重学习器"""
+        try:
+            from app.core.adaptive_weight_learner import AdaptiveWeightLearner
+            self._adaptive_learner = AdaptiveWeightLearner.get_instance()
+            self._use_adaptive_weights = True
+        except Exception as e:
+            logger.warning("Adaptive weight learner init failed: %s", str(e))
+            self._use_adaptive_weights = False
+            self._adaptive_learner = None
+
+    def _register_strategies(self) -> None:
+        """注册检索策略到策略注册表"""
+        from app.core.retrieval_strategies import (
+            StrategyRegistry,
+            VectorRetrievalStrategy,
+            BM25RetrievalStrategy,
+            KGRetrievalStrategy,
+            GraphRAGRetrievalStrategy,
+        )
+
+        StrategyRegistry.clear()
+
+        StrategyRegistry.register(VectorRetrievalStrategy(
+            vector_store=self._vector_store,
+            embedding_manager=self._embedding_manager,
+        ))
+        StrategyRegistry.register(BM25RetrievalStrategy(
+            bm25_index=self._bm25_index,
+        ))
+        StrategyRegistry.register(KGRetrievalStrategy(
+            knowledge_graph=self._knowledge_graph,
+        ))
+        StrategyRegistry.register(GraphRAGRetrievalStrategy(
+            graphrag_engine=self._graphrag_engine,
+        ))
+
+        available = list(StrategyRegistry.get_available().keys())
+        logger.info("Registered retrieval strategies: %s", available)
+
     def configure(self, rrf_k: int = 60) -> None:
         self._rrf_k = rrf_k
 
@@ -121,6 +170,7 @@ class DeepFusionRetriever(SingletonService):
         weights: Optional[Dict[str, float]] = None,
         enable_rewrite: bool = True,
         use_graphrag: bool = True,
+        filter_metadata: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
         """
         深度融合检索 - 查询改写 + 多路检索 + RRF融合排序
@@ -142,10 +192,33 @@ class DeepFusionRetriever(SingletonService):
             weights: 自定义权重
             enable_rewrite: 是否启用查询改写
             use_graphrag: 是否启用GraphRAG社区检索
+            filter_metadata: 元数据过滤条件，如 {"document_type": "api_doc", "chapter_title": "..."}
 
         Returns:
             融合排序后的检索结果列表
         """
+        from app.core.tracing import Span
+
+        with Span("retriever.retrieve", attributes={"kb_id": knowledge_base_id, "top_k": top_k}):
+            return self._retrieve_impl(
+                knowledge_base_id, query, top_k,
+                use_knowledge_graph, weights,
+                enable_rewrite, use_graphrag,
+                filter_metadata,
+            )
+
+    def _retrieve_impl(
+        self,
+        knowledge_base_id: str,
+        query: str,
+        top_k: int = 5,
+        use_knowledge_graph: bool = True,
+        weights: Optional[Dict[str, float]] = None,
+        enable_rewrite: bool = True,
+        use_graphrag: bool = True,
+        filter_metadata: Optional[Dict[str, Any]] = None,
+    ) -> List[Dict[str, Any]]:
+        """retrieve的实际实现"""
         cache_key = self._generate_cache_key(
             knowledge_base_id, query, top_k, use_knowledge_graph, use_graphrag,
         )
@@ -160,7 +233,10 @@ class DeepFusionRetriever(SingletonService):
                 return cached
 
         if weights is None:
-            weights = self._get_dynamic_weights(query, use_graphrag)
+            if self._use_adaptive_weights and self._adaptive_learner:
+                weights = self._adaptive_learner.get_weights(query, use_graphrag)
+            else:
+                weights = self._get_dynamic_weights(query, use_graphrag)
 
         search_query = query
         expanded_queries = []
@@ -176,31 +252,59 @@ class DeepFusionRetriever(SingletonService):
 
         result_lists = []
 
-        vector_results = self._vector_search(knowledge_base_id, search_query, top_k * 2)
-        if vector_results:
-            result_lists.append(("vector", vector_results, weights.get("vector", 0.4)))
+        from app.core.retrieval_strategies import StrategyRegistry
 
-        bm25_results = self._bm25_search(knowledge_base_id, search_query, top_k * 2)
-        if bm25_results:
-            result_lists.append(("bm25", bm25_results, weights.get("bm25", 0.25)))
+        available_strategies = StrategyRegistry.get_available()
 
-        if use_knowledge_graph:
-            kg_results = self._kg_search(knowledge_base_id, search_query, top_k * 2)
+        if "vector" in available_strategies:
+            vector_strategy = available_strategies["vector"]
+            vector_results = vector_strategy.retrieve(
+                knowledge_base_id, search_query, top_k * 2,
+                filter_metadata=filter_metadata,
+            )
+            if vector_results:
+                result_lists.append(("vector", vector_results, weights.get("vector", 0.4)))
+
+        if "bm25" in available_strategies:
+            bm25_strategy = available_strategies["bm25"]
+            bm25_results = bm25_strategy.retrieve(knowledge_base_id, search_query, top_k * 2)
+            if bm25_results:
+                result_lists.append(("bm25", bm25_results, weights.get("bm25", 0.25)))
+
+        if use_knowledge_graph and "kg" in available_strategies:
+            kg_strategy = available_strategies["kg"]
+            kg_results = kg_strategy.retrieve(knowledge_base_id, search_query, top_k * 2)
             if kg_results:
                 result_lists.append(("kg", kg_results, weights.get("kg", 0.15)))
 
-        if use_graphrag and self._use_graphrag and self._graphrag_engine:
-            graphrag_results = self._graphrag_search(knowledge_base_id, search_query, top_k)
+        if use_graphrag and self._use_graphrag and "graphrag" in available_strategies:
+            graphrag_strategy = available_strategies["graphrag"]
+            graphrag_results = graphrag_strategy.retrieve(knowledge_base_id, search_query, top_k)
             if graphrag_results:
                 result_lists.append(("graphrag", graphrag_results, weights.get("graphrag", 0.2)))
 
         for eq in expanded_queries[:3]:
-            eq_vector = self._vector_search(knowledge_base_id, eq, top_k)
-            if eq_vector:
-                result_lists.append(("vector_expanded", eq_vector, weights.get("vector", 0.4) * 0.5))
-            eq_bm25 = self._bm25_search(knowledge_base_id, eq, top_k)
-            if eq_bm25:
-                result_lists.append(("bm25_expanded", eq_bm25, weights.get("bm25", 0.25) * 0.5))
+            if "vector" in available_strategies:
+                eq_vector = available_strategies["vector"].retrieve(
+                    knowledge_base_id, eq, top_k,
+                    filter_metadata=filter_metadata,
+                )
+                if eq_vector:
+                    result_lists.append(("vector_expanded", eq_vector, weights.get("vector", 0.4) * 0.5))
+            if "bm25" in available_strategies:
+                eq_bm25 = available_strategies["bm25"].retrieve(knowledge_base_id, eq, top_k)
+                if eq_bm25:
+                    result_lists.append(("bm25_expanded", eq_bm25, weights.get("bm25", 0.25) * 0.5))
+
+        if enable_rewrite and self._enable_rewrite and len(query) < 10:
+            pseudo_doc = self._query_rewriter.expand_query(query, include_pseudo_doc=True).get("pseudo_document")
+            if pseudo_doc and "vector" in available_strategies:
+                pseudo_vector = available_strategies["vector"].retrieve(
+                    knowledge_base_id, pseudo_doc, top_k,
+                    filter_metadata=filter_metadata,
+                )
+                if pseudo_vector:
+                    result_lists.append(("vector_pseudo", pseudo_vector, weights.get("vector", 0.4) * 0.3))
 
         if not result_lists:
             return []
@@ -215,40 +319,66 @@ class DeepFusionRetriever(SingletonService):
                 top_k=top_k,
             )
 
+        if self._enable_self_rag and fused_results:
+            fused_results = self._self_rag_loop(
+                knowledge_base_id, query, fused_results, top_k,
+                use_knowledge_graph, use_graphrag, weights,
+            )
+
         if self._use_multilevel_cache and self._retrieval_cache:
             self._retrieval_cache.put(cache_key, fused_results)
         else:
             self._cache.put(cache_key, fused_results)
 
+        if self._use_adaptive_weights and self._adaptive_learner:
+            source_list = [r.get("source", "unknown") for r in fused_results[:top_k]]
+            result_ids = [r.get("id", "") for r in fused_results[:top_k]]
+            self._adaptive_learner.record_retrieval(
+                query=query,
+                knowledge_base_id=knowledge_base_id,
+                sources=source_list,
+                result_ids=result_ids,
+            )
+
         return fused_results
 
     def _vector_search(
-        self, knowledge_base_id: str, query: str, top_k: int
+        self, knowledge_base_id: str, query: str, top_k: int,
+        filter_metadata: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
-        try:
-            query_embedding = self._embedding_manager.get_embedding(query)
-            return self._vector_store.search(knowledge_base_id, query_embedding, top_k)
-        except Exception as e:
-            logger.error("Vector search failed: %s", str(e))
-            return []
+        from app.core.tracing import Span
+        with Span("retriever.vector_search", attributes={"kb_id": knowledge_base_id}):
+            try:
+                query_embedding = self._embedding_manager.get_embedding(query)
+                return self._vector_store.search(
+                    knowledge_base_id, query_embedding, top_k,
+                    filter_metadata=filter_metadata,
+                )
+            except Exception as e:
+                logger.error("Vector search failed: %s", str(e))
+                return []
 
     def _bm25_search(
         self, knowledge_base_id: str, query: str, top_k: int
     ) -> List[Dict[str, Any]]:
-        try:
-            return self._bm25_index.search(knowledge_base_id, query, top_k)
-        except Exception as e:
-            logger.error("BM25 search failed: %s", str(e))
-            return []
+        from app.core.tracing import Span
+        with Span("retriever.bm25_search", attributes={"kb_id": knowledge_base_id}):
+            try:
+                return self._bm25_index.search(knowledge_base_id, query, top_k)
+            except Exception as e:
+                logger.error("BM25 search failed: %s", str(e))
+                return []
 
     def _kg_search(
         self, knowledge_base_id: str, query: str, top_k: int
     ) -> List[Dict[str, Any]]:
-        try:
-            return self._knowledge_graph.search(knowledge_base_id, query, top_k)
-        except Exception as e:
-            logger.error("KG search failed: %s", str(e))
-            return []
+        from app.core.tracing import Span
+        with Span("retriever.kg_search", attributes={"kb_id": knowledge_base_id}):
+            try:
+                return self._knowledge_graph.search(knowledge_base_id, query, top_k)
+            except Exception as e:
+                logger.error("KG search failed: %s", str(e))
+                return []
 
     def _graphrag_search(
         self, knowledge_base_id: str, query: str, top_k: int
@@ -259,15 +389,17 @@ class DeepFusionRetriever(SingletonService):
         基于社区摘要的语义匹配，补足向量检索的全局性不足。
         适用于全局性问题（"整体趋势"、"核心主题"等）。
         """
-        try:
-            if not self._graphrag_engine:
+        from app.core.tracing import Span
+        with Span("retriever.graphrag_search", attributes={"kb_id": knowledge_base_id}):
+            try:
+                if not self._graphrag_engine:
+                    return []
+                return self._graphrag_engine.search_communities(
+                    knowledge_base_id, query, top_k,
+                )
+            except Exception as e:
+                logger.error("GraphRAG search failed: %s", str(e))
                 return []
-            return self._graphrag_engine.search_communities(
-                knowledge_base_id, query, top_k,
-            )
-        except Exception as e:
-            logger.error("GraphRAG search failed: %s", str(e))
-            return []
 
     def _generate_cache_key(
         self,
@@ -371,6 +503,390 @@ class DeepFusionRetriever(SingletonService):
             return {"vector": 0.5, "bm25": 0.15, "kg": 0.15, "graphrag": 0.2}
         else:
             return {"vector": 0.4, "bm25": 0.25, "kg": 0.15, "graphrag": 0.2}
+
+    def _self_rag_loop(
+        self,
+        knowledge_base_id: str,
+        query: str,
+        results: List[Dict[str, Any]],
+        top_k: int,
+        use_knowledge_graph: bool,
+        use_graphrag: bool,
+        weights: Optional[Dict[str, float]],
+    ) -> List[Dict[str, Any]]:
+        """
+        Self-RAG 自评估与纠正循环
+
+        对检索结果进行自评估，相关性不足时触发纠正策略，
+        最多允许 max_correction_rounds 轮纠正，防止无限循环。
+
+        流程：
+        1. 评估当前检索结果的相关性
+        2. 如果相关性 >= 阈值，直接返回
+        3. 如果相关性 < 阈值，触发纠正策略
+        4. 重新评估纠正后的结果
+        5. 重复直到相关性达标或达到最大纠正轮数
+
+        Args:
+            knowledge_base_id: 知识库ID
+            query: 用户查询
+            results: 当前检索结果
+            top_k: 返回结果数量
+            use_knowledge_graph: 是否启用知识图谱
+            use_graphrag: 是否启用GraphRAG
+            weights: 自定义权重
+
+        Returns:
+            纠正后的检索结果列表
+        """
+        current_results = results
+
+        for round_num in range(self._max_correction_rounds):
+            relevance_score, reason = self._evaluate_relevance(query, current_results)
+
+            logger.info(
+                "Self-RAG round %d: relevance_score=%.2f, threshold=%.2f, reason=%s",
+                round_num + 1, relevance_score, self._relevance_threshold, reason,
+            )
+
+            if relevance_score >= self._relevance_threshold:
+                logger.info(
+                    "Self-RAG passed at round %d: score=%.2f",
+                    round_num + 1, relevance_score,
+                )
+                return current_results
+
+            current_results = self._corrective_retrieve(
+                knowledge_base_id=knowledge_base_id,
+                query=query,
+                original_results=current_results,
+                relevance_score=relevance_score,
+                reason=reason,
+                top_k=top_k,
+                use_knowledge_graph=use_knowledge_graph,
+                use_graphrag=use_graphrag,
+                weights=weights,
+            )
+
+        final_score, final_reason = self._evaluate_relevance(query, current_results)
+        logger.info(
+            "Self-RAG completed after %d rounds: final_score=%.2f, reason=%s",
+            self._max_correction_rounds, final_score, final_reason,
+        )
+
+        return current_results
+
+    def _evaluate_relevance(
+        self,
+        query: str,
+        results: List[Dict[str, Any]],
+    ) -> Tuple[float, str]:
+        """
+        Self-RAG 检索结果自评估
+
+        使用LLM对(query, retrieved_docs)对进行相关性打分(0-1)，
+        判断检索内容是否足够回答用户问题。
+
+        评估维度：
+        1. 语义相关性：检索文档是否与查询主题相关
+        2. 信息充分性：检索文档是否包含足够的信息回答问题
+        3. 内容可信度：检索文档内容是否自洽、无明显矛盾
+
+        Args:
+            query: 用户查询
+            results: 检索结果列表
+
+        Returns:
+            (relevance_score, reason) 相关性分数和评估原因
+        """
+        if not results:
+            return 0.0, "no_results"
+
+        top_contents = []
+        for i, r in enumerate(results[:5]):
+            content = r.get("content", "")
+            if content:
+                top_contents.append(f"[文档{i+1}]: {content[:300]}")
+
+        if not top_contents:
+            return 0.0, "empty_content"
+
+        docs_text = "\n".join(top_contents)
+
+        llm = self._get_llm_client()
+        if llm is None:
+            avg_score = sum(r.get("score", 0) for r in results[:5]) / min(len(results), 5)
+            normalized = min(avg_score / 2.0, 1.0)
+            return normalized, "rule_based"
+
+        prompt = (
+            "请评估以下检索结果与用户查询的相关性。\n\n"
+            "用户查询：{query}\n\n"
+            "检索结果：\n{docs}\n\n"
+            "请从以下维度评估：\n"
+            "1. 语义相关性：检索文档是否与查询主题相关(0-1分)\n"
+            "2. 信息充分性：检索文档是否包含足够信息回答问题(0-1分)\n"
+            "3. 内容可信度：检索文档内容是否自洽(0-1分)\n\n"
+            "请按以下格式输出(不要输出其他内容)：\n"
+            "相关性:0.X\n"
+            "充分性:0.X\n"
+            "可信度:0.X\n"
+            "综合:0.X\n"
+            "原因:一句话说明"
+        ).format(query=query, docs=docs_text)
+
+        try:
+            response = llm.chat(
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.0,
+                max_tokens=150,
+            )
+            content = response.get("content", "").strip()
+            return self._parse_relevance_score(content)
+        except Exception as e:
+            logger.error("Self-RAG relevance evaluation failed: %s", str(e))
+            avg_score = sum(r.get("score", 0) for r in results[:5]) / min(len(results), 5)
+            normalized = min(avg_score / 2.0, 1.0)
+            return normalized, "fallback"
+
+    @staticmethod
+    def _parse_relevance_score(content: str) -> Tuple[float, str]:
+        """
+        解析LLM返回的相关性评分
+
+        Args:
+            content: LLM返回的评分文本
+
+        Returns:
+            (score, reason) 相关性分数和原因
+        """
+        import re
+
+        score = 0.0
+        reason = "parsed"
+
+        overall_match = re.search(r"综合\s*[:：]\s*([0-1]?\.\d+)", content)
+        if overall_match:
+            score = float(overall_match.group(1))
+        else:
+            scores = []
+            for dim in ["相关性", "充分性", "可信度"]:
+                dim_match = re.search(rf"{dim}\s*[:：]\s*([0-1]?\.\d+)", content)
+                if dim_match:
+                    scores.append(float(dim_match.group(1)))
+            if scores:
+                score = sum(scores) / len(scores)
+
+        score = max(0.0, min(1.0, score))
+
+        reason_match = re.search(r"原因\s*[:：]\s*(.+)", content)
+        if reason_match:
+            reason = reason_match.group(1).strip()[:100]
+
+        return score, reason
+
+    def _corrective_retrieve(
+        self,
+        knowledge_base_id: str,
+        query: str,
+        original_results: List[Dict[str, Any]],
+        relevance_score: float,
+        reason: str,
+        top_k: int = 5,
+        use_knowledge_graph: bool = True,
+        use_graphrag: bool = True,
+        weights: Optional[Dict[str, float]] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        Corrective RAG 纠正性检索
+
+        当检索结果相关性不足时，触发纠正策略重新检索。
+
+        纠正策略：
+        - 策略A：Query Expansion - 生成2-3个同义查询重新检索，合并结果
+        - 策略B：切换检索模式 - 向量检索不足则补充BM25关键词检索
+        - 策略C：降级回答 - 明确告知用户"未找到相关信息"，避免幻觉
+
+        Args:
+            knowledge_base_id: 知识库ID
+            query: 原始查询
+            original_results: 原始检索结果
+            relevance_score: 相关性评分
+            reason: 评估原因
+            top_k: 返回结果数量
+            use_knowledge_graph: 是否启用知识图谱
+            use_graphrag: 是否启用GraphRAG
+            weights: 自定义权重
+
+        Returns:
+            纠正后的检索结果列表
+        """
+        if relevance_score >= self._relevance_threshold:
+            return original_results
+
+        logger.info(
+            "Self-RAG corrective triggered: score=%.2f < threshold=%.2f, reason=%s",
+            relevance_score, self._relevance_threshold, reason,
+        )
+
+        corrected_results = list(original_results)
+
+        if relevance_score >= 0.3:
+            corrected_results = self._strategy_query_expansion(
+                knowledge_base_id, query, corrected_results, top_k,
+                use_knowledge_graph, use_graphrag, weights,
+            )
+
+            if self._evaluate_relevance(query, corrected_results)[0] >= self._relevance_threshold:
+                logger.info("Self-RAG correction succeeded via query expansion")
+                return corrected_results
+
+            corrected_results = self._strategy_switch_retrieval(
+                knowledge_base_id, query, corrected_results, top_k, weights,
+            )
+
+            if self._evaluate_relevance(query, corrected_results)[0] >= self._relevance_threshold:
+                logger.info("Self-RAG correction succeeded via retrieval switch")
+                return corrected_results
+
+        corrected_results = self._strategy_degradation(query, corrected_results)
+        logger.info("Self-RAG applied degradation strategy")
+        return corrected_results
+
+    def _strategy_query_expansion(
+        self,
+        knowledge_base_id: str,
+        query: str,
+        current_results: List[Dict[str, Any]],
+        top_k: int,
+        use_knowledge_graph: bool,
+        use_graphrag: bool,
+        weights: Optional[Dict[str, float]],
+    ) -> List[Dict[str, Any]]:
+        """
+        纠正策略A：查询扩展
+
+        生成2-3个同义查询重新检索，合并结果去重。
+        """
+        expanded_queries = self._query_rewriter.corrective_expand(query)
+
+        if not expanded_queries:
+            return current_results
+
+        logger.info("Query expansion: generated %d alternative queries", len(expanded_queries))
+
+        existing_ids = {r["id"] for r in current_results if "id" in r}
+        new_results = []
+
+        for eq in expanded_queries[:3]:
+            eq_results = self._vector_search(knowledge_base_id, eq, top_k)
+            for r in eq_results:
+                if r.get("id") not in existing_ids:
+                    new_results.append(r)
+                    existing_ids.add(r.get("id"))
+
+            eq_bm25 = self._bm25_search(knowledge_base_id, eq, top_k)
+            for r in eq_bm25:
+                if r.get("id") not in existing_ids:
+                    new_results.append(r)
+                    existing_ids.add(r.get("id"))
+
+        if use_knowledge_graph:
+            for eq in expanded_queries[:2]:
+                eq_kg = self._kg_search(knowledge_base_id, eq, top_k)
+                for r in eq_kg:
+                    if r.get("id") not in existing_ids:
+                        new_results.append(r)
+                        existing_ids.add(r.get("id"))
+
+        merged = list(current_results) + new_results
+        merged.sort(key=lambda x: x.get("score", 0), reverse=True)
+        return merged[:top_k * 2]
+
+    def _strategy_switch_retrieval(
+        self,
+        knowledge_base_id: str,
+        query: str,
+        current_results: List[Dict[str, Any]],
+        top_k: int,
+        weights: Optional[Dict[str, float]],
+    ) -> List[Dict[str, Any]]:
+        """
+        纠正策略B：切换检索模式
+
+        向量检索不足时补充BM25关键词检索，反之亦然。
+        同时尝试GraphRAG社区检索补足全局信息。
+        """
+        existing_ids = {r["id"] for r in current_results if "id" in r}
+        new_results = []
+
+        vector_ids_in_current = sum(
+            1 for r in current_results
+            if "vector" in r.get("sources", [])
+        )
+        bm25_ids_in_current = sum(
+            1 for r in current_results
+            if "bm25" in r.get("sources", [])
+        )
+
+        if vector_ids_in_current < bm25_ids_in_current:
+            extra_vector = self._vector_search(knowledge_base_id, query, top_k * 2)
+            for r in extra_vector:
+                if r.get("id") not in existing_ids:
+                    new_results.append(r)
+                    existing_ids.add(r.get("id"))
+        else:
+            extra_bm25 = self._bm25_search(knowledge_base_id, query, top_k * 2)
+            for r in extra_bm25:
+                if r.get("id") not in existing_ids:
+                    new_results.append(r)
+                    existing_ids.add(r.get("id"))
+
+        if self._use_graphrag and self._graphrag_engine:
+            extra_graphrag = self._graphrag_search(knowledge_base_id, query, top_k)
+            for r in extra_graphrag:
+                if r.get("id") not in existing_ids:
+                    new_results.append(r)
+                    existing_ids.add(r.get("id"))
+
+        merged = list(current_results) + new_results
+        merged.sort(key=lambda x: x.get("score", 0), reverse=True)
+        return merged[:top_k * 2]
+
+    @staticmethod
+    def _strategy_degradation(
+        query: str,
+        current_results: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """
+        纠正策略C：降级回答
+
+        在检索结果中标记相关性不足，提示LLM避免幻觉。
+        """
+        degradation_marker = {
+            "id": "degradation_marker",
+            "content": (
+                "[系统提示] 当前检索结果与用户问题的相关性较低，"
+                "请在回答时明确告知用户未找到直接相关的信息，"
+                "避免基于不相关内容产生幻觉回答。"
+            ),
+            "metadata": {"type": "system_degradation", "query": query},
+            "score": 0.0,
+            "sources": ["degradation"],
+        }
+
+        return list(current_results) + [degradation_marker]
+
+    def _get_llm_client(self):
+        """获取LLM客户端实例用于自评估"""
+        try:
+            from app.core.llm_client import LLMClient
+            llm = LLMClient.get_instance()
+            if llm._mock_mode:
+                return None
+            return llm
+        except Exception:
+            return None
 
     def build_index(
         self,

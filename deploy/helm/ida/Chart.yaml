@@ -1,0 +1,13 @@
+apiVersion: v2
+name: ida
+description: Intelligent Document Assistant - Helm Chart
+type: application
+version: 1.0.0
+appVersion: "1.0.0"
+keywords:
+  - rag
+  - document-assistant
+  - ai
+  - knowledge-base
+maintainers:
+  - name: IDA Team

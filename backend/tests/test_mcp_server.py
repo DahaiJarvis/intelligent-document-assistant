@@ -267,7 +267,7 @@ class TestHealthCheck:
     def test_health_check_endpoint(self, app, db):
         """健康检查端点：返回正确的数据结构"""
         client = app.test_client()
-        response = client.get("/api/monitoring/health")
+        response = client.get("/api/v1/monitoring/health")
         data = response.get_json()
 
         assert response.status_code == 200
@@ -281,7 +281,7 @@ class TestHealthCheck:
     def test_compatibility_endpoint(self, app, db):
         """兼容性检查端点：返回正确的数据结构"""
         client = app.test_client()
-        response = client.get("/api/monitoring/compatibility")
+        response = client.get("/api/v1/monitoring/compatibility")
         data = response.get_json()
 
         assert response.status_code == 200

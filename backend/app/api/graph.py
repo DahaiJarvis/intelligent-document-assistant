@@ -3,7 +3,7 @@ from flask import Blueprint, jsonify, request
 from app.security.auth import login_required
 from app.core.knowledge_graph import KnowledgeGraph
 
-graph_bp = Blueprint("graph", __name__, url_prefix="/api/graph")
+graph_bp = Blueprint("graph", __name__, url_prefix="/api/v1/graph")
 
 
 @graph_bp.route("/<kb_id>", methods=["GET"])

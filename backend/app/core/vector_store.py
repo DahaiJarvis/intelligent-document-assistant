@@ -39,13 +39,28 @@ class VectorStore(SingletonService):
 
         self._milvus_adapter = None
         self._use_milvus = False
-        self._embedding_dimension = 1536
+        self._embedding_dimension = self._detect_embedding_dimension()
         self._init_milvus()
 
         logger.info(
-            "VectorStore initialized (engine=%s)",
+            "VectorStore initialized (engine=%s, dimension=%d)",
             "milvus" if self._use_milvus else "chromadb",
+            self._embedding_dimension,
         )
+
+    @staticmethod
+    def _detect_embedding_dimension() -> int:
+        """从EmbeddingManager获取实际向量维度，确保与模型输出一致"""
+        try:
+            from app.core.embedding_manager import EmbeddingManager
+            em = EmbeddingManager.get_instance()
+            return em.dimension
+        except Exception:
+            try:
+                from flask import current_app
+                return current_app.config.get("EMBEDDING_DIMENSION", 1024)
+            except RuntimeError:
+                return 1024
 
     def _init_milvus(self) -> None:
         """初始化Milvus适配器，失败时降级为ChromaDB"""

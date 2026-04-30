@@ -19,15 +19,39 @@ from app.extensions import db
 from app.models.chat import TokenUsage
 from app.utils.logger import logger
 
-monitoring_bp = Blueprint("monitoring", __name__, url_prefix="/api/monitoring")
+monitoring_bp = Blueprint("monitoring", __name__, url_prefix="/api/v1/monitoring")
 
 
 @monitoring_bp.route("/health", methods=["GET"])
 def health_check():
-    """增强型健康检查端点
-
-    检查数据库、向量存储、LLM客户端三个核心依赖的连通性，
-    任一依赖不可用则整体状态为degraded。
+    """健康检查
+    ---
+    tags:
+      - 监控
+    responses:
+      200:
+        description: 健康检查结果，检查数据库/向量存储/LLM客户端连通性
+        schema:
+          type: object
+          properties:
+            code:
+              type: integer
+              example: 200
+            data:
+              type: object
+              properties:
+                status:
+                  type: string
+                  enum: [healthy, degraded, unhealthy]
+                checks:
+                  type: object
+                  properties:
+                    database:
+                      type: string
+                    vector_store:
+                      type: string
+                    llm_client:
+                      type: string
     """
     checks = {
         "database": "unhealthy",

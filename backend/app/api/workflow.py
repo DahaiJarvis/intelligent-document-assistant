@@ -18,7 +18,7 @@ from app.security.auth import login_required
 from app.core.workflow_engine import WorkflowEngine
 from app.utils.logger import logger
 
-workflow_bp = Blueprint("workflow", __name__, url_prefix="/api/workflows")
+workflow_bp = Blueprint("workflow", __name__, url_prefix="/api/v1/workflows")
 
 
 @workflow_bp.route("", methods=["GET"])

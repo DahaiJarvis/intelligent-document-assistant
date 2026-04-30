@@ -3,7 +3,7 @@ from flask import Blueprint, request, jsonify
 from app.security.auth import login_required, admin_required, super_admin_required
 from app.services.user_service import UserService
 
-user_bp = Blueprint("user", __name__, url_prefix="/api/users")
+user_bp = Blueprint("user", __name__, url_prefix="/api/v1/users")
 
 
 @user_bp.route("", methods=["GET"])

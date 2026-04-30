@@ -316,8 +316,8 @@ class KnowledgeBaseService:
         db.session.add(doc)
         db.session.commit()
 
-        from app.tasks import process_document
-        process_document.delay(
+        from app.tasks import event_process_document
+        event_process_document.delay(
             document_id=doc.id,
             knowledge_base_id=kb_id,
             file_path=file_path,
@@ -327,7 +327,7 @@ class KnowledgeBaseService:
             chunk_size=kb.chunk_size,
             chunk_overlap=kb.chunk_overlap,
         )
-        logger.info("Document submitted for async processing: %s (task queued)", original_filename)
+        logger.info("Document submitted for event-driven processing: %s (event queued)", original_filename)
 
         return doc.to_dict()
 
@@ -693,8 +693,8 @@ class KnowledgeBaseService:
         db.session.add(doc)
         db.session.commit()
 
-        from app.tasks import process_document
-        process_document.delay(
+        from app.tasks import event_process_document
+        event_process_document.delay(
             document_id=doc.id,
             knowledge_base_id=kb_id,
             file_path=dest_path,
@@ -704,7 +704,7 @@ class KnowledgeBaseService:
             chunk_size=kb.chunk_size,
             chunk_overlap=kb.chunk_overlap,
         )
-        logger.info("MCP document submitted for processing: %s", original_filename)
+        logger.info("MCP document submitted for event-driven processing: %s", original_filename)
 
         return doc.to_dict()
 

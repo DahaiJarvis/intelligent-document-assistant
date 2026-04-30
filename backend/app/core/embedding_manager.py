@@ -35,10 +35,38 @@ class EmbeddingManager(SingletonService):
         self._local_model = None
         self._local_model_name = "BAAI/bge-m3"
         self._local_model_loaded = False
+        self._configured_from_app = False
+        self._try_configure_from_app()
         logger.info(
             "EmbeddingManager initialized (mode=%s, model=%s, dimension=%d)",
             self._mode, self._model_name, self._dimension,
         )
+
+    def _try_configure_from_app(self) -> None:
+        """从Flask应用配置中读取Embedding参数，确保环境变量配置生效"""
+        try:
+            from flask import current_app
+            api_key = current_app.config.get("DASHSCOPE_API_KEY", "")
+            model_name = current_app.config.get("DASHSCOPE_EMBEDDING_MODEL", "text-embedding-v3")
+            dimension = current_app.config.get("EMBEDDING_DIMENSION", 1024)
+
+            if api_key:
+                self._api_key = api_key
+            self._model_name = model_name
+            self._dimension = dimension
+            self._configured_from_app = True
+            logger.info(
+                "EmbeddingManager configured from Flask app: model=%s, dimension=%d",
+                model_name, dimension,
+            )
+        except RuntimeError:
+            logger.debug("Flask app context not available during EmbeddingManager init")
+
+    def _ensure_configured(self) -> None:
+        """确保已从Flask配置读取参数，延迟配置到首次使用"""
+        if self._configured_from_app:
+            return
+        self._try_configure_from_app()
 
     def _ensure_local_model(self) -> bool:
         """
@@ -116,6 +144,7 @@ class EmbeddingManager(SingletonService):
         Returns:
             浮点数列表，长度等于self._dimension
         """
+        self._ensure_configured()
         cache_key = self._text_hash(text)
         cached = self._cache.get(cache_key)
         if cached is not None:
@@ -136,6 +165,7 @@ class EmbeddingManager(SingletonService):
         Returns:
             向量列表，每个元素对应一个文本的向量
         """
+        self._ensure_configured()
         results = []
         uncached_texts = []
         uncached_indices = []

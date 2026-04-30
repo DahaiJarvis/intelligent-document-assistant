@@ -69,6 +69,8 @@ class ChatMessage(db.Model):
     sources = db.Column(db.Text, default="[]")
     token_count = db.Column(db.Integer, default=0)
     route_type = db.Column(db.String(20), default="rag")
+    feedback = db.Column(db.String(10), nullable=True)
+    retrieval_sources = db.Column(db.Text, nullable=True)
     created_at = db.Column(
         db.DateTime, default=lambda: datetime.now(timezone.utc)
     )
@@ -91,6 +93,7 @@ class ChatMessage(db.Model):
             "sources": sources_list,
             "token_count": self.token_count,
             "route_type": self.route_type,
+            "feedback": self.feedback,
             "created_at": self.created_at.isoformat() if self.created_at else None,
         }
 
