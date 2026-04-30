@@ -72,17 +72,21 @@ def process_document(
         processor = DocumentProcessor.get_instance()
         parsed = processor.parse_document(file_path, file_type)
 
-        chunks = processor.chunk_text(
-            parsed["text"],
-            strategy=chunk_strategy,
-            chunk_size=chunk_size,
-            chunk_overlap=chunk_overlap,
-            metadata={
+        chunk_kwargs = {
+            "text": parsed["text"],
+            "strategy": chunk_strategy,
+            "chunk_size": chunk_size,
+            "chunk_overlap": chunk_overlap,
+            "metadata": {
                 "document_id": document_id,
                 "knowledge_base_id": knowledge_base_id,
                 "filename": original_filename,
             },
-        )
+        }
+        if parsed.get("sections"):
+            chunk_kwargs["sections"] = parsed["sections"]
+
+        chunks = processor.chunk_text(**chunk_kwargs)
 
         chunk_docs = [
             {
@@ -152,6 +156,151 @@ def process_document(
 
 
 @celery.task(
+    name="tasks.reprocess_document",
+    bind=True,
+    max_retries=3,
+    default_retry_delay=30,
+    acks_late=True,
+    reject_on_worker_lost=True,
+)
+def reprocess_document_task(
+    self,
+    document_id: str,
+    knowledge_base_id: str,
+) -> Dict[str, Any]:
+    """
+    异步文档重新处理任务 - 清理旧索引后重新解析、分块、索引
+
+    处理流程：
+    1. 清理旧的ChunkRegistry记录和向量索引
+    2. 重新解析文档并分块
+    3. 构建向量索引、BM25索引、知识图谱
+    4. 注册新的分块元数据
+    5. 更新文档和知识库状态
+
+    Args:
+        document_id: 文档ID
+        knowledge_base_id: 知识库ID
+
+    Returns:
+        处理结果统计信息
+    """
+    from app.models.document import Document
+    from app.models.knowledge_base import KnowledgeBase
+    from app.models.chunk_registry import ChunkRegistry as CR
+    from app.core.document_processor import DocumentProcessor
+    from app.core.deep_fusion_retriever import DeepFusionRetriever
+    from app.core.vector_store import VectorStore
+    from app.utils.helpers import generate_hash
+
+    doc = Document.query.get(document_id)
+    if doc is None:
+        logger.error("Document not found for reprocess: %s", document_id)
+        return {"status": "error", "message": "文档不存在"}
+
+    try:
+        doc.status = "processing"
+        doc.error_message = None
+        db.session.commit()
+
+        kb = KnowledgeBase.query.get(knowledge_base_id)
+        vector_store = VectorStore.get_instance()
+
+        old_chunk_count = doc.chunk_count or 0
+        old_registries = CR.query.filter_by(document_id=document_id).all()
+        for cr in old_registries:
+            if cr.vector_id:
+                try:
+                    vector_store.delete_document(knowledge_base_id, cr.vector_id)
+                except Exception:
+                    pass
+            db.session.delete(cr)
+        db.session.flush()
+
+        processor = DocumentProcessor.get_instance()
+        parsed = processor.parse_document(doc.file_path, doc.file_type)
+
+        chunk_kwargs = {
+            "text": parsed["text"],
+            "strategy": kb.chunk_strategy if kb else "by_semantic",
+            "chunk_size": kb.chunk_size if kb else 512,
+            "chunk_overlap": kb.chunk_overlap if kb else 50,
+            "metadata": {
+                "document_id": document_id,
+                "knowledge_base_id": knowledge_base_id,
+                "filename": doc.original_filename,
+            },
+        }
+        if parsed.get("sections"):
+            chunk_kwargs["sections"] = parsed["sections"]
+
+        chunks = processor.chunk_text(**chunk_kwargs)
+
+        chunk_docs = [
+            {
+                "id": f"{document_id}_chunk_{i}",
+                "content": chunk["content"],
+                "metadata": chunk["metadata"],
+            }
+            for i, chunk in enumerate(chunks)
+        ]
+
+        retriever = DeepFusionRetriever.get_instance()
+        retriever.build_index(knowledge_base_id, chunk_docs)
+
+        for i, chunk in enumerate(chunks):
+            content_hash = chunk.get("content_hash") or generate_hash(chunk.get("content", ""))
+            reg = CR(
+                id=str(uuid.uuid4()),
+                document_id=document_id,
+                knowledge_base_id=knowledge_base_id,
+                chunk_index=i,
+                content_hash=content_hash,
+                chunk_strategy=kb.chunk_strategy if kb else "by_semantic",
+                index_status="indexed",
+                vector_id=f"{document_id}_chunk_{i}",
+                bm25_indexed=True,
+                kg_indexed=True,
+            )
+            db.session.add(reg)
+
+        doc.chunk_count = len(chunks)
+        doc.status = "completed"
+        doc.error_message = None
+        doc.index_version += 1
+
+        if kb:
+            kb.total_chunks = max(0, kb.total_chunks - old_chunk_count) + len(chunks)
+
+        db.session.commit()
+
+        logger.info(
+            "Document reprocessed asynchronously: %s (%d chunks)",
+            doc.original_filename, len(chunks),
+        )
+
+        return {
+            "status": "completed",
+            "document_id": document_id,
+            "chunk_count": len(chunks),
+        }
+
+    except Exception as e:
+        db.session.rollback()
+
+        doc.status = "failed"
+        doc.error_message = str(e)
+        db.session.commit()
+
+        logger.error("Document reprocess failed: %s - %s", doc.original_filename, str(e))
+
+        if self.request.retries < self.max_retries:
+            raise self.retry(exc=e)
+
+        return {"status": "failed", "document_id": document_id, "error": str(e)}
+
+
+@celery.task(
     name="tasks.rebuild_index",
     bind=True,
     max_retries=2,
@@ -195,17 +344,20 @@ def rebuild_index(self, knowledge_base_id: str) -> Dict[str, Any]:
         for doc in documents:
             try:
                 parsed = processor.parse_document(doc.file_path, doc.file_type)
-                chunks = processor.chunk_text(
-                    parsed["text"],
-                    strategy=kb.chunk_strategy,
-                    chunk_size=kb.chunk_size,
-                    chunk_overlap=kb.chunk_overlap,
-                    metadata={
+                chunk_kwargs = {
+                    "text": parsed["text"],
+                    "strategy": kb.chunk_strategy,
+                    "chunk_size": kb.chunk_size,
+                    "chunk_overlap": kb.chunk_overlap,
+                    "metadata": {
                         "document_id": doc.id,
                         "knowledge_base_id": knowledge_base_id,
                         "filename": doc.original_filename,
                     },
-                )
+                }
+                if parsed.get("sections"):
+                    chunk_kwargs["sections"] = parsed["sections"]
+                chunks = processor.chunk_text(**chunk_kwargs)
                 for i, chunk in enumerate(chunks):
                     all_chunks.append({
                         "id": f"{doc.id}_chunk_{i}",

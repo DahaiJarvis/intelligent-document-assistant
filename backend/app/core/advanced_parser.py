@@ -944,13 +944,25 @@ class AdvancedDocumentParser:
             ("builtin", BuiltInParser()),
         ]
 
+        install_hints = {
+            "mineru": "pip install magic-pdf[full]",
+            "unstructured": "pip install 'unstructured[all-docs]'",
+        }
+
         for name, engine in engines:
             self._engines[name] = engine
             if engine.is_available():
                 self._priority.append(name)
                 logger.info("Document parser engine registered: %s (available)", name)
             else:
-                logger.info("Document parser engine skipped: %s (not available)", name)
+                hint = install_hints.get(name, "")
+                if hint:
+                    logger.info(
+                        "Document parser engine skipped: %s (not available). Install: %s",
+                        name, hint,
+                    )
+                else:
+                    logger.info("Document parser engine skipped: %s (not available)", name)
 
         if not self._priority:
             self._priority.append("builtin")

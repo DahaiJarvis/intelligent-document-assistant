@@ -10,36 +10,105 @@ class EmbeddingManager(SingletonService):
     """
     向量化管理器 - 统一管理文本Embedding的生成与缓存
 
+    支持双模式嵌入引擎：
+    1. BGE-M3本地模式：使用FlagEmbedding库本地推理，支持Dense+Sparse+ColBERT多粒度
+    2. DashScope API模式：使用阿里云DashScope API远程调用
+
+    模型优先级：
+    - BGE-M3本地部署优先（延迟低、无API成本、支持多粒度检索）
+    - DashScope API作为远程备选（无需GPU、按量计费）
+
     核心职责：
     1. 单例管理：Embedding模型加载耗时，全局只初始化一次
     2. 缓存优化：对相同文本的向量结果进行LRU缓存
     3. 批量处理：支持批量文本向量化，提升吞吐量
     4. 维度管理：统一管理向量维度，确保一致性
-
-    设计考量：
-    - BGE模型首次加载需要数秒，单例模式避免重复加载
-    - 向量计算是CPU/GPU密集型操作，缓存可显著降低延迟
     """
 
     def initialize(self):
         self._api_key = ""
-        self._model_name = "text-embedding-v2"
-        self._dimension = 1536
-        self._cache = LRUCache(capacity=1024, ttl=3600)
+        self._model_name = "text-embedding-v3"
+        self._dimension = 1024
+        self._cache = LRUCache(capacity=2048, ttl=3600)
         self._embedding_count = 0
-        logger.info("EmbeddingManager initialized with model: %s", self._model_name)
+        self._mode = "auto"
+        self._local_model = None
+        self._local_model_name = "BAAI/bge-m3"
+        self._local_model_loaded = False
+        logger.info(
+            "EmbeddingManager initialized (mode=%s, model=%s, dimension=%d)",
+            self._mode, self._model_name, self._dimension,
+        )
 
-    def configure(self, api_key: str, model_name: str = "text-embedding-v2", dimension: int = 1536) -> None:
+    def _ensure_local_model(self) -> bool:
+        """
+        延迟加载BGE-M3本地模型
+
+        首次调用本地嵌入时才加载模型，避免启动时因模型下载卡住。
+        模型加载后会缓存在内存中，后续调用直接使用缓存。
+        """
+        if self._local_model_loaded:
+            return self._local_model is not None
+
+        self._local_model_loaded = True
+        try:
+            from FlagEmbedding import BGEM3FlagModel
+            self._local_model = BGEM3FlagModel(
+                self._local_model_name,
+                use_fp16=True,
+            )
+            self._dimension = 1024
+            if self._mode == "auto":
+                self._mode = "local"
+            logger.info("BGE-M3 local model loaded successfully")
+            return True
+        except ImportError:
+            logger.info(
+                "FlagEmbedding not installed, local BGE-M3 unavailable. "
+                "Install with: pip install FlagEmbedding>=1.2.0"
+            )
+            if self._mode == "auto":
+                self._mode = "api"
+            return False
+        except Exception as e:
+            logger.warning(
+                "BGE-M3 local model init failed: %s. "
+                "Falling back to DashScope API mode. "
+                "If you want local model, ensure FlagEmbedding is installed: "
+                "pip install FlagEmbedding>=1.2.0",
+                str(e),
+            )
+            if self._mode == "auto":
+                self._mode = "api"
+            return False
+
+    def configure(
+        self,
+        api_key: str = "",
+        model_name: str = "text-embedding-v3",
+        dimension: int = 1024,
+        mode: str = "auto",
+    ) -> None:
+        """
+        配置嵌入管理器
+
+        Args:
+            api_key: DashScope API密钥
+            model_name: DashScope模型名称
+            dimension: 向量维度
+            mode: 嵌入模式（auto/local/api）
+        """
         self._api_key = api_key
         self._model_name = model_name
         self._dimension = dimension
+        if mode in ("auto", "local", "api"):
+            self._mode = mode
 
     def get_embedding(self, text: str) -> List[float]:
         """
         获取单个文本的向量表示
 
-        优先从缓存获取，缓存未命中时调用API计算。
-        对超过8192 Token的长文本进行截断处理。
+        优先从缓存获取，缓存未命中时根据模式选择计算方式。
 
         Args:
             text: 待向量化的文本
@@ -92,6 +161,50 @@ class EmbeddingManager(SingletonService):
         return [r[1] for r in results]
 
     def _compute_embedding(self, text: str) -> List[float]:
+        """根据当前模式计算单个文本的向量"""
+        if self._mode in ("local", "auto") and self._ensure_local_model():
+            return self._compute_local_embedding(text)
+        return self._compute_api_embedding(text)
+
+    def _compute_embeddings_batch(self, texts: List[str]) -> List[List[float]]:
+        """根据当前模式批量计算文本向量"""
+        if self._mode in ("local", "auto") and self._ensure_local_model():
+            return self._compute_local_embeddings_batch(texts)
+        return self._compute_api_embeddings_batch(texts)
+
+    def _compute_local_embedding(self, text: str) -> List[float]:
+        """使用BGE-M3本地模型计算向量"""
+        try:
+            result = self._local_model.encode(
+                [text],
+                return_dense=True,
+                return_sparse=False,
+                return_colbert_vecs=False,
+            )
+            dense_vecs = result["dense_vecs"]
+            return dense_vecs[0].tolist()
+        except Exception as e:
+            logger.error("BGE-M3 local embedding failed: %s", str(e))
+            return self._compute_api_embedding(text)
+
+    def _compute_local_embeddings_batch(self, texts: List[str]) -> List[List[float]]:
+        """使用BGE-M3本地模型批量计算向量"""
+        try:
+            result = self._local_model.encode(
+                texts,
+                return_dense=True,
+                return_sparse=False,
+                return_colbert_vecs=False,
+                batch_size=12,
+            )
+            dense_vecs = result["dense_vecs"]
+            return [vec.tolist() for vec in dense_vecs]
+        except Exception as e:
+            logger.error("BGE-M3 local batch embedding failed: %s", str(e))
+            return self._compute_api_embeddings_batch(texts)
+
+    def _compute_api_embedding(self, text: str) -> List[float]:
+        """使用DashScope API计算向量"""
         try:
             import dashscope
             dashscope.api_key = self._api_key
@@ -114,7 +227,8 @@ class EmbeddingManager(SingletonService):
             logger.error("Embedding computation failed: %s", str(e))
             return self._mock_embedding()
 
-    def _compute_embeddings_batch(self, texts: List[str]) -> List[List[float]]:
+    def _compute_api_embeddings_batch(self, texts: List[str]) -> List[List[float]]:
+        """使用DashScope API批量计算向量"""
         try:
             import dashscope
             dashscope.api_key = self._api_key
@@ -153,9 +267,16 @@ class EmbeddingManager(SingletonService):
     def dimension(self) -> int:
         return self._dimension
 
+    @property
+    def mode(self) -> str:
+        return self._mode
+
     def get_stats(self) -> Dict[str, Any]:
         return {
             "embedding_count": self._embedding_count,
             "cache_size": self._cache.size(),
             "dimension": self._dimension,
+            "mode": self._mode,
+            "model_name": self._model_name,
+            "local_model_available": self._local_model is not None,
         }

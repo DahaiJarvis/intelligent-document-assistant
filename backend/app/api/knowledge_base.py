@@ -480,13 +480,15 @@ def reprocess_document(kb_id, doc_id):
         from app.extensions import db
         db.session.commit()
 
-        from app.services.knowledge_base_service import KnowledgeBaseService
-        kb_service = KnowledgeBaseService()
-        kb_service.reprocess_document(kb_id, doc_id)
+        from app.tasks import reprocess_document_task
+        reprocess_document_task.delay(
+            document_id=doc_id,
+            knowledge_base_id=kb_id,
+        )
 
-        return jsonify({"code": 200, "message": "重新处理完成"})
+        return jsonify({"code": 200, "message": "已提交重新处理任务"})
     except Exception as e:
-        return jsonify({"code": 500, "message": f"重新处理失败: {str(e)}"}), 500
+        return jsonify({"code": 500, "message": f"提交重新处理任务失败: {str(e)}"}), 500
 
 
 @kb_bp.route("/<kb_id>/documents/<doc_id>", methods=["GET"])

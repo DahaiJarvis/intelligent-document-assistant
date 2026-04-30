@@ -251,41 +251,4 @@ export const multimodalApi = {
   supportedFormats: () => api.get('/multimodal/supported-formats'),
 }
 
-export const financialApi = {
-  analyzeContract: (data) => api.post('/financial/contract/analyze', data),
-  parseReport: (data) => api.post('/financial/report/parse', data),
-  parseCreditReport: (data) => api.post('/financial/credit/parse', data),
-  getOntology: (params) => api.get('/financial/ontology', { params }),
-  getContractTypes: () => api.get('/financial/contract-types'),
-  getRiskRules: (params) => api.get('/financial/risk-rules', { params }),
-}
-
-export const legalApi = {
-  compareVersions: (data) => api.post('/legal/contract/compare', data),
-  matchCases: (data) => api.post('/legal/case/match', data),
-  annotateRisks: (data) => api.post('/legal/contract/annotate', data),
-  getOntology: (params) => api.get('/legal/ontology', { params }),
-  getContractTypes: () => api.get('/legal/contract-types'),
-  getRiskRules: (params) => api.get('/legal/risk-rules', { params }),
-  getCaseCauses: () => api.get('/legal/case-causes'),
-  getCases: () => api.get('/legal/cases'),
-}
-
-export const complianceApi = {
-  detectPii: (data) => api.post('/compliance/pii/detect', data),
-  getPiiTypes: () => api.get('/compliance/pii/types'),
-  maskPii: (data) => api.post('/compliance/pii/mask', data),
-  getMaskStrategies: () => api.get('/compliance/mask/strategies'),
-  getMaskScenarios: () => api.get('/compliance/mask/scenarios'),
-  auditDocument: (data) => api.post('/compliance/audit', data),
-  getRules: (params) => api.get('/compliance/rules', { params }),
-  getRuleCategories: () => api.get('/compliance/rules/categories'),
-  getRuleCount: () => api.get('/compliance/rules/count'),
-  grantPermission: (data) => api.post('/compliance/permission/grant', data),
-  revokePermission: (data) => api.post('/compliance/permission/revoke', data),
-  checkPermission: (params) => api.get('/compliance/permission/check', { params }),
-  getDocumentPermissions: (documentId, params) => api.get(`/compliance/permission/document/${documentId}`, { params }),
-  getPermissionLogs: (params) => api.get('/compliance/permission/logs', { params }),
-}
-
 export default api

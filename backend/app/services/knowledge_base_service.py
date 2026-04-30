@@ -382,22 +382,84 @@ class KnowledgeBaseService:
         if doc is None:
             raise ValueError("文档不存在")
 
-        from app.core.incremental_index_updater import IncrementalIndexUpdater
-        updater = IncrementalIndexUpdater.get_instance()
-        stats = updater.update_document_index(
-            knowledge_base_id=kb_id,
-            document_id=doc_id,
-            file_path=doc.file_path,
-            file_type=doc.file_type,
-            metadata={"document_id": doc_id, "knowledge_base_id": kb_id, "filename": doc.original_filename},
-        )
+        kb = KnowledgeBase.query.get(kb_id)
 
+        from app.models.chunk_registry import ChunkRegistry as CR
+        from app.core.vector_store import VectorStore
+
+        vector_store = VectorStore.get_instance()
+
+        old_chunk_count = doc.chunk_count or 0
+        old_registries = CR.query.filter_by(document_id=doc_id).all()
+        for cr in old_registries:
+            if cr.vector_id:
+                try:
+                    vector_store.delete_document(kb_id, cr.vector_id)
+                except Exception:
+                    pass
+            db.session.delete(cr)
+        db.session.flush()
+
+        processor = DocumentProcessor.get_instance()
+        parsed = processor.parse_document(doc.file_path, doc.file_type)
+
+        chunk_kwargs = {
+            "text": parsed["text"],
+            "strategy": kb.chunk_strategy if kb else "by_semantic",
+            "chunk_size": kb.chunk_size if kb else 512,
+            "chunk_overlap": kb.chunk_overlap if kb else 50,
+            "metadata": {
+                "document_id": doc_id,
+                "knowledge_base_id": kb_id,
+                "filename": doc.original_filename,
+            },
+        }
+        if parsed.get("sections"):
+            chunk_kwargs["sections"] = parsed["sections"]
+
+        chunks = processor.chunk_text(**chunk_kwargs)
+
+        chunk_docs = [
+            {
+                "id": f"{doc_id}_chunk_{i}",
+                "content": chunk["content"],
+                "metadata": chunk["metadata"],
+            }
+            for i, chunk in enumerate(chunks)
+        ]
+
+        retriever = DeepFusionRetriever.get_instance()
+        retriever.build_index(kb_id, chunk_docs)
+
+        for i, chunk in enumerate(chunks):
+            content_hash = chunk.get("content_hash") or generate_hash(chunk.get("content", ""))
+            reg = CR(
+                id=str(uuid.uuid4()),
+                document_id=doc_id,
+                knowledge_base_id=kb_id,
+                chunk_index=i,
+                content_hash=content_hash,
+                chunk_strategy=kb.chunk_strategy if kb else "by_semantic",
+                index_status="indexed",
+                vector_id=f"{doc_id}_chunk_{i}",
+                bm25_indexed=True,
+                kg_indexed=True,
+            )
+            db.session.add(reg)
+
+        doc.chunk_count = len(chunks)
         doc.status = "completed"
         doc.error_message = None
         doc.index_version += 1
+
+        if kb:
+            kb.total_chunks = max(0, kb.total_chunks - old_chunk_count) + len(chunks)
+
         db.session.commit()
 
-        return stats
+        logger.info("Document reprocessed: %s (%d chunks)", doc.original_filename, len(chunks))
+
+        return {"added": len(chunks), "modified": 0, "deleted": 0, "unchanged": 0}
 
     def get_documents(self, kb_id: str, page: int = 1, per_page: int = 20) -> Dict:
         pagination = Document.query.filter_by(

@@ -24,18 +24,57 @@
     </div>
 
     <div class="docs-toolbar" v-if="docTreeData.length > 0">
-      <el-input
-        v-model="filterText"
-        placeholder="搜索文档名称..."
-        clearable
-        prefix-icon="Search"
-        class="filter-input"
-      />
+      <div class="toolbar-left">
+        <el-input
+          v-model="filterText"
+          placeholder="搜索文档名称..."
+          clearable
+          prefix-icon="Search"
+          class="filter-input"
+        />
+        <el-select
+          v-model="statusFilter"
+          placeholder="文档状态"
+          clearable
+          class="status-filter"
+        >
+          <el-option label="已完成" value="completed" />
+          <el-option label="处理中" value="processing" />
+          <el-option label="待处理" value="pending" />
+          <el-option label="处理失败" value="failed" />
+        </el-select>
+      </div>
       <div class="toolbar-actions">
         <el-button text size="small" @click="expandAll">全部展开</el-button>
         <el-button text size="small" @click="collapseAll">全部折叠</el-button>
-        <el-divider direction="vertical" />
-        <span class="doc-stats">共 {{ totalDocCount }} 个文档，{{ totalFolderCount }} 个文件夹</span>
+      </div>
+    </div>
+
+    <div class="docs-stats-bar" v-if="docTreeData.length > 0">
+      <div class="stat-item">
+        <span class="stat-value">{{ totalDocCount }}</span>
+        <span class="stat-label">文档总数</span>
+      </div>
+      <div class="stat-item stat-success">
+        <span class="stat-value">{{ completedCount }}</span>
+        <span class="stat-label">已处理</span>
+      </div>
+      <div class="stat-item stat-warning">
+        <span class="stat-value">{{ processingCount }}</span>
+        <span class="stat-label">处理中</span>
+      </div>
+      <div class="stat-item stat-danger">
+        <span class="stat-value">{{ failedCount }}</span>
+        <span class="stat-label">处理失败</span>
+      </div>
+      <div class="stat-item stat-info">
+        <span class="stat-value">{{ pendingCount }}</span>
+        <span class="stat-label">待处理</span>
+      </div>
+      <div class="stat-divider"></div>
+      <div class="stat-item">
+        <span class="stat-value">{{ totalChunkCount }}</span>
+        <span class="stat-label">总切片数</span>
       </div>
     </div>
 
@@ -260,6 +299,7 @@ const selectedFolderIds = ref([])
 const batchDeleting = ref(false)
 const treeRef = ref(null)
 const filterText = ref('')
+const statusFilter = ref('')
 
 const showUploadDialog = ref(false)
 const uploading = ref(false)
@@ -330,8 +370,72 @@ const totalFolderCount = computed(() => {
 
 const checkedCount = computed(() => selectedDocIds.value.length + selectedFolderIds.value.length)
 
-watch(filterText, (val) => {
-  treeRef.value?.filter(val)
+const completedCount = computed(() => {
+  let count = 0
+  function walk(nodes) {
+    for (const n of nodes) {
+      if (!n.is_folder && n.status === 'completed') count++
+      if (n.children) walk(n.children)
+    }
+  }
+  walk(docTreeData.value)
+  return count
+})
+
+const processingCount = computed(() => {
+  let count = 0
+  function walk(nodes) {
+    for (const n of nodes) {
+      if (!n.is_folder && n.status === 'processing') count++
+      if (n.children) walk(n.children)
+    }
+  }
+  walk(docTreeData.value)
+  return count
+})
+
+const failedCount = computed(() => {
+  let count = 0
+  function walk(nodes) {
+    for (const n of nodes) {
+      if (!n.is_folder && n.status === 'failed') count++
+      if (n.children) walk(n.children)
+    }
+  }
+  walk(docTreeData.value)
+  return count
+})
+
+const pendingCount = computed(() => {
+  let count = 0
+  function walk(nodes) {
+    for (const n of nodes) {
+      if (!n.is_folder && n.status === 'pending') count++
+      if (n.children) walk(n.children)
+    }
+  }
+  walk(docTreeData.value)
+  return count
+})
+
+const totalChunkCount = computed(() => {
+  let count = 0
+  function walk(nodes) {
+    for (const n of nodes) {
+      if (!n.is_folder) count += (n.chunk_count || 0)
+      if (n.children) walk(n.children)
+    }
+  }
+  walk(docTreeData.value)
+  return count
+})
+
+watch(filterText, () => {
+  treeRef.value?.filter('')
+})
+
+watch(statusFilter, () => {
+  treeRef.value?.filter('')
 })
 
 onMounted(async () => {
@@ -381,11 +485,12 @@ async function loadDocs() {
 }
 
 function filterNode(value, data) {
-  if (!value) return true
-  const keyword = value.toLowerCase()
-  if (data.label?.toLowerCase().includes(keyword)) return true
-  if (data.short_name?.toLowerCase().includes(keyword)) return true
-  return false
+  if (data.is_folder) return true
+  const statusMatch = !statusFilter.value || data.status === statusFilter.value
+  if (!filterText.value) return statusMatch
+  const keyword = filterText.value.toLowerCase()
+  const textMatch = (data.label?.toLowerCase().includes(keyword)) || (data.short_name?.toLowerCase().includes(keyword))
+  return textMatch && statusMatch
 }
 
 function expandAll() {
@@ -792,20 +897,77 @@ async function handleUpload() {
   flex-shrink: 0;
 }
 
+.toolbar-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
 .filter-input {
-  width: 260px;
+  width: 240px;
+}
+
+.status-filter {
+  width: 130px;
+}
+
+.docs-stats-bar {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  padding: 12px 16px;
+  margin-bottom: 12px;
+  background: var(--el-bg-color);
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 10px;
+  flex-shrink: 0;
+}
+
+.stat-item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+
+.stat-item .stat-value {
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--el-text-color-primary);
+  line-height: 1.2;
+}
+
+.stat-item .stat-label {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+
+.stat-item.stat-success .stat-value {
+  color: var(--el-color-success);
+}
+
+.stat-item.stat-warning .stat-value {
+  color: var(--el-color-warning);
+}
+
+.stat-item.stat-danger .stat-value {
+  color: var(--el-color-danger);
+}
+
+.stat-item.stat-info .stat-value {
+  color: var(--el-color-info);
+}
+
+.stat-divider {
+  width: 1px;
+  height: 32px;
+  background: var(--el-border-color-lighter);
 }
 
 .toolbar-actions {
   display: flex;
   align-items: center;
   gap: 4px;
-}
-
-.doc-stats {
-  font-size: 13px;
-  color: var(--el-text-color-secondary);
-  margin-left: 8px;
 }
 
 .docs-content {
@@ -958,21 +1120,9 @@ async function handleUpload() {
   align-items: center;
   gap: 8px;
   flex-shrink: 0;
-  opacity: 0;
-  transition: opacity 0.15s ease;
-}
-
-.doc-tree-node:hover .node-right {
-  opacity: 1;
 }
 
 .folder-right {
-  opacity: 0;
-  transition: opacity 0.15s ease;
-}
-
-.doc-tree-node:hover .folder-right {
-  opacity: 1;
 }
 
 .status-tag {

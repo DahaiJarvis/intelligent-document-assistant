@@ -10,11 +10,12 @@ from app.core.embedding_manager import EmbeddingManager
 from app.core.vector_store import VectorStore
 from app.core.bm25_index import BM25Index
 from app.core.knowledge_graph import KnowledgeGraph
+from app.services.base import SingletonService
 from app.utils.logger import logger
 from app.utils.helpers import generate_hash
 
 
-class IncrementalIndexUpdater:
+class IncrementalIndexUpdater(SingletonService):
     """
     增量索引更新器 - 只更新发生变化的文档分块
 
@@ -37,7 +38,7 @@ class IncrementalIndexUpdater:
     5. 对deleted分块：从索引中删除 → 删除记录
     """
 
-    def __init__(self):
+    def initialize(self):
         self._doc_processor = DocumentProcessor.get_instance()
         self._retriever = DeepFusionRetriever.get_instance()
         self._embedding_manager = EmbeddingManager.get_instance()
@@ -70,16 +71,20 @@ class IncrementalIndexUpdater:
         text = parsed["text"]
         doc_hash = parsed["content_hash"]
 
-        chunks = self._doc_processor.chunk_text(
-            text=text,
-            strategy="by_semantic",
-            metadata={
+        chunk_kwargs = {
+            "text": text,
+            "strategy": "by_semantic",
+            "metadata": {
                 **(metadata or {}),
                 "document_id": document_id,
                 "knowledge_base_id": knowledge_base_id,
                 "document_hash": doc_hash,
             },
-        )
+        }
+        if parsed.get("sections"):
+            chunk_kwargs["sections"] = parsed["sections"]
+
+        chunks = self._doc_processor.chunk_text(**chunk_kwargs)
 
         existing_chunks = ChunkRegistry.query.filter_by(
             document_id=document_id

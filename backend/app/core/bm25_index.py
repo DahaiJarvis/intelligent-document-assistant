@@ -27,7 +27,22 @@ class BM25Index(SingletonService):
         self._indexes: Dict[str, Dict] = {}
         self._k1 = 1.5
         self._b = 0.75
-        logger.info("BM25Index initialized")
+        self._jieba_available = False
+        self._init_jieba()
+        logger.info("BM25Index initialized (jieba=%s)", self._jieba_available)
+
+    def _init_jieba(self) -> None:
+        """初始化jieba分词器"""
+        try:
+            import jieba
+            jieba.setLogLevel(jieba.logging.INFO)
+            self._jieba_available = True
+        except ImportError:
+            logger.warning(
+                "jieba not installed, Chinese tokenization will be limited. "
+                "Install with: pip install jieba>=0.42.1"
+            )
+            self._jieba_available = False
 
     def build_index(self, knowledge_base_id: str, documents: List[Dict[str, Any]]) -> None:
         """
@@ -179,6 +194,33 @@ class BM25Index(SingletonService):
 
     @staticmethod
     def _tokenize(text: str) -> List[str]:
-        text = text.lower()
-        tokens = re.findall(r"[\w]+", text)
+        """
+        中文分词 - 使用jieba进行精确中文分词
+
+        分词策略：
+        1. jieba可用时：使用jieba精确模式分词，支持中文词语级匹配
+        2. jieba不可用时：回退到字符级正则分词
+
+        jieba分词效果示例：
+        - "知识库管理系统" -> ["知识库", "管理", "系统"]
+        - "检索增强生成" -> ["检索", "增强", "生成"]
+        - "RAG技术" -> ["RAG", "技术"]
+        """
+        if not text or not text.strip():
+            return []
+
+        try:
+            import jieba
+            tokens = list(jieba.cut(text.strip()))
+            filtered = [
+                t.strip().lower()
+                for t in tokens
+                if t.strip() and len(t.strip()) > 0
+            ]
+            return filtered
+        except ImportError:
+            pass
+
+        text_lower = text.lower()
+        tokens = re.findall(r"[\w]+", text_lower)
         return tokens

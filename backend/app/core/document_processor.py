@@ -43,7 +43,34 @@ class DocumentProcessor(SingletonService):
         self._chunk_size = 512
         self._chunk_overlap = 50
         self._similarity_threshold = 0.5
+        self._advanced_parser = None
+        self._init_advanced_parser()
         logger.info("DocumentProcessor initialized")
+
+    def _init_advanced_parser(self) -> None:
+        """初始化高级文档解析器(MinerU/Unstructured)"""
+        try:
+            from app.core.advanced_parser import AdvancedDocumentParser
+            self._advanced_parser = AdvancedDocumentParser()
+            available_engines = [
+                e["name"] for e in self._advanced_parser.get_available_engines()
+                if e["available"] and e["name"] != "builtin"
+            ]
+            if available_engines:
+                logger.info("Advanced parser available, engines: %s", available_engines)
+            else:
+                logger.info(
+                    "No advanced parser engine available, using builtin parser. "
+                    "For better PDF parsing, install MinerU: pip install magic-pdf[full] "
+                    "or Unstructured: pip install 'unstructured[all-docs]'"
+                )
+        except Exception as e:
+            logger.warning(
+                "Advanced parser init failed: %s. Using builtin parser. "
+                "For better PDF parsing, install MinerU: pip install magic-pdf[full]",
+                str(e),
+            )
+            self._advanced_parser = None
 
     def configure(self, chunk_size: int = 512, chunk_overlap: int = 50, similarity_threshold: float = 0.5):
         self._chunk_size = chunk_size
@@ -54,14 +81,15 @@ class DocumentProcessor(SingletonService):
         """
         解析文档，提取纯文本内容和元数据
 
-        根据文件类型选择对应的解析器，提取文本后进行清洗。
+        优先使用高级解析器(MinerU/Unstructured)，支持表格结构化、公式识别、OCR等。
+        高级解析器不可用时回退到内置基础解析器。
 
         Args:
             file_path: 文档文件路径
             file_type: 文件类型，None时自动检测
 
         Returns:
-            包含text、metadata、content_hash的字典
+            包含text、metadata、content_hash、sections的字典
         """
         if not os.path.exists(file_path):
             raise FileNotFoundError(f"File not found: {file_path}")
@@ -72,49 +100,99 @@ class DocumentProcessor(SingletonService):
         if file_type not in self.SUPPORTED_TYPES:
             raise ValueError(f"Unsupported file type: {file_type}")
 
-        parsers = {
-            "pdf": self._parse_pdf,
-            "docx": self._parse_docx,
-            "doc": self._parse_docx,
-            "xlsx": self._parse_xlsx,
-            "xls": self._parse_xlsx,
-            "md": self._parse_markdown,
-            "txt": self._parse_text,
-            "csv": self._parse_csv,
-        }
-
-        parser = parsers.get(file_type, self._parse_text)
         start_time = time.time()
         parse_status = "success"
-        try:
-            text = parser(file_path)
-        except Exception as e:
-            parse_status = "error"
-            raise
-        finally:
+        parser_name = "builtin"
+        sections = None
+
+        advanced_result = self._try_advanced_parse(file_path, file_type)
+        if advanced_result is not None:
+            text = advanced_result["text"]
+            sections = advanced_result.get("sections")
+            parser_name = advanced_result.get("metadata", {}).get("parser", "advanced")
+        else:
+            parsers = {
+                "pdf": self._parse_pdf,
+                "docx": self._parse_docx,
+                "doc": self._parse_docx,
+                "xlsx": self._parse_xlsx,
+                "xls": self._parse_xlsx,
+                "md": self._parse_markdown,
+                "txt": self._parse_text,
+                "csv": self._parse_csv,
+            }
+
+            parser = parsers.get(file_type, self._parse_text)
             try:
-                from app.core.metrics import record_document_parse
-                record_document_parse(
-                    file_type=file_type,
-                    parser=parser.__name__,
-                    duration=time.time() - start_time,
-                    status=parse_status,
-                )
-            except Exception:
-                pass
+                text = parser(file_path)
+                parser_name = parser.__name__
+            except Exception as e:
+                parse_status = "error"
+                raise
+            finally:
+                try:
+                    from app.core.metrics import record_document_parse
+                    record_document_parse(
+                        file_type=file_type,
+                        parser=parser_name,
+                        duration=time.time() - start_time,
+                        status=parse_status,
+                    )
+                except Exception:
+                    pass
+
         text = self._clean_text(text)
         content_hash = generate_hash(text)
 
-        return {
+        result = {
             "text": text,
             "metadata": {
                 "file_path": file_path,
                 "file_type": file_type,
                 "file_size": os.path.getsize(file_path),
                 "content_hash": content_hash,
+                "parser": parser_name,
             },
             "content_hash": content_hash,
         }
+
+        if sections:
+            result["sections"] = sections
+
+        return result
+
+    def _try_advanced_parse(self, file_path: str, file_type: str) -> Optional[Dict[str, Any]]:
+        """
+        尝试使用高级解析器(MinerU/Unstructured)解析文档
+
+        高级解析器提供：
+        - 表格结构化提取(行列解析、合并单元格、跨页合并)
+        - 公式识别(LaTeX提取)
+        - OCR支持(扫描版PDF)
+        - 文档结构化sections(标题/正文/表格/列表/公式)
+
+        Returns:
+            高级解析结果，失败返回None
+        """
+        if self._advanced_parser is None:
+            return None
+
+        try:
+            result = self._advanced_parser.parse(file_path, file_type)
+            if result and result.get("text", "").strip():
+                logger.info(
+                    "Advanced parser succeeded for %s (engine: %s)",
+                    os.path.basename(file_path),
+                    result.get("metadata", {}).get("parser", "unknown"),
+                )
+                return result
+        except Exception as e:
+            logger.warning(
+                "Advanced parser failed for %s: %s, falling back to builtin",
+                os.path.basename(file_path), str(e),
+            )
+
+        return None
 
     def chunk_text(
         self,
@@ -287,12 +365,17 @@ class DocumentProcessor(SingletonService):
 
     def _chunk_by_semantic(self, text: str, chunk_size: int, chunk_overlap: int) -> List[str]:
         """
-        语义分块 - 在语义相似度较低的位置进行分块
+        语义分块 - 基于嵌入相似度在语义断裂点进行分块
 
         算法流程：
         1. 按句子分割文本
-        2. 根据chunk_size合并句子形成分块
-        3. 支持chunk_overlap重叠以保持上下文连贯性
+        2. 计算相邻句子的语义相似度（使用嵌入向量余弦相似度）
+        3. 在相似度低于阈值的位置进行分块
+        4. 合并过小的分块，拆分过大的分块
+
+        与固定大小分块的区别：
+        - 固定大小分块不考虑语义边界，可能切断完整语义
+        - 语义分块在语义断裂点切分，保持每个分块的语义完整性
         """
         sentences = self._split_sentences(text)
         if len(sentences) <= 1:
@@ -301,6 +384,142 @@ class DocumentProcessor(SingletonService):
         if len(sentences) <= 3:
             return [text]
 
+        similarity_scores = self._compute_sentence_similarities(sentences)
+
+        if similarity_scores:
+            chunks = self._split_by_semantic_breaks(
+                sentences, similarity_scores, chunk_size, chunk_overlap,
+            )
+            if chunks:
+                return chunks
+
+        return self._chunk_by_fixed_size(text, chunk_size, chunk_overlap)
+
+    def _compute_sentence_similarities(self, sentences: List[str]) -> List[float]:
+        """
+        计算相邻句子的语义相似度
+
+        使用EmbeddingManager生成句子向量，计算余弦相似度。
+        相似度低的位置表示语义断裂点，适合作为分块边界。
+        """
+        try:
+            from app.core.embedding_manager import EmbeddingManager
+            em = EmbeddingManager.get_instance()
+
+            embeddings = em.get_embeddings(sentences)
+
+            similarities = []
+            for i in range(len(embeddings) - 1):
+                sim = self._cosine_similarity(embeddings[i], embeddings[i + 1])
+                similarities.append(sim)
+            return similarities
+        except Exception as e:
+            logger.debug("Semantic similarity computation failed: %s", str(e))
+            return []
+
+    @staticmethod
+    def _cosine_similarity(vec1: List[float], vec2: List[float]) -> float:
+        """计算两个向量的余弦相似度"""
+        if not vec1 or not vec2 or len(vec1) != len(vec2):
+            return 0.0
+        dot = sum(a * b for a, b in zip(vec1, vec2))
+        norm1 = sum(a * a for a in vec1) ** 0.5
+        norm2 = sum(b * b for b in vec2) ** 0.5
+        if norm1 == 0 or norm2 == 0:
+            return 0.0
+        return dot / (norm1 * norm2)
+
+    def _split_by_semantic_breaks(
+        self,
+        sentences: List[str],
+        similarities: List[float],
+        chunk_size: int,
+        chunk_overlap: int,
+    ) -> List[str]:
+        """
+        根据语义断裂点分割文本
+
+        断裂点判定：相似度低于均值减一个标准差的位置
+        """
+        if not similarities:
+            return []
+
+        mean_sim = sum(similarities) / len(similarities)
+        std_sim = (sum((s - mean_sim) ** 2 for s in similarities) / len(similarities)) ** 0.5
+        threshold = mean_sim - std_sim
+
+        break_points = []
+        for i, sim in enumerate(similarities):
+            if sim < threshold:
+                break_points.append(i + 1)
+
+        chunks = []
+        current_sentences = []
+        current_len = 0
+
+        for i, sentence in enumerate(sentences):
+            is_break = i in break_points
+            sentence_len = len(sentence)
+
+            if is_break and current_sentences and current_len + sentence_len > chunk_size * 0.3:
+                chunk_text = "".join(current_sentences)
+                if chunk_text.strip():
+                    chunks.append(chunk_text.strip())
+                if chunk_overlap > 0 and current_sentences:
+                    overlap_text = chunk_text[-chunk_overlap:] if len(chunk_text) > chunk_overlap else chunk_text
+                    current_sentences = [overlap_text, sentence]
+                    current_len = len(overlap_text) + sentence_len
+                else:
+                    current_sentences = [sentence]
+                    current_len = sentence_len
+            elif current_len + sentence_len > chunk_size and current_sentences:
+                chunk_text = "".join(current_sentences)
+                if chunk_text.strip():
+                    chunks.append(chunk_text.strip())
+                if chunk_overlap > 0 and current_sentences:
+                    overlap_text = chunk_text[-chunk_overlap:] if len(chunk_text) > chunk_overlap else chunk_text
+                    current_sentences = [overlap_text, sentence]
+                    current_len = len(overlap_text) + sentence_len
+                else:
+                    current_sentences = [sentence]
+                    current_len = sentence_len
+            else:
+                current_sentences.append(sentence)
+                current_len += sentence_len
+
+        if current_sentences:
+            chunk_text = "".join(current_sentences)
+            if chunk_text.strip():
+                chunks.append(chunk_text.strip())
+
+        return self._merge_small_chunks(chunks, chunk_size)
+
+    def _merge_small_chunks(self, chunks: List[str], chunk_size: int) -> List[str]:
+        """合并过小的分块（小于chunk_size的20%）"""
+        if not chunks:
+            return chunks
+
+        min_size = chunk_size * 0.2
+        merged = []
+        i = 0
+
+        while i < len(chunks):
+            current = chunks[i]
+            while (
+                i + 1 < len(chunks)
+                and len(current) < min_size
+                and len(current) + len(chunks[i + 1]) <= chunk_size * 1.5
+            ):
+                i += 1
+                current = current + "\n" + chunks[i]
+            merged.append(current)
+            i += 1
+
+        return merged
+
+    def _chunk_by_fixed_size(self, text: str, chunk_size: int, chunk_overlap: int) -> List[str]:
+        """固定大小分块 - 作为语义分块的降级方案"""
+        sentences = self._split_sentences(text)
         chunks = []
         current_text = ""
         for sentence in sentences:
@@ -710,24 +929,126 @@ class DocumentProcessor(SingletonService):
 
     @staticmethod
     def _clean_text(text: str) -> str:
-        text = re.sub(r"\s+", " ", text)
-        text = re.sub(r"\x00", "", text)
+        """
+        文本清洗 - 去除控制字符、零宽字符、多余空白、页眉页脚、乱码
+
+        清洗步骤：
+        1. 去除控制字符和零宽字符
+        2. 去除页眉页脚（重复出现的短行）
+        3. 修复PDF常见乱码模式
+        4. 合并多余空白
+        """
+        text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", text)
+        text = re.sub(r"\ufeff", "", text)
+        text = re.sub(r"[\u200b-\u200f\u2028-\u202f\u2060\u2066-\u2069]", "", text)
+
+        text = DocumentProcessor._remove_headers_footers(text)
+        text = DocumentProcessor._fix_pdf_garbled(text)
+
+        text = re.sub(r"[ \t]+", " ", text)
+        text = re.sub(r"\n{3,}", "\n\n", text)
         text = text.strip()
+        return text
+
+    @staticmethod
+    def _remove_headers_footers(text: str) -> str:
+        """
+        去除页眉页脚
+
+        检测逻辑：
+        1. 按空行分割页面
+        2. 统计每页首行和末行的出现频率
+        3. 出现频率超过50%的短行（<80字符）判定为页眉/页脚
+        """
+        pages = re.split(r"\n\s*\n\s*\n", text)
+        if len(pages) < 3:
+            return text
+
+        header_counter = {}
+        footer_counter = {}
+        for page in pages:
+            lines = page.strip().split("\n")
+            if len(lines) < 3:
+                continue
+            first_line = lines[0].strip()
+            last_line = lines[-1].strip()
+            if first_line and len(first_line) < 80:
+                header_counter[first_line] = header_counter.get(first_line, 0) + 1
+            if last_line and len(last_line) < 80:
+                footer_counter[last_line] = footer_counter.get(last_line, 0) + 1
+
+        threshold = len(pages) * 0.5
+        headers_to_remove = {
+            h for h, count in header_counter.items() if count >= threshold
+        }
+        footers_to_remove = {
+            f for f, count in footer_counter.items() if count >= threshold
+        }
+
+        if not headers_to_remove and not footers_to_remove:
+            return text
+
+        cleaned_pages = []
+        for page in pages:
+            lines = page.strip().split("\n")
+            if len(lines) < 3:
+                cleaned_pages.append(page)
+                continue
+            if lines[0].strip() in headers_to_remove:
+                lines = lines[1:]
+            if lines and lines[-1].strip() in footers_to_remove:
+                lines = lines[:-1]
+            cleaned_pages.append("\n".join(lines))
+
+        return "\n\n\n".join(cleaned_pages)
+
+    @staticmethod
+    def _fix_pdf_garbled(text: str) -> str:
+        """
+        修复PDF常见乱码模式
+
+        常见乱码模式：
+        1. 连续乱码字符（如\ufffd\ufffd\ufffd）
+        2. 字符间多余空格（如"中 国 人" → "中国人"）
+        3. PDF编码异常（如CMap映射错误产生的乱码片段）
+        """
+        text = re.sub(r"\ufffd{2,}", "", text)
+
+        text = re.sub(
+            r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])",
+            "",
+            text,
+        )
+
+        text = re.sub(r"[\u0000-\u0008\u000b\u000c\u000e-\u001f]", "", text)
+
         return text
 
     def _parse_pdf(self, file_path: str) -> str:
         try:
-            from PyPDF2 import PdfReader
-            reader = PdfReader(file_path)
+            import pymupdf
+            doc = pymupdf.open(file_path)
             texts = []
-            for page in reader.pages:
-                page_text = page.extract_text()
+            for page in doc:
+                page_text = page.get_text("text")
                 if page_text:
                     texts.append(page_text)
+            doc.close()
             return "\n\n".join(texts)
         except ImportError:
-            logger.warning("PyPDF2 not installed")
-            return ""
+            logger.warning("pymupdf not installed, fallback to PyPDF2")
+            try:
+                from PyPDF2 import PdfReader
+                reader = PdfReader(file_path)
+                texts = []
+                for page in reader.pages:
+                    page_text = page.extract_text()
+                    if page_text:
+                        texts.append(page_text)
+                return "\n\n".join(texts)
+            except ImportError:
+                logger.warning("pymupdf and PyPDF2 both not installed")
+                return ""
 
     def _parse_docx(self, file_path: str) -> str:
         try:

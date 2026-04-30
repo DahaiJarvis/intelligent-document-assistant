@@ -39,18 +39,6 @@
           <el-icon><Share /></el-icon>
           <span>{{ t('nav.graph') }}</span>
         </el-menu-item>
-        <el-menu-item index="/finance">
-          <el-icon><Money /></el-icon>
-          <span>{{ t('nav.finance') }}</span>
-        </el-menu-item>
-        <el-menu-item index="/legal">
-          <el-icon><Briefcase /></el-icon>
-          <span>{{ t('nav.legal') }}</span>
-        </el-menu-item>
-        <el-menu-item index="/compliance">
-          <el-icon><Lock /></el-icon>
-          <span>{{ t('nav.compliance') }}</span>
-        </el-menu-item>
         <el-menu-item v-if="authStore.isSuperAdmin" index="/users">
           <el-icon><UserFilled /></el-icon>
           <span>{{ t('nav.users') }}</span>
@@ -136,7 +124,7 @@ import ThemeSettings from '../components/common/ThemeSettings.vue'
 import {
   ChatDotRound, Folder, User, UserFilled, DataAnalysis,
   Share, Setting, Connection, Fold, Expand, Sunny, Moon,
-  Brush, SwitchButton, Money, Briefcase, Lock,
+  Brush, SwitchButton,
 } from '@element-plus/icons-vue'
 
 const route = useRoute()
