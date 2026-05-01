@@ -238,16 +238,17 @@ class DocumentProcessor(SingletonService):
         else:
             chunks = chunk_fn(text, chunk_size, chunk_overlap)
 
-        enriched_metadata = self._enrich_chunk_metadata(text, metadata)
+        enriched_metadata = self._enrich_chunk_metadata(text, metadata, full_text=text)
 
         result = []
         for i, chunk_data in enumerate(chunks):
             if isinstance(chunk_data, dict):
                 chunk_content = chunk_data["content"]
+                content_hash = generate_hash(chunk_content)
                 chunk_meta = dict(enriched_metadata)
                 chunk_meta["chunk_index"] = i
                 chunk_meta["chunk_strategy"] = strategy
-                chunk_meta["content_hash"] = generate_hash(chunk_content)
+                chunk_meta["content_hash"] = content_hash
                 for key in ("level", "chapter_title", "paragraph_index", "parent_chunk_index"):
                     if key in chunk_data:
                         chunk_meta[key] = chunk_data[key]
@@ -258,20 +259,21 @@ class DocumentProcessor(SingletonService):
                     "content": chunk_content,
                     "metadata": chunk_meta,
                     "chunk_index": i,
-                    "content_hash": generate_hash(chunk_content),
+                    "content_hash": content_hash,
                 })
             else:
                 chunk_content = chunk_data
+                content_hash = generate_hash(chunk_content)
                 chunk_meta = dict(enriched_metadata)
                 chunk_meta["chunk_index"] = i
                 chunk_meta["chunk_strategy"] = strategy
-                chunk_meta["content_hash"] = generate_hash(chunk_content)
+                chunk_meta["content_hash"] = content_hash
 
                 result.append({
                     "content": chunk_content,
                     "metadata": chunk_meta,
                     "chunk_index": i,
-                    "content_hash": generate_hash(chunk_content),
+                    "content_hash": content_hash,
                 })
 
         return result
@@ -280,13 +282,14 @@ class DocumentProcessor(SingletonService):
         self,
         text: str,
         base_metadata: Optional[Dict] = None,
+        full_text: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         为分块注入结构化元数据
 
         增强字段：
         - chapter_title: 所属章节标题（从文本结构推断）
-        - document_type: 文档类型标签
+        - document_type: 文档类型标签（基于完整文档推断，所有分块共享）
         - key_entities: 关键实体列表（基于规则提取）
         - timestamp: 处理时间戳
         """
@@ -297,7 +300,8 @@ class DocumentProcessor(SingletonService):
         metadata["timestamp"] = datetime.now(timezone.utc).isoformat()
 
         if "document_type" not in metadata:
-            metadata["document_type"] = self._infer_document_type(text)
+            doc_type_source = full_text if full_text else text
+            metadata["document_type"] = self._infer_document_type(doc_type_source)
 
         if "chapter_title" not in metadata:
             chapter = self._extract_chapter_title(text)
@@ -525,10 +529,18 @@ class DocumentProcessor(SingletonService):
 
             embeddings = em.get_embeddings(sentences)
 
-            similarities = []
-            for i in range(len(embeddings) - 1):
-                sim = self._cosine_similarity(embeddings[i], embeddings[i + 1])
-                similarities.append(sim)
+            try:
+                import numpy as np
+                mat = np.array(embeddings)
+                norms = np.linalg.norm(mat, axis=1, keepdims=True)
+                norms = np.where(norms == 0, 1, norms)
+                normalized = mat / norms
+                similarities = (normalized[:-1] * normalized[1:]).sum(axis=1).tolist()
+            except ImportError:
+                similarities = []
+                for i in range(len(embeddings) - 1):
+                    sim = self._cosine_similarity(embeddings[i], embeddings[i + 1])
+                    similarities.append(sim)
             return similarities
         except Exception as e:
             logger.debug("Semantic similarity computation failed: %s", str(e))

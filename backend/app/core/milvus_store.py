@@ -306,6 +306,44 @@ class MilvusAdapter:
         except Exception:
             return 0
 
+    def get_by_ids(
+        self,
+        collection_name: str,
+        doc_ids: List[str],
+    ) -> List[Dict[str, Any]]:
+        """
+        根据ID列表直接获取文档内容
+
+        Args:
+            collection_name: 集合名称
+            doc_ids: 文档ID列表
+
+        Returns:
+            文档内容列表
+        """
+        if not self.is_available or not doc_ids:
+            return []
+
+        try:
+            results = self._client.get(
+                collection_name=collection_name,
+                ids=doc_ids,
+                output_fields=["id", "content", "metadata"],
+            )
+
+            doc_list = []
+            if results:
+                for item in results:
+                    doc_list.append({
+                        "id": item.get("id", ""),
+                        "content": item.get("content", ""),
+                        "metadata": item.get("metadata", {}),
+                    })
+            return doc_list
+        except Exception as e:
+            logger.error("Milvus get_by_ids failed: %s", str(e))
+            return []
+
     def close(self) -> None:
         """关闭Milvus连接"""
         if self._client:

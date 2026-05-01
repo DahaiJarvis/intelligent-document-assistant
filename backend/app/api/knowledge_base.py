@@ -544,6 +544,9 @@ def reprocess_document(kb_id, doc_id):
     if not doc or doc.knowledge_base_id != kb_id:
         return jsonify({"code": 404, "message": "文档不存在"}), 404
 
+    if doc.status == "processing":
+        return jsonify({"code": 409, "message": "文档正在处理中，请等待当前处理完成后再提交"}), 409
+
     try:
         doc.status = "processing"
         doc.error_message = None

@@ -65,18 +65,18 @@ def _register_legacy_redirects(app):
 
 
 def _make_legacy_redirect(legacy_bp, old_prefix, new_prefix):
-    """为旧版API路径创建301重定向规则"""
+    """为旧版API路径创建307重定向规则"""
     rule_path = old_prefix.strip("/") + "/<path:subpath>"
 
     def redirect_view(subpath):
-        return redirect(f"/{new_prefix.strip('/')}/{subpath}", code=301)
+        return redirect(f"/{new_prefix.strip('/')}/{subpath}", code=307)
 
     endpoint_name = f"legacy_{old_prefix.strip('/').replace('/', '_')}"
-    legacy_bp.add_url_rule(f"/{rule_path}", endpoint=endpoint_name, view_func=redirect_view)
+    legacy_bp.add_url_rule(f"/{rule_path}", endpoint=endpoint_name, view_func=redirect_view, methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"])
 
     root_endpoint = f"legacy_{old_prefix.strip('/').replace('/', '_')}_root"
 
     def redirect_root():
-        return redirect(f"/{new_prefix.strip('/')}/", code=301)
+        return redirect(f"/{new_prefix.strip('/')}/", code=307)
 
-    legacy_bp.add_url_rule(f"/{old_prefix.strip('/')}/", endpoint=root_endpoint, view_func=redirect_root)
+    legacy_bp.add_url_rule(f"/{old_prefix.strip('/')}/", endpoint=root_endpoint, view_func=redirect_root, methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"])

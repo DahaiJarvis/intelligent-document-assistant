@@ -526,6 +526,7 @@ class GraphRAGEngine(SingletonService):
         knowledge_base_id: str,
         query: str,
         top_k: int = 5,
+        filter_metadata: Optional[Dict] = None,
     ) -> List[Dict[str, Any]]:
         """
         基于社区摘要的语义检索
@@ -540,6 +541,7 @@ class GraphRAGEngine(SingletonService):
             knowledge_base_id: 知识库ID
             query: 查询文本
             top_k: 返回最相关的K个社区
+            filter_metadata: 元数据过滤条件，如 {"document_id": "xxx"}
 
         Returns:
             社区检索结果列表，每个包含community_id、score、doc_ids
@@ -557,6 +559,14 @@ class GraphRAGEngine(SingletonService):
         if not query_tokens:
             return []
 
+        allowed_doc_ids = None
+        if filter_metadata and "document_id" in filter_metadata:
+            doc_id_filter = filter_metadata["document_id"]
+            if isinstance(doc_id_filter, dict) and "$in" in doc_id_filter:
+                allowed_doc_ids = set(doc_id_filter["$in"])
+            elif isinstance(doc_id_filter, str):
+                allowed_doc_ids = {doc_id_filter}
+
         scored_communities = []
         for cid, summary in summaries.items():
             score = self._compute_relevance_score(query_tokens, summary)
@@ -566,6 +576,11 @@ class GraphRAGEngine(SingletonService):
                 for entity in community_data.get("entities", []):
                     for did in entity.get("doc_ids", []):
                         doc_ids.add(did)
+
+                if allowed_doc_ids is not None:
+                    doc_ids = doc_ids & allowed_doc_ids
+                    if not doc_ids:
+                        continue
 
                 scored_communities.append({
                     "community_id": cid,

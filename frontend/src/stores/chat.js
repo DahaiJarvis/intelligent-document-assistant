@@ -53,6 +53,7 @@ export const useChatStore = defineStore('chat', () => {
           ...m,
           sources: typeof m.sources === 'string' ? safeParseJSON(m.sources) : (m.sources || []),
           agent_steps: m.agent_steps || [],
+          _sourcesExpanded: false,
         }))
       }
     } catch (e) {
@@ -110,6 +111,7 @@ export const useChatStore = defineStore('chat', () => {
     const response = await qaApi.askStream({
       query,
       knowledge_base_id: options.knowledgeBaseId || null,
+      document_ids: options.documentIds || [],
       session_id: currentSessionId.value,
       has_files: options.hasFiles || false,
       file_contexts: fileContexts,
@@ -319,6 +321,7 @@ export const useChatStore = defineStore('chat', () => {
       sources: sourceList,
       agent_steps: [...agentSteps.value],
       created_at: new Date().toISOString(),
+      _sourcesExpanded: false,
     })
   }
 

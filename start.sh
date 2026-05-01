@@ -20,6 +20,7 @@ MCP_PORT=${MCP_PORT:-9010}
 BACKEND_PID_FILE="${SCRIPT_DIR}/.backend.pid"
 FRONTEND_PID_FILE="${SCRIPT_DIR}/.frontend.pid"
 MCP_PID_FILE="${SCRIPT_DIR}/.mcp.pid"
+CELERY_PID_FILE="${SCRIPT_DIR}/.celery.pid"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -115,6 +116,41 @@ start_backend() {
     return 1
 }
 
+start_celery() {
+    log_step "启动Celery Worker..."
+    cd "${BACKEND_DIR}"
+
+    local python_cmd="python3"
+    if [ -d "venv" ]; then
+        python_cmd="venv/bin/python"
+    elif [ -d ".venv" ]; then
+        python_cmd=".venv/bin/python"
+    fi
+
+    rm -f "${SCRIPT_DIR}/celery.log"
+
+    nohup ${python_cmd} -m celery -A app.celery_app:celery worker \
+        --loglevel=info \
+        --pool=solo \
+        --without-heartbeat \
+        > "${SCRIPT_DIR}/celery.log" 2>&1 &
+    local pid=$!
+    echo "$pid" > "${CELERY_PID_FILE}"
+
+    local retries=10
+    while [ $retries -gt 0 ]; do
+        if grep -q "ready" "${SCRIPT_DIR}/celery.log" 2>/dev/null; then
+            log_info "Celery Worker启动成功 (PID: ${pid})"
+            return 0
+        fi
+        retries=$((retries - 1))
+        sleep 1
+    done
+
+    log_warn "Celery Worker启动超时，请查看 ${SCRIPT_DIR}/celery.log"
+    return 0
+}
+
 start_mcp() {
     log_step "启动MCP Server (端口: ${MCP_PORT})..."
     kill_port "${MCP_PORT}"
@@ -193,6 +229,16 @@ stop_services() {
         rm -f "${MCP_PID_FILE}"
     fi
 
+    if [ -f "${CELERY_PID_FILE}" ]; then
+        local pid
+        pid=$(cat "${CELERY_PID_FILE}")
+        if kill -0 "$pid" 2>/dev/null; then
+            kill -- -"$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
+            log_info "Celery Worker进程 (PID: ${pid}) 已停止"
+        fi
+        rm -f "${CELERY_PID_FILE}"
+    fi
+
     if [ -f "${FRONTEND_PID_FILE}" ]; then
         local pid
         pid=$(cat "${FRONTEND_PID_FILE}")
@@ -207,6 +253,8 @@ stop_services() {
     kill_port "${MCP_PORT}"
     kill_port "${FRONTEND_PORT}"
 
+    pkill -f "celery.*worker" 2>/dev/null || true
+
     log_info "所有服务已停止"
 }
 
@@ -219,12 +267,20 @@ show_status() {
     local backend_ok=false
     local frontend_ok=false
     local mcp_ok=false
+    local celery_ok=false
 
     if curl -s "http://localhost:${BACKEND_PORT}/api/monitoring/health" >/dev/null 2>&1; then
         echo -e "  后端服务:  ${GREEN}运行中${NC}  http://localhost:${BACKEND_PORT}"
         backend_ok=true
     else
         echo -e "  后端服务:  ${RED}未运行${NC}"
+    fi
+
+    if [ -f "${CELERY_PID_FILE}" ] && kill -0 "$(cat "${CELERY_PID_FILE}")" 2>/dev/null; then
+        echo -e "  Celery Worker: ${GREEN}运行中${NC}  (PID: $(cat "${CELERY_PID_FILE}"))"
+        celery_ok=true
+    else
+        echo -e "  Celery Worker: ${RED}未运行${NC}"
     fi
 
     if lsof -ti :"${MCP_PORT}" >/dev/null 2>&1; then
@@ -259,11 +315,33 @@ start_all() {
 
     check_dependencies
     start_backend "$@"
+    start_celery
     start_mcp
     start_frontend
 
     echo ""
     show_status
+
+    tail_logs
+}
+
+tail_logs() {
+    local log_file="${SCRIPT_DIR}/backend.log"
+
+    if [ ! -f "$log_file" ]; then
+        log_warn "后端日志文件不存在: $log_file"
+        return
+    fi
+
+    echo ""
+    echo -e "${CYAN}=========================================${NC}"
+    echo -e "${CYAN}  实时日志 (Ctrl+C 退出日志，服务继续运行)${NC}"
+    echo -e "${CYAN}  查看其他日志: tail -f ${SCRIPT_DIR}/mcp.log${NC}"
+    echo -e "${CYAN}  停止所有服务: ./start.sh stop${NC}"
+    echo -e "${CYAN}=========================================${NC}"
+    echo ""
+
+    tail -f "$log_file" 2>/dev/null || true
 }
 
 case "${1:-}" in

@@ -65,15 +65,30 @@
             </div>
 
             <div v-if="msg.sources && msg.sources.length" class="message-sources">
-              <div class="sources-header">
+              <div class="sources-header" @click="toggleSourcesExpand(msg)">
                 <el-icon><Folder /></el-icon>
                 <span>参考来源</span>
+                <span class="sources-count">{{ msg.sources.length }}个来源</span>
+                <el-icon class="sources-expand-icon" :class="{ expanded: msg._sourcesExpanded }"><ArrowDown /></el-icon>
               </div>
-              <div class="sources-list">
-                <div v-for="(src, i) in msg.sources" :key="i" class="source-item">
-                  <el-icon class="source-icon"><Document /></el-icon>
-                  <span class="source-name">{{ src.filename || src.title || `来源${i + 1}` }}</span>
-                  <span v-if="src.score" class="source-score">{{ (src.score * 100).toFixed(0) }}%</span>
+              <div v-show="msg._sourcesExpanded" class="sources-list">
+                <div
+                  v-for="(src, i) in msg.sources"
+                  :key="i"
+                  class="source-item"
+                  @click="handleSourceClick(src, i)"
+                >
+                  <div class="source-left">
+                    <div class="source-index">{{ i + 1 }}</div>
+                    <div class="source-info">
+                      <span class="source-filename">{{ getSourceFilename(src) }}</span>
+                      <span v-if="getSourceChapter(src)" class="source-chapter">{{ getSourceChapter(src) }}</span>
+                    </div>
+                  </div>
+                  <div class="source-right">
+                    <span v-if="src.score && src.source !== 'direct_load' && src.source !== 'kb_metadata'" class="source-score">{{ (src.score * 100).toFixed(0) }}%</span>
+                    <el-icon class="source-preview-icon"><View /></el-icon>
+                  </div>
                 </div>
               </div>
             </div>
@@ -262,6 +277,33 @@
         </div>
       </div>
     </div>
+
+    <el-dialog
+      v-model="sourcePreviewVisible"
+      :title="sourcePreviewTitle"
+      width="640px"
+      class="source-preview-dialog"
+      :append-to-body="true"
+      destroy-on-close
+    >
+      <div class="source-preview-content">
+        <div v-if="sourcePreviewMeta" class="source-preview-meta">
+          <span v-if="sourcePreviewMeta.filename" class="meta-item">
+            <el-icon><Document /></el-icon>
+            {{ sourcePreviewMeta.filename }}
+          </span>
+          <span v-if="sourcePreviewMeta.chapter_title" class="meta-item">
+            <el-icon><Folder /></el-icon>
+            {{ sourcePreviewMeta.chapter_title }}
+          </span>
+          <span v-if="sourcePreviewMeta.chunk_index !== undefined" class="meta-item">
+            <el-icon><CopyDocument /></el-icon>
+            第 {{ sourcePreviewMeta.chunk_index + 1 }} 段
+          </span>
+        </div>
+        <div class="source-preview-text" v-html="renderMarkdown(sourcePreviewContent)"></div>
+      </div>
+    </el-dialog>
   </div>
 </template>
 
@@ -273,7 +315,7 @@ import { ElMessageBox } from 'element-plus'
 import {
   Delete, Cpu, Connection, Plus, Promotion, ChatDotRound,
   Document, Folder, WarningFilled, ArrowDown, Sunny, CopyDocument,
-  Paperclip, Close, Search,
+  Paperclip, Close, Search, View,
 } from '@element-plus/icons-vue'
 import MarkdownIt from 'markdown-it'
 
@@ -286,6 +328,11 @@ const inputWrapperRef = ref(null)
 const mentionPickerRef = ref(null)
 const showLiveSteps = ref(false)
 const isComposing = ref(false)
+
+const sourcePreviewVisible = ref(false)
+const sourcePreviewTitle = ref('')
+const sourcePreviewContent = ref('')
+const sourcePreviewMeta = ref(null)
 
 const selectedMentions = ref([])
 const knowledgeBases = ref([])
@@ -452,26 +499,27 @@ function selectMentionItem(item) {
     })
   }
 
-  if (editableInputRef.value) {
+  const inputEl = editableInputRef.value
+  if (inputEl) {
+    const currentText = inputEl.textContent || ''
+    const mentionText = `【${prefix}${item.name}】 `
+    const cleaned = currentText.replace(new RegExp(`【?[${prefix}][^\\s${prefix === '@' ? '#' : '@'}]*】?$`), '')
+    inputEl.textContent = cleaned + mentionText
+
+    inputEl.focus()
+
     const sel = window.getSelection()
-    if (sel.rangeCount) {
-      const range = sel.getRangeAt(0)
-      const node = range.startContainer
-      if (node.nodeType === Node.TEXT_NODE) {
-        const text = node.textContent
-        const offset = range.startOffset
-        const before = text.substring(0, offset)
-        const after = text.substring(offset)
-        const replaced = before.replace(new RegExp(`[${prefix}][^\\s${prefix === '@' ? '#' : '@'}]*$`), '')
-        const mentionText = `${prefix}${item.name} `
-        node.textContent = replaced + mentionText + after
-        const newPos = replaced.length + mentionText.length
-        range.setStart(node, newPos)
-        range.collapse(true)
-        sel.removeAllRanges()
-        sel.addRange(range)
-      }
+    const newRange = document.createRange()
+    const textNode = inputEl.firstChild
+    if (textNode && textNode.nodeType === Node.TEXT_NODE) {
+      newRange.setStart(textNode, (cleaned + mentionText).length)
+      newRange.collapse(true)
+    } else {
+      newRange.selectNodeContents(inputEl)
+      newRange.collapse(false)
     }
+    sel.removeAllRanges()
+    sel.addRange(newRange)
   }
 
   mentionPicker.value.show = false
@@ -525,13 +573,14 @@ async function handleSend() {
   if (chatStore.isLoading) return
 
   const kbId = getSelectedKnowledgeBaseId()
-  const hasFiles = chatStore.pendingFiles.length > 0 || selectedMentions.value.some(m => m.type === 'doc')
+  const documentIds = selectedMentions.value.filter(m => m.type === 'doc').map(m => m.id)
+  const hasFiles = chatStore.pendingFiles.length > 0 || documentIds.length > 0
   const pendingFiles = [...chatStore.pendingFiles]
   editableInputRef.value.textContent = ''
   showLiveSteps.value = false
 
   const fullQuery = buildFullQuery(query)
-  await chatStore.sendMessage(fullQuery, { knowledgeBaseId: kbId, hasFiles, pendingFiles })
+  await chatStore.sendMessage(fullQuery, { knowledgeBaseId: kbId, documentIds, hasFiles, pendingFiles })
   selectedMentions.value = []
   chatStore.clearPendingFiles()
 }
@@ -602,6 +651,39 @@ function getFileIconClass(name) {
   if (['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg'].includes(ext)) return 'file-image'
   if (['md', 'txt'].includes(ext)) return 'file-text'
   return 'file-default'
+}
+
+function getSourceFilename(src) {
+  if (!src) return ''
+  const meta = src.metadata || {}
+  return meta.filename || src.filename || src.title || '未知文档'
+}
+
+function getSourceChapter(src) {
+  if (!src) return ''
+  const meta = src.metadata || {}
+  return meta.chapter_title || ''
+}
+
+function toggleSourcesExpand(msg) {
+  msg._sourcesExpanded = !msg._sourcesExpanded
+}
+
+function handleSourceClick(src, index) {
+  if (!src) return
+  const meta = src.metadata || {}
+  const filename = meta.filename || src.filename || src.title || '未知文档'
+  const chapter = meta.chapter_title || ''
+  const chunkIndex = meta.chunk_index
+
+  sourcePreviewTitle.value = chapter ? `${filename} - ${chapter}` : filename
+  sourcePreviewContent.value = src.content || '暂无内容'
+  sourcePreviewMeta.value = {
+    filename,
+    chapter_title: chapter,
+    chunk_index: chunkIndex,
+  }
+  sourcePreviewVisible.value = true
 }
 </script>
 
@@ -982,7 +1064,6 @@ function getFileIconClass(name) {
   border-radius: 10px;
   background: #fafbfc;
   border: 1px solid #eef0f4;
-  overflow: hidden;
 }
 
 .sources-header {
@@ -995,37 +1076,126 @@ function getFileIconClass(name) {
   color: #606266;
   background: #f5f6f8;
   border-bottom: 1px solid #eef0f4;
+  cursor: pointer;
+  user-select: none;
+  transition: background 0.15s;
+}
+
+.sources-header:hover {
+  background: #eef0f4;
+}
+
+.sources-count {
+  margin-left: auto;
+  font-weight: 400;
+  font-size: 11px;
+  color: #909399;
+  background: #eef0f4;
+  padding: 1px 8px;
+  border-radius: 8px;
+}
+
+.sources-expand-icon {
+  font-size: 12px;
+  color: #909399;
+  transition: transform 0.2s;
+  transform: rotate(-90deg);
+}
+
+.sources-expand-icon.expanded {
+  transform: rotate(0deg);
 }
 
 .sources-list {
-  padding: 6px 0;
+  padding: 4px 0;
 }
 
 .source-item {
   display: flex;
   align-items: center;
+  justify-content: space-between;
+  padding: 8px 14px;
+  cursor: pointer;
+  transition: background 0.15s;
   gap: 8px;
-  padding: 6px 14px;
-  font-size: 12px;
-  color: #606266;
 }
 
-.source-icon {
-  color: #909399;
-  font-size: 14px;
+.source-item:hover {
+  background: #f5f3ff;
 }
 
-.source-name {
+.source-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
   flex: 1;
+}
+
+.source-index {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: #eef0f4;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 600;
+  color: #606266;
+  flex-shrink: 0;
+}
+
+.source-item:hover .source-index {
+  background: #4f46e5;
+  color: #fff;
+}
+
+.source-info {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 2px;
+}
+
+.source-filename {
+  font-size: 13px;
+  color: #303133;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-weight: 500;
+}
+
+.source-chapter {
+  font-size: 11px;
+  color: #909399;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.source-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
 }
 
 .source-score {
   color: #4f46e5;
   font-weight: 600;
   font-size: 11px;
+}
+
+.source-preview-icon {
+  color: #c0c4cc;
+  font-size: 14px;
+  transition: color 0.15s;
+}
+
+.source-item:hover .source-preview-icon {
+  color: #4f46e5;
 }
 
 .agent-steps {
@@ -1419,5 +1589,61 @@ function getFileIconClass(name) {
 .send-btn:hover {
   transform: translateY(-1px);
   box-shadow: 0 4px 16px rgba(79, 70, 229, 0.35);
+}
+</style>
+
+<style>
+.source-preview-dialog .el-dialog__header {
+  border-bottom: 1px solid #eef0f4;
+  padding-bottom: 12px;
+}
+
+.source-preview-dialog .el-dialog__body {
+  padding: 0;
+  max-height: 60vh;
+  overflow-y: auto;
+}
+
+.source-preview-content {
+  padding: 16px 20px;
+}
+
+.source-preview-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 16px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid #f0f1f5;
+}
+
+.source-preview-meta .meta-item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: #909399;
+  background: #f5f6f8;
+  padding: 3px 10px;
+  border-radius: 6px;
+}
+
+.source-preview-meta .meta-item .el-icon {
+  font-size: 13px;
+}
+
+.source-preview-text {
+  font-size: 14px;
+  line-height: 1.8;
+  color: #303133;
+  word-break: break-word;
+}
+
+.source-preview-text p {
+  margin: 0 0 8px 0;
+}
+
+.source-preview-text p:last-child {
+  margin-bottom: 0;
 }
 </style>

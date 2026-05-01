@@ -221,7 +221,7 @@ class DeepFusionRetriever(SingletonService):
         """retrieve的实际实现"""
         cache_key = self._generate_cache_key(
             knowledge_base_id, query, top_k, use_knowledge_graph, use_graphrag,
-        )
+        ) + f":filter:{str(filter_metadata)}"
 
         if self._use_multilevel_cache and self._retrieval_cache:
             cached = self._retrieval_cache.get(cache_key)
@@ -267,19 +267,19 @@ class DeepFusionRetriever(SingletonService):
 
         if "bm25" in available_strategies:
             bm25_strategy = available_strategies["bm25"]
-            bm25_results = bm25_strategy.retrieve(knowledge_base_id, search_query, top_k * 2)
+            bm25_results = bm25_strategy.retrieve(knowledge_base_id, search_query, top_k * 2, filter_metadata=filter_metadata)
             if bm25_results:
                 result_lists.append(("bm25", bm25_results, weights.get("bm25", 0.25)))
 
         if use_knowledge_graph and "kg" in available_strategies:
             kg_strategy = available_strategies["kg"]
-            kg_results = kg_strategy.retrieve(knowledge_base_id, search_query, top_k * 2)
+            kg_results = kg_strategy.retrieve(knowledge_base_id, search_query, top_k * 2, filter_metadata=filter_metadata)
             if kg_results:
                 result_lists.append(("kg", kg_results, weights.get("kg", 0.15)))
 
         if use_graphrag and self._use_graphrag and "graphrag" in available_strategies:
             graphrag_strategy = available_strategies["graphrag"]
-            graphrag_results = graphrag_strategy.retrieve(knowledge_base_id, search_query, top_k)
+            graphrag_results = graphrag_strategy.retrieve(knowledge_base_id, search_query, top_k, filter_metadata=filter_metadata)
             if graphrag_results:
                 result_lists.append(("graphrag", graphrag_results, weights.get("graphrag", 0.2)))
 
@@ -292,7 +292,7 @@ class DeepFusionRetriever(SingletonService):
                 if eq_vector:
                     result_lists.append(("vector_expanded", eq_vector, weights.get("vector", 0.4) * 0.5))
             if "bm25" in available_strategies:
-                eq_bm25 = available_strategies["bm25"].retrieve(knowledge_base_id, eq, top_k)
+                eq_bm25 = available_strategies["bm25"].retrieve(knowledge_base_id, eq, top_k, filter_metadata=filter_metadata)
                 if eq_bm25:
                     result_lists.append(("bm25_expanded", eq_bm25, weights.get("bm25", 0.25) * 0.5))
 
@@ -311,6 +311,14 @@ class DeepFusionRetriever(SingletonService):
 
         fused_results = self._reciprocal_rank_fusion(result_lists, top_k * 2)
 
+        if filter_metadata and "document_id" in filter_metadata:
+            doc_id_filter = filter_metadata["document_id"]
+            if isinstance(doc_id_filter, dict) and "$in" in doc_id_filter:
+                allowed_ids = set(doc_id_filter["$in"])
+                fused_results = [r for r in fused_results if r.get("metadata", {}).get("document_id") in allowed_ids]
+            elif isinstance(doc_id_filter, str):
+                fused_results = [r for r in fused_results if r.get("metadata", {}).get("document_id") == doc_id_filter]
+
         if self._enable_rerank and fused_results:
             fused_results = self._result_reranker.rerank(
                 query=query,
@@ -323,6 +331,7 @@ class DeepFusionRetriever(SingletonService):
             fused_results = self._self_rag_loop(
                 knowledge_base_id, query, fused_results, top_k,
                 use_knowledge_graph, use_graphrag, weights,
+                filter_metadata=filter_metadata,
             )
 
         if self._use_multilevel_cache and self._retrieval_cache:
@@ -359,29 +368,32 @@ class DeepFusionRetriever(SingletonService):
                 return []
 
     def _bm25_search(
-        self, knowledge_base_id: str, query: str, top_k: int
+        self, knowledge_base_id: str, query: str, top_k: int,
+        filter_metadata: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
         from app.core.tracing import Span
         with Span("retriever.bm25_search", attributes={"kb_id": knowledge_base_id}):
             try:
-                return self._bm25_index.search(knowledge_base_id, query, top_k)
+                return self._bm25_index.search(knowledge_base_id, query, top_k, filter_metadata=filter_metadata)
             except Exception as e:
                 logger.error("BM25 search failed: %s", str(e))
                 return []
 
     def _kg_search(
-        self, knowledge_base_id: str, query: str, top_k: int
+        self, knowledge_base_id: str, query: str, top_k: int,
+        filter_metadata: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
         from app.core.tracing import Span
         with Span("retriever.kg_search", attributes={"kb_id": knowledge_base_id}):
             try:
-                return self._knowledge_graph.search(knowledge_base_id, query, top_k)
+                return self._knowledge_graph.search(knowledge_base_id, query, top_k, filter_metadata=filter_metadata)
             except Exception as e:
                 logger.error("KG search failed: %s", str(e))
                 return []
 
     def _graphrag_search(
-        self, knowledge_base_id: str, query: str, top_k: int
+        self, knowledge_base_id: str, query: str, top_k: int,
+        filter_metadata: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
         """
         GraphRAG社区检索
@@ -396,6 +408,7 @@ class DeepFusionRetriever(SingletonService):
                     return []
                 return self._graphrag_engine.search_communities(
                     knowledge_base_id, query, top_k,
+                    filter_metadata=filter_metadata,
                 )
             except Exception as e:
                 logger.error("GraphRAG search failed: %s", str(e))
@@ -465,6 +478,12 @@ class DeepFusionRetriever(SingletonService):
             doc_scores.values(), key=lambda x: x["score"], reverse=True
         )
 
+        if sorted_results:
+            max_score = sorted_results[0]["score"]
+            if max_score > 0:
+                for r in sorted_results:
+                    r["score"] = r["score"] / max_score
+
         return sorted_results[:top_k]
 
     @staticmethod
@@ -513,6 +532,7 @@ class DeepFusionRetriever(SingletonService):
         use_knowledge_graph: bool,
         use_graphrag: bool,
         weights: Optional[Dict[str, float]],
+        filter_metadata: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
         """
         Self-RAG 自评估与纠正循环
@@ -535,6 +555,7 @@ class DeepFusionRetriever(SingletonService):
             use_knowledge_graph: 是否启用知识图谱
             use_graphrag: 是否启用GraphRAG
             weights: 自定义权重
+            filter_metadata: 元数据过滤条件
 
         Returns:
             纠正后的检索结果列表
@@ -566,6 +587,7 @@ class DeepFusionRetriever(SingletonService):
                 use_knowledge_graph=use_knowledge_graph,
                 use_graphrag=use_graphrag,
                 weights=weights,
+                filter_metadata=filter_metadata,
             )
 
         final_score, final_reason = self._evaluate_relevance(query, current_results)
@@ -696,6 +718,7 @@ class DeepFusionRetriever(SingletonService):
         use_knowledge_graph: bool = True,
         use_graphrag: bool = True,
         weights: Optional[Dict[str, float]] = None,
+        filter_metadata: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
         """
         Corrective RAG 纠正性检索
@@ -717,6 +740,7 @@ class DeepFusionRetriever(SingletonService):
             use_knowledge_graph: 是否启用知识图谱
             use_graphrag: 是否启用GraphRAG
             weights: 自定义权重
+            filter_metadata: 元数据过滤条件
 
         Returns:
             纠正后的检索结果列表
@@ -735,6 +759,7 @@ class DeepFusionRetriever(SingletonService):
             corrected_results = self._strategy_query_expansion(
                 knowledge_base_id, query, corrected_results, top_k,
                 use_knowledge_graph, use_graphrag, weights,
+                filter_metadata=filter_metadata,
             )
 
             if self._evaluate_relevance(query, corrected_results)[0] >= self._relevance_threshold:
@@ -743,6 +768,7 @@ class DeepFusionRetriever(SingletonService):
 
             corrected_results = self._strategy_switch_retrieval(
                 knowledge_base_id, query, corrected_results, top_k, weights,
+                filter_metadata=filter_metadata,
             )
 
             if self._evaluate_relevance(query, corrected_results)[0] >= self._relevance_threshold:
@@ -762,6 +788,7 @@ class DeepFusionRetriever(SingletonService):
         use_knowledge_graph: bool,
         use_graphrag: bool,
         weights: Optional[Dict[str, float]],
+        filter_metadata: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
         """
         纠正策略A：查询扩展
@@ -779,13 +806,13 @@ class DeepFusionRetriever(SingletonService):
         new_results = []
 
         for eq in expanded_queries[:3]:
-            eq_results = self._vector_search(knowledge_base_id, eq, top_k)
+            eq_results = self._vector_search(knowledge_base_id, eq, top_k, filter_metadata=filter_metadata)
             for r in eq_results:
                 if r.get("id") not in existing_ids:
                     new_results.append(r)
                     existing_ids.add(r.get("id"))
 
-            eq_bm25 = self._bm25_search(knowledge_base_id, eq, top_k)
+            eq_bm25 = self._bm25_search(knowledge_base_id, eq, top_k, filter_metadata=filter_metadata)
             for r in eq_bm25:
                 if r.get("id") not in existing_ids:
                     new_results.append(r)
@@ -793,7 +820,7 @@ class DeepFusionRetriever(SingletonService):
 
         if use_knowledge_graph:
             for eq in expanded_queries[:2]:
-                eq_kg = self._kg_search(knowledge_base_id, eq, top_k)
+                eq_kg = self._kg_search(knowledge_base_id, eq, top_k, filter_metadata=filter_metadata)
                 for r in eq_kg:
                     if r.get("id") not in existing_ids:
                         new_results.append(r)
@@ -810,6 +837,7 @@ class DeepFusionRetriever(SingletonService):
         current_results: List[Dict[str, Any]],
         top_k: int,
         weights: Optional[Dict[str, float]],
+        filter_metadata: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
         """
         纠正策略B：切换检索模式
@@ -830,20 +858,20 @@ class DeepFusionRetriever(SingletonService):
         )
 
         if vector_ids_in_current < bm25_ids_in_current:
-            extra_vector = self._vector_search(knowledge_base_id, query, top_k * 2)
+            extra_vector = self._vector_search(knowledge_base_id, query, top_k * 2, filter_metadata=filter_metadata)
             for r in extra_vector:
                 if r.get("id") not in existing_ids:
                     new_results.append(r)
                     existing_ids.add(r.get("id"))
         else:
-            extra_bm25 = self._bm25_search(knowledge_base_id, query, top_k * 2)
+            extra_bm25 = self._bm25_search(knowledge_base_id, query, top_k * 2, filter_metadata=filter_metadata)
             for r in extra_bm25:
                 if r.get("id") not in existing_ids:
                     new_results.append(r)
                     existing_ids.add(r.get("id"))
 
         if self._use_graphrag and self._graphrag_engine:
-            extra_graphrag = self._graphrag_search(knowledge_base_id, query, top_k)
+            extra_graphrag = self._graphrag_search(knowledge_base_id, query, top_k, filter_metadata=filter_metadata)
             for r in extra_graphrag:
                 if r.get("id") not in existing_ids:
                     new_results.append(r)
@@ -894,10 +922,11 @@ class DeepFusionRetriever(SingletonService):
         documents: List[Dict[str, Any]],
     ) -> Dict[str, Any]:
         """
-        构建所有检索索引（向量、BM25、知识图谱、GraphRAG社区）
+        构建检索索引（向量、BM25同步完成，KG/GraphRAG/长文档异步后台处理）
 
-        M1.3升级：新增GraphRAG社区检测和摘要生成，
-        长文档分片处理，多级缓存失效。
+        优化策略：
+        - 向量索引和BM25索引同步构建（用户需要立即可检索）
+        - 知识图谱、GraphRAG社区、长文档处理异步执行（涉及大量LLM调用，不阻塞主流程）
 
         Args:
             knowledge_base_id: 知识库ID
@@ -908,12 +937,14 @@ class DeepFusionRetriever(SingletonService):
         """
         stats = {}
 
+        chunk_contents = [doc.get("content", "") for doc in documents]
+        embeddings = self._embedding_manager.get_embeddings(chunk_contents)
+
         vector_docs = []
-        for doc in documents:
-            embedding = self._embedding_manager.get_embedding(doc.get("content", ""))
+        for i, doc in enumerate(documents):
             vector_docs.append({
                 "id": doc["id"],
-                "embedding": embedding,
+                "embedding": embeddings[i] if i < len(embeddings) else [],
                 "content": doc.get("content", ""),
                 "metadata": doc.get("metadata", {}),
             })
@@ -924,6 +955,52 @@ class DeepFusionRetriever(SingletonService):
         self._bm25_index.build_index(knowledge_base_id, documents)
         stats["bm25_docs"] = len(documents)
 
+        if self._use_multilevel_cache and self._retrieval_cache:
+            self._retrieval_cache.invalidate_knowledge_base(knowledge_base_id)
+        else:
+            self._cache.clear()
+
+        logger.info("Built core indexes for kb_%s: %s", knowledge_base_id, stats)
+
+        self._build_index_async(knowledge_base_id, documents, stats)
+
+        return stats
+
+    def _build_index_async(
+        self,
+        knowledge_base_id: str,
+        documents: List[Dict[str, Any]],
+        stats: Dict[str, Any],
+    ) -> None:
+        """异步构建知识图谱、GraphRAG社区、长文档索引"""
+        try:
+            from app.extensions import celery
+
+            doc_data = [
+                {
+                    "id": doc.get("id", ""),
+                    "content": doc.get("content", ""),
+                    "metadata": doc.get("metadata", {}),
+                }
+                for doc in documents
+            ]
+
+            celery.send_task(
+                "tasks.build_index_async",
+                args=[knowledge_base_id, doc_data],
+            )
+            logger.info("Async index build dispatched for kb_%s", knowledge_base_id)
+        except Exception as e:
+            logger.warning("Failed to dispatch async index build, running synchronously: %s", str(e))
+            self._build_index_sync_fallback(knowledge_base_id, documents, stats)
+
+    def _build_index_sync_fallback(
+        self,
+        knowledge_base_id: str,
+        documents: List[Dict[str, Any]],
+        stats: Dict[str, Any],
+    ) -> None:
+        """异步调度失败时的同步降级方案"""
         kg_stats = self._knowledge_graph.build_graph(knowledge_base_id, documents)
         stats["knowledge_graph"] = kg_stats
 
@@ -951,14 +1028,6 @@ class DeepFusionRetriever(SingletonService):
                     except Exception as e:
                         logger.warning("Long doc processing failed for %s: %s", doc.get("id"), str(e))
             stats["long_documents"] = long_doc_count
-
-        if self._use_multilevel_cache and self._retrieval_cache:
-            self._retrieval_cache.invalidate_knowledge_base(knowledge_base_id)
-        else:
-            self._cache.clear()
-
-        logger.info("Built all indexes for kb_%s: %s", knowledge_base_id, stats)
-        return stats
 
     def get_cache_stats(self) -> Dict[str, Any]:
         """获取缓存统计信息"""

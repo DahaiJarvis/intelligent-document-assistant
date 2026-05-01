@@ -267,6 +267,16 @@ class KnowledgeBaseService:
                     "original_filename": original_filename,
                 }
 
+            if existing_doc.status == "processing":
+                if os.path.exists(file_path):
+                    os.remove(file_path)
+                return {
+                    "id": existing_doc.id,
+                    "status": "processing",
+                    "message": f"文档 '{original_filename}' 正在处理中，请等待当前处理完成后再上传",
+                    "original_filename": original_filename,
+                }
+
             if existing_doc.file_path and os.path.exists(existing_doc.file_path):
                 os.remove(existing_doc.file_path)
 
@@ -316,8 +326,8 @@ class KnowledgeBaseService:
         db.session.add(doc)
         db.session.commit()
 
-        from app.tasks import event_process_document
-        event_process_document.delay(
+        from app.tasks import process_document
+        process_document.delay(
             document_id=doc.id,
             knowledge_base_id=kb_id,
             file_path=file_path,
@@ -327,7 +337,7 @@ class KnowledgeBaseService:
             chunk_size=kb.chunk_size,
             chunk_overlap=kb.chunk_overlap,
         )
-        logger.info("Document submitted for event-driven processing: %s (event queued)", original_filename)
+        logger.info("Document submitted for processing: %s (task queued)", original_filename)
 
         return doc.to_dict()
 
@@ -336,9 +346,11 @@ class KnowledgeBaseService:
 
         删除顺序：
         1. 删除ChunkRegistry记录及对应的向量索引
-        2. 删除文档文件
-        3. 更新知识库统计信息
-        4. 删除文档数据库记录
+        2. 删除BM25索引中该文档的分块
+        3. 删除知识图谱中该文档的实体和关系
+        4. 删除文档文件
+        5. 更新知识库统计信息
+        6. 删除文档数据库记录
         """
         doc = Document.query.get(doc_id)
         if doc is None:
@@ -349,14 +361,18 @@ class KnowledgeBaseService:
 
         from app.models.chunk_registry import ChunkRegistry
         from app.core.vector_store import VectorStore
+        from app.core.bm25_index import BM25Index
+        from app.core.knowledge_graph import KnowledgeGraph
 
         vector_store = VectorStore.get_instance()
 
         chunk_registries = ChunkRegistry.query.filter_by(document_id=doc_id).all()
         vector_ids_to_delete = []
+        bm25_doc_ids_to_delete = []
         for cr in chunk_registries:
             if cr.vector_id:
                 vector_ids_to_delete.append(cr.vector_id)
+                bm25_doc_ids_to_delete.append(cr.vector_id)
             db.session.delete(cr)
 
         if vector_ids_to_delete:
@@ -364,6 +380,19 @@ class KnowledgeBaseService:
                 vector_store.delete_documents(kb_id, vector_ids_to_delete)
             except Exception as e:
                 logger.warning("删除文档向量索引失败 doc=%s: %s", doc_id, str(e))
+
+        if bm25_doc_ids_to_delete:
+            try:
+                bm25 = BM25Index.get_instance()
+                bm25.delete_documents(kb_id, bm25_doc_ids_to_delete)
+            except Exception as e:
+                logger.warning("删除文档BM25索引失败 doc=%s: %s", doc_id, str(e))
+
+        try:
+            kg = KnowledgeGraph.get_instance()
+            kg.remove_document_entities(kb_id, doc_id)
+        except Exception as e:
+            logger.warning("删除文档知识图谱数据失败 doc=%s: %s", doc_id, str(e))
 
         if kb:
             kb.document_count = max(0, kb.document_count - 1)
@@ -693,8 +722,8 @@ class KnowledgeBaseService:
         db.session.add(doc)
         db.session.commit()
 
-        from app.tasks import event_process_document
-        event_process_document.delay(
+        from app.tasks import process_document
+        process_document.delay(
             document_id=doc.id,
             knowledge_base_id=kb_id,
             file_path=dest_path,
@@ -704,7 +733,7 @@ class KnowledgeBaseService:
             chunk_size=kb.chunk_size,
             chunk_overlap=kb.chunk_overlap,
         )
-        logger.info("MCP document submitted for event-driven processing: %s", original_filename)
+        logger.info("MCP document submitted for processing: %s", original_filename)
 
         return doc.to_dict()
 

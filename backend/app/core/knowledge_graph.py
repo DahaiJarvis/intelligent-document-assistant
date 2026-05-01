@@ -124,10 +124,11 @@ class KnowledgeGraph(SingletonService):
         从文档中构建知识图谱
 
         处理流程：
-        1. 从每个文档中提取实体和关系（LLM驱动+规则兜底）
-        2. 合并相同实体，建立实体-关系-实体的三元组
-        3. 构建邻接表用于快速检索
-        4. 持久化到Neo4j（可用时）或JSON文件
+        1. 将多个短文档合并为批次，减少LLM调用次数
+        2. 批量提取实体和关系（LLM驱动+规则兜底）
+        3. 合并相同实体，建立实体-关系-实体的三元组
+        4. 构建邻接表用于快速检索
+        5. 持久化到Neo4j（可用时）或JSON文件
 
         Args:
             knowledge_base_id: 知识库ID
@@ -140,14 +141,16 @@ class KnowledgeGraph(SingletonService):
         relations: List[Dict] = []
         adjacency: Dict[str, List[str]] = {}
 
-        for doc in documents:
-            doc_content = doc.get("content", "")
-            doc_id = doc.get("id", "")
+        batches = self._batch_documents_for_extraction(documents, max_chars=2800)
 
-            doc_entities = self._extract_entities_enhanced(doc_content)
-            doc_relations = self._extract_relations_enhanced(doc_content, doc_entities)
+        for batch in batches:
+            batch_text = batch["text"]
+            batch_doc_ids = batch["doc_ids"]
 
-            for entity in doc_entities:
+            batch_entities = self._extract_entities_enhanced(batch_text)
+            batch_relations = self._extract_relations_enhanced(batch_text, batch_entities)
+
+            for entity in batch_entities:
                 name = entity["name"]
                 entity_type = entity.get("type", "unknown")
                 key = f"{name}::{entity_type}"
@@ -158,17 +161,18 @@ class KnowledgeGraph(SingletonService):
                         "type": entity_type,
                         "description": entity.get("description", ""),
                         "confidence": entity.get("confidence", 0.8),
-                        "doc_ids": [doc_id],
+                        "doc_ids": list(batch_doc_ids),
                     }
                 else:
-                    if doc_id not in entities[key]["doc_ids"]:
-                        entities[key]["doc_ids"].append(doc_id)
+                    for did in batch_doc_ids:
+                        if did not in entities[key]["doc_ids"]:
+                            entities[key]["doc_ids"].append(did)
                     entities[key]["confidence"] = max(
                         entities[key].get("confidence", 0),
                         entity.get("confidence", 0),
                     )
 
-            relations.extend(doc_relations)
+            relations.extend(batch_relations)
 
         deduped_relations = self._deduplicate_relations(relations)
 
@@ -186,6 +190,8 @@ class KnowledgeGraph(SingletonService):
             "entities": entities,
             "relations": deduped_relations,
             "adjacency": adjacency,
+            "doc_contents": {doc.get("id", ""): doc.get("content", "") for doc in documents},
+            "doc_metadatas": {doc.get("id", ""): doc.get("metadata", {}) for doc in documents},
         }
 
         self._graphs[knowledge_base_id] = graph
@@ -199,10 +205,76 @@ class KnowledgeGraph(SingletonService):
             "relation_count": len(deduped_relations),
         }
         logger.info(
-            "Built knowledge graph for kb_%s: %d entities, %d relations",
-            knowledge_base_id, stats["entity_count"], stats["relation_count"],
+            "Built knowledge graph for kb_%s: %d entities, %d relations (from %d batches)",
+            knowledge_base_id, stats["entity_count"], stats["relation_count"], len(batches),
         )
         return stats
+
+    @staticmethod
+    def _batch_documents_for_extraction(
+        documents: List[Dict[str, Any]],
+        max_chars: int = 2800,
+    ) -> List[Dict[str, Any]]:
+        """
+        将多个短文档合并为批次，减少LLM调用次数
+
+        合并策略：
+        - 将多个短chunk拼接，直到总字符数接近max_chars
+        - 单个chunk超过max_chars时独立成批
+        - 每批记录包含的doc_ids，用于后续实体归属
+
+        Args:
+            documents: 文档列表
+            max_chars: 每批最大字符数（留200字符给分隔符和prompt开销）
+
+        Returns:
+            批次列表，每批包含text和doc_ids
+        """
+        batches = []
+        current_text_parts = []
+        current_doc_ids = []
+        current_len = 0
+
+        for doc in documents:
+            doc_content = doc.get("content", "")
+            doc_id = doc.get("id", "")
+            content_len = len(doc_content)
+
+            if content_len >= max_chars:
+                if current_text_parts:
+                    batches.append({
+                        "text": "\n---\n".join(current_text_parts),
+                        "doc_ids": current_doc_ids,
+                    })
+                    current_text_parts = []
+                    current_doc_ids = []
+                    current_len = 0
+
+                batches.append({
+                    "text": doc_content[:max_chars],
+                    "doc_ids": [doc_id],
+                })
+            elif current_len + content_len + 4 > max_chars:
+                if current_text_parts:
+                    batches.append({
+                        "text": "\n---\n".join(current_text_parts),
+                        "doc_ids": current_doc_ids,
+                    })
+                current_text_parts = [doc_content]
+                current_doc_ids = [doc_id]
+                current_len = content_len
+            else:
+                current_text_parts.append(doc_content)
+                current_doc_ids.append(doc_id)
+                current_len += content_len + 4
+
+        if current_text_parts:
+            batches.append({
+                "text": "\n---\n".join(current_text_parts),
+                "doc_ids": current_doc_ids,
+            })
+
+        return batches
 
     def build_graph_incremental(
         self,
@@ -231,11 +303,18 @@ class KnowledgeGraph(SingletonService):
             "entities": {},
             "relations": [],
             "adjacency": {},
+            "doc_contents": {},
+            "doc_metadatas": {},
         })
 
         existing_entities = graph.get("entities", {})
         existing_relations = graph.get("relations", [])
         adjacency = graph.get("adjacency", {})
+        doc_contents = graph.get("doc_contents", {})
+        doc_metadatas = graph.get("doc_metadatas", {})
+
+        doc_contents[doc_id] = doc_content
+        doc_metadatas[doc_id] = document.get("metadata", {})
 
         added_entity_count = 0
         for entity in new_entities:
@@ -283,6 +362,8 @@ class KnowledgeGraph(SingletonService):
         graph["entities"] = existing_entities
         graph["relations"] = existing_relations
         graph["adjacency"] = adjacency
+        graph["doc_contents"] = doc_contents
+        graph["doc_metadatas"] = doc_metadatas
         self._graphs[knowledge_base_id] = graph
 
         self._persist_graph(knowledge_base_id, graph)
@@ -319,6 +400,7 @@ class KnowledgeGraph(SingletonService):
         query: str,
         top_k: int = 5,
         max_hops: int = 2,
+        filter_metadata: Optional[Dict] = None,
     ) -> List[Dict[str, Any]]:
         """
         知识图谱检索 - 基于实体匹配和多跳邻居扩展
@@ -336,6 +418,7 @@ class KnowledgeGraph(SingletonService):
             query: 查询文本
             top_k: 返回最相关的K个结果
             max_hops: 最大跳数
+            filter_metadata: 元数据过滤条件，如 {"document_id": "xxx"}
 
         Returns:
             检索结果列表
@@ -346,14 +429,36 @@ class KnowledgeGraph(SingletonService):
         if not query_entity_names:
             return []
 
+        self._ensure_graph_loaded(knowledge_base_id)
+
         if self._use_neo4j and self._neo4j_store and self._neo4j_store.is_available:
-            return self._search_with_neo4j(
+            results = self._search_with_neo4j(
+                knowledge_base_id, query_entity_names, top_k, max_hops
+            )
+        else:
+            results = self._search_with_memory(
                 knowledge_base_id, query_entity_names, top_k, max_hops
             )
 
-        return self._search_with_memory(
-            knowledge_base_id, query_entity_names, top_k, max_hops
-        )
+        if filter_metadata and "document_id" in filter_metadata:
+            doc_id_filter = filter_metadata["document_id"]
+            if isinstance(doc_id_filter, dict) and "$in" in doc_id_filter:
+                allowed_ids = set(doc_id_filter["$in"])
+            elif isinstance(doc_id_filter, str):
+                allowed_ids = {doc_id_filter}
+            else:
+                allowed_ids = None
+
+            if allowed_ids is not None:
+                filtered = []
+                for r in results:
+                    meta = r.get("metadata", {})
+                    meta_doc_id = meta.get("document_id", "")
+                    if meta_doc_id in allowed_ids:
+                        filtered.append(r)
+                results = filtered
+
+        return results
 
     def _search_with_neo4j(
         self,
@@ -379,8 +484,18 @@ class KnowledgeGraph(SingletonService):
                 doc_scores.items(), key=lambda x: x[1], reverse=True
             )[:top_k]
 
+            graph = self._graphs.get(knowledge_base_id, {})
+            doc_contents = graph.get("doc_contents", {})
+            doc_metadatas = graph.get("doc_metadatas", {})
+
             return [
-                {"id": doc_id, "score": score, "source": "knowledge_graph"}
+                {
+                    "id": doc_id,
+                    "content": doc_contents.get(doc_id, ""),
+                    "metadata": doc_metadatas.get(doc_id, {}),
+                    "score": score,
+                    "source": "knowledge_graph",
+                }
                 for doc_id, score in sorted_results
             ]
         except Exception as e:
@@ -431,8 +546,17 @@ class KnowledgeGraph(SingletonService):
             doc_scores.items(), key=lambda x: x[1], reverse=True
         )[:top_k]
 
+        doc_contents = graph.get("doc_contents", {})
+        doc_metadatas = graph.get("doc_metadatas", {})
+
         return [
-            {"id": doc_id, "score": score, "source": "knowledge_graph"}
+            {
+                "id": doc_id,
+                "content": doc_contents.get(doc_id, ""),
+                "metadata": doc_metadatas.get(doc_id, {}),
+                "score": score,
+                "source": "knowledge_graph",
+            }
             for doc_id, score in sorted_results
         ]
 
@@ -742,11 +866,50 @@ class KnowledgeGraph(SingletonService):
             serializable_graph = {
                 "entities": graph["entities"],
                 "relations": graph["relations"],
+                "doc_contents": graph.get("doc_contents", {}),
+                "doc_metadatas": graph.get("doc_metadatas", {}),
             }
             with open(file_path, "w", encoding="utf-8") as f:
                 json.dump(serializable_graph, f, ensure_ascii=False, indent=2)
         except Exception as e:
             logger.error("Failed to persist graph: %s", str(e))
+
+    def _ensure_graph_loaded(self, knowledge_base_id: str) -> None:
+        """确保图谱已从磁盘加载到内存"""
+        if knowledge_base_id in self._graphs:
+            return
+
+        file_path = os.path.join(self._persist_dir, f"kg_{knowledge_base_id}.json")
+        if not os.path.exists(file_path):
+            return
+
+        try:
+            with open(file_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+
+            self._graphs[knowledge_base_id] = {
+                "entities": data.get("entities", {}),
+                "relations": data.get("relations", []),
+                "adjacency": {},
+                "doc_contents": data.get("doc_contents", {}),
+                "doc_metadatas": data.get("doc_metadatas", {}),
+            }
+
+            for relation in data.get("relations", []):
+                src = relation.get("source", "")
+                tgt = relation.get("target", "")
+                if src and tgt:
+                    adj = self._graphs[knowledge_base_id]["adjacency"]
+                    if src not in adj:
+                        adj[src] = []
+                    adj[src].append(tgt)
+                    if tgt not in adj:
+                        adj[tgt] = []
+                    adj[tgt].append(src)
+
+            logger.info("Loaded knowledge graph for kb_%s from disk", knowledge_base_id)
+        except Exception as e:
+            logger.error("Failed to load graph for kb_%s: %s", knowledge_base_id, str(e))
 
     def _persist_to_neo4j(
         self,
@@ -779,16 +942,101 @@ class KnowledgeGraph(SingletonService):
             knowledge_base_id: 知识库ID
             documents: 文档/分块列表
         """
+        graph = self._graphs.get(knowledge_base_id, {})
+        if "doc_contents" not in graph:
+            graph["doc_contents"] = {}
+        if "doc_metadatas" not in graph:
+            graph["doc_metadatas"] = {}
+
         for doc in documents:
             doc_id = doc.get("id", doc.get("metadata", {}).get("document_id", ""))
             doc_content = doc.get("content", "")
             if not doc_content:
                 continue
 
+            graph["doc_contents"][doc_id] = doc_content
+            graph["doc_metadatas"][doc_id] = doc.get("metadata", {})
+
             self.build_graph_incremental(knowledge_base_id, {
                 "id": doc_id,
                 "content": doc_content,
             })
+
+    def remove_document_entities(self, knowledge_base_id: str, document_id: str) -> None:
+        """
+        从知识图谱中移除指定文档的实体和关系
+
+        清理策略：
+        1. 移除仅属于该文档的实体（doc_ids只包含该文档）
+        2. 从多文档共享实体的doc_ids中移除该文档
+        3. 移除source或target实体已被删除的关系
+        4. 重建邻接表
+        5. 持久化更新后的图谱
+        """
+        graph = self._graphs.get(knowledge_base_id)
+        if graph is None:
+            return
+
+        entities = graph.get("entities", {})
+        relations = graph.get("relations", [])
+
+        remaining_entity_names = set()
+
+        keys_to_remove = []
+        for key, entity_data in entities.items():
+            doc_ids = entity_data.get("doc_ids", [])
+            if document_id in doc_ids:
+                doc_ids.remove(document_id)
+                if not doc_ids:
+                    keys_to_remove.append(key)
+                else:
+                    remaining_entity_names.add(entity_data["name"])
+            else:
+                remaining_entity_names.add(entity_data["name"])
+
+        for key in keys_to_remove:
+            del entities[key]
+
+        remaining_relations = []
+        for relation in relations:
+            src = relation.get("source", "")
+            tgt = relation.get("target", "")
+            if src in remaining_entity_names and tgt in remaining_entity_names:
+                remaining_relations.append(relation)
+
+        graph["relations"] = remaining_relations
+
+        adjacency = {}
+        for relation in remaining_relations:
+            src = relation["source"]
+            tgt = relation["target"]
+            if src not in adjacency:
+                adjacency[src] = []
+            adjacency[src].append(tgt)
+            if tgt not in adjacency:
+                adjacency[tgt] = []
+            adjacency[tgt].append(src)
+        graph["adjacency"] = adjacency
+
+        doc_contents = graph.get("doc_contents", {})
+        doc_metadatas = graph.get("doc_metadatas", {})
+        keys_to_clean = [k for k in doc_contents if k == document_id or doc_metadatas.get(k, {}).get("document_id") == document_id]
+        for k in keys_to_clean:
+            doc_contents.pop(k, None)
+            doc_metadatas.pop(k, None)
+
+        self._persist_graph(knowledge_base_id, graph)
+
+        if self._use_neo4j and self._neo4j_store and self._neo4j_store.is_available:
+            try:
+                self._neo4j_store.remove_document_entities(knowledge_base_id, document_id)
+            except Exception as e:
+                logger.warning("Neo4j document entity removal failed: %s", str(e))
+
+        logger.info(
+            "Removed document %s from kg_%s: %d entities, %d relations remaining",
+            document_id, knowledge_base_id, len(entities), len(remaining_relations),
+        )
 
     def delete_graph(self, knowledge_base_id: str) -> None:
         self._graphs.pop(knowledge_base_id, None)

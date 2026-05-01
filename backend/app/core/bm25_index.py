@@ -54,6 +54,8 @@ class BM25Index(SingletonService):
         """
         corpus = {}
         doc_lengths = {}
+        doc_contents = {}
+        doc_metadatas = {}
         df = defaultdict(int)
         total_length = 0
 
@@ -62,6 +64,8 @@ class BM25Index(SingletonService):
             tokens = self._tokenize(doc.get("content", ""))
             corpus[doc_id] = tokens
             doc_lengths[doc_id] = len(tokens)
+            doc_contents[doc_id] = doc.get("content", "")
+            doc_metadatas[doc_id] = doc.get("metadata", {})
             total_length += len(tokens)
 
             seen_terms = set(tokens)
@@ -78,6 +82,8 @@ class BM25Index(SingletonService):
         self._indexes[knowledge_base_id] = {
             "corpus": corpus,
             "doc_lengths": doc_lengths,
+            "doc_contents": doc_contents,
+            "doc_metadatas": doc_metadatas,
             "idf": idf,
             "avgdl": avgdl,
             "N": N,
@@ -93,6 +99,7 @@ class BM25Index(SingletonService):
         knowledge_base_id: str,
         query: str,
         top_k: int = 5,
+        filter_metadata: Optional[Dict] = None,
     ) -> List[Dict[str, Any]]:
         """
         BM25检索 - 基于关键词匹配查找相关文档
@@ -101,9 +108,10 @@ class BM25Index(SingletonService):
             knowledge_base_id: 知识库ID
             query: 查询文本
             top_k: 返回最相关的K个结果
+            filter_metadata: 元数据过滤条件，如 {"document_id": "xxx"}
 
         Returns:
-            检索结果列表，包含id、score、source
+            检索结果列表，包含id、content、metadata、score、source
         """
         index = self._indexes.get(knowledge_base_id)
         if index is None:
@@ -114,6 +122,17 @@ class BM25Index(SingletonService):
         if not query_tokens:
             return []
 
+        doc_contents = index.get("doc_contents", {})
+        doc_metadatas = index.get("doc_metadatas", {})
+
+        allowed_doc_ids = None
+        if filter_metadata and "document_id" in filter_metadata:
+            doc_id_filter = filter_metadata["document_id"]
+            if isinstance(doc_id_filter, dict) and "$in" in doc_id_filter:
+                allowed_doc_ids = set(doc_id_filter["$in"])
+            elif isinstance(doc_id_filter, str):
+                allowed_doc_ids = {doc_id_filter}
+
         scores = {}
         corpus = index["corpus"]
         doc_lengths = index["doc_lengths"]
@@ -121,6 +140,12 @@ class BM25Index(SingletonService):
         avgdl = index["avgdl"]
 
         for doc_id, doc_tokens in corpus.items():
+            if allowed_doc_ids is not None and doc_id not in allowed_doc_ids:
+                meta = doc_metadatas.get(doc_id, {})
+                meta_doc_id = meta.get("document_id", "")
+                if meta_doc_id not in allowed_doc_ids:
+                    continue
+
             score = 0.0
             tf_counter = Counter(doc_tokens)
             doc_len = doc_lengths.get(doc_id, 0)
@@ -139,7 +164,13 @@ class BM25Index(SingletonService):
         sorted_results = sorted(scores.items(), key=lambda x: x[1], reverse=True)[:top_k]
 
         return [
-            {"id": doc_id, "score": score, "source": "bm25"}
+            {
+                "id": doc_id,
+                "content": doc_contents.get(doc_id, ""),
+                "metadata": doc_metadatas.get(doc_id, {}),
+                "score": score,
+                "source": "bm25",
+            }
             for doc_id, score in sorted_results
         ]
 
@@ -156,12 +187,16 @@ class BM25Index(SingletonService):
 
         corpus = index["corpus"]
         doc_lengths = index["doc_lengths"]
+        doc_contents = index.get("doc_contents", {})
+        doc_metadatas = index.get("doc_metadatas", {})
 
         for doc in documents:
             doc_id = doc["id"]
             tokens = self._tokenize(doc.get("content", ""))
             corpus[doc_id] = tokens
             doc_lengths[doc_id] = len(tokens)
+            doc_contents[doc_id] = doc.get("content", "")
+            doc_metadatas[doc_id] = doc.get("metadata", {})
 
         df = defaultdict(int)
         for doc_tokens in corpus.values():
@@ -180,6 +215,8 @@ class BM25Index(SingletonService):
         index["idf"] = idf
         index["avgdl"] = avgdl
         index["N"] = N
+        index["doc_contents"] = doc_contents
+        index["doc_metadatas"] = doc_metadatas
 
     def delete_documents(self, knowledge_base_id: str, document_ids: List[str]) -> None:
         """增量删除文档并重新计算IDF，避免全量重建"""
@@ -189,6 +226,8 @@ class BM25Index(SingletonService):
         for doc_id in document_ids:
             index["corpus"].pop(doc_id, None)
             index["doc_lengths"].pop(doc_id, None)
+            index.get("doc_contents", {}).pop(doc_id, None)
+            index.get("doc_metadatas", {}).pop(doc_id, None)
 
         if not index["corpus"]:
             self.delete_index(knowledge_base_id)

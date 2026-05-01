@@ -192,6 +192,7 @@ class QAService:
         query: str,
         user_id: str,
         knowledge_base_id: Optional[str] = None,
+        document_ids: Optional[List[str]] = None,
         session_id: Optional[str] = None,
         has_files: bool = False,
         file_contexts: Optional[List[Dict]] = None,
@@ -220,7 +221,7 @@ class QAService:
         with Span("qa_service.ask", attributes={"user_id": user_id, "has_kb": knowledge_base_id is not None}):
             return self._ask_impl(
                 query, user_id, knowledge_base_id, session_id,
-                has_files, file_contexts,
+                has_files, file_contexts, document_ids,
             )
 
     def _ask_impl(
@@ -231,6 +232,7 @@ class QAService:
         session_id: Optional[str] = None,
         has_files: bool = False,
         file_contexts: Optional[List[Dict]] = None,
+        document_ids: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """ask的实际实现"""
         injection_detected, injection_reason = PromptInjectionDetector.detect(query)
@@ -276,6 +278,7 @@ class QAService:
         result = self._smart_router.route(
             query=sanitized_query,
             knowledge_base_id=knowledge_base_id,
+            document_ids=document_ids,
             user_id=user_id,
             session_id=session_id,
             has_files=has_files,
@@ -331,6 +334,7 @@ class QAService:
         query: str,
         user_id: str,
         knowledge_base_id: Optional[str] = None,
+        document_ids: Optional[List[str]] = None,
         session_id: Optional[str] = None,
         has_files: bool = False,
         file_contexts: Optional[List[Dict]] = None,
@@ -376,6 +380,7 @@ class QAService:
         for event in self._smart_router.route_stream(
             query=sanitized_query,
             knowledge_base_id=knowledge_base_id,
+            document_ids=document_ids,
             user_id=user_id,
             session_id=session_id,
             has_files=has_files,

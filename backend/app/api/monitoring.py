@@ -197,6 +197,34 @@ def list_audit_logs():
     return jsonify({"code": 200, "data": result})
 
 
+@monitoring_bp.route("/doc-status", methods=["GET"])
+def doc_status():
+    """文档状态查询（仅限内部访问）"""
+    from app.models.document import Document
+
+    if request.remote_addr not in ("127.0.0.1", "::1", "localhost"):
+        return jsonify({"code": 403, "message": "Forbidden"}), 403
+
+    kb_id = request.args.get("kb_id")
+    query = Document.query
+    if kb_id:
+        query = query.filter_by(knowledge_base_id=kb_id)
+    docs = query.all()
+
+    result = []
+    for doc in docs:
+        result.append({
+            "id": doc.id,
+            "filename": doc.original_filename,
+            "status": doc.status,
+            "chunk_count": doc.chunk_count,
+            "index_version": doc.index_version,
+            "kb_id": doc.knowledge_base_id,
+        })
+
+    return jsonify({"code": 200, "data": result, "total": len(result)})
+
+
 @monitoring_bp.route("/metrics", methods=["GET"])
 def prometheus_metrics():
     """

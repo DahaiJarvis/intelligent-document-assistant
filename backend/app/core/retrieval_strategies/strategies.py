@@ -60,10 +60,12 @@ class BM25RetrievalStrategy(RetrievalStrategy):
         top_k: int = 5,
         **kwargs,
     ) -> List[Dict[str, Any]]:
+        filter_metadata = kwargs.get("filter_metadata")
+
         try:
             from app.core.tracing import Span
             with Span("strategy.bm25.retrieve", attributes={"kb_id": knowledge_base_id}):
-                results = self._bm25_index.search(knowledge_base_id, query, top_k)
+                results = self._bm25_index.search(knowledge_base_id, query, top_k, filter_metadata=filter_metadata)
                 for r in results:
                     r["source"] = "bm25"
                 return results
@@ -96,10 +98,12 @@ class KGRetrievalStrategy(RetrievalStrategy):
         top_k: int = 5,
         **kwargs,
     ) -> List[Dict[str, Any]]:
+        filter_metadata = kwargs.get("filter_metadata")
+
         try:
             from app.core.tracing import Span
             with Span("strategy.kg.retrieve", attributes={"kb_id": knowledge_base_id}):
-                results = self._knowledge_graph.search(knowledge_base_id, query, top_k)
+                results = self._knowledge_graph.search(knowledge_base_id, query, top_k, filter_metadata=filter_metadata)
                 for r in results:
                     r["source"] = "kg"
                 return results
@@ -135,10 +139,12 @@ class GraphRAGRetrievalStrategy(RetrievalStrategy):
         if not self._graphrag_engine:
             return []
 
+        filter_metadata = kwargs.get("filter_metadata")
+
         try:
             from app.core.tracing import Span
             with Span("strategy.graphrag.retrieve", attributes={"kb_id": knowledge_base_id}):
-                results = self._graphrag_engine.search(knowledge_base_id, query, top_k)
+                results = self._graphrag_engine.search(knowledge_base_id, query, top_k, filter_metadata=filter_metadata)
                 for r in results:
                     r["source"] = "graphrag"
                 return results

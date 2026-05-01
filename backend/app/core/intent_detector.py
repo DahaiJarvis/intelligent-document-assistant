@@ -128,6 +128,41 @@ class IntentDetector:
         r"概述",
     ]
 
+    FOLLOW_UP_PATTERNS = [
+        r"摘要",
+        r"总结",
+        r"概括",
+        r"简述",
+        r"简要说",
+        r"详细说",
+        r"详细点",
+        r"展开说",
+        r"展开讲",
+        r"具体点",
+        r"再说一遍",
+        r"重新说",
+        r"换个说法",
+        r"太长了",
+        r"太长",
+        r"内容太长",
+        r"精简",
+        r"提炼",
+        r"归纳",
+        r"梳理",
+        r"重点",
+        r"核心要点",
+        r"关键信息",
+        r"主要.*内容",
+        r"刚才.*说",
+        r"上面.*说",
+        r"前面.*说",
+        r"上一.*问题",
+        r"接着.*说",
+        r"继续",
+        r"还有呢",
+        r"然后呢",
+    ]
+
     DOCUMENT_PATTERNS = [
         r"文件",
         r"文档",
@@ -147,6 +182,34 @@ class IntentDetector:
         r"说了什么",
         r"讲了什么",
         r"写了什么",
+    ]
+
+    KB_METADATA_PATTERNS = [
+        r"几个文档",
+        r"多少文档",
+        r"多少个文档",
+        r"有几.*文档",
+        r"有多少.*文档",
+        r"文档数量",
+        r"文档数",
+        r"有哪些文档",
+        r"有什么文档",
+        r"文档列表",
+        r"文档清单",
+        r"包含.*文档",
+        r"知识库.*文档",
+        r"库里.*文档",
+        r"里面.*文档",
+        r"几个文件",
+        r"多少文件",
+        r"有多少.*文件",
+        r"有哪些文件",
+        r"文件列表",
+        r"文件数量",
+        r"知识库.*介绍",
+        r"知识库.*概况",
+        r"知识库.*信息",
+        r"知识库.*概述",
     ]
 
     CHITCHAT_PATTERNS = [
@@ -191,6 +254,14 @@ class IntentDetector:
         if not query or not query.strip():
             return IntentType.UNKNOWN, {"reason": "空查询", "confidence": 0.0}
 
+        for pattern in cls.KB_METADATA_PATTERNS:
+            if re.search(pattern, query, re.IGNORECASE):
+                return IntentType.KNOWLEDGE_QA, {
+                    "reason": "kb_metadata_pattern",
+                    "confidence": 0.95,
+                    "is_kb_metadata": True,
+                }
+
         for pattern in cls.DOCUMENT_PATTERNS:
             if re.search(pattern, query, re.IGNORECASE):
                 return IntentType.KNOWLEDGE_QA, {
@@ -203,6 +274,13 @@ class IntentDetector:
                 "reason": "has_file_context",
                 "confidence": 0.95,
             }
+
+        for pattern in cls.FOLLOW_UP_PATTERNS:
+            if re.search(pattern, query, re.IGNORECASE):
+                return IntentType.KNOWLEDGE_QA, {
+                    "reason": "follow_up_pattern",
+                    "confidence": 0.9,
+                }
 
         for pattern in cls.NEGATIVE_TOOL_PATTERNS:
             if re.search(pattern, query, re.IGNORECASE):

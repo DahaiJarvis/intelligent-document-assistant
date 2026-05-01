@@ -65,6 +65,10 @@ def process_document(
         logger.error("Document not found: %s", document_id)
         return {"status": "error", "message": "文档不存在"}
 
+    if doc.status == "completed":
+        logger.warning("Document already processed, skipping: %s", document_id)
+        return {"status": "skipped", "message": "文档已处理完成，跳过重复执行"}
+
     try:
         doc.status = "processing"
         doc.error_message = None
@@ -89,6 +93,11 @@ def process_document(
 
         chunks = processor.chunk_text(**chunk_kwargs)
 
+        doc = Document.query.get(document_id)
+        if doc is None:
+            logger.warning("Document deleted during processing: %s", document_id)
+            return {"status": "cancelled", "message": "文档在处理过程中被删除"}
+
         chunk_docs = [
             {
                 "id": f"{document_id}_chunk_{i}",
@@ -100,6 +109,11 @@ def process_document(
 
         retriever = DeepFusionRetriever.get_instance()
         retriever.build_index(knowledge_base_id, chunk_docs)
+
+        doc = Document.query.get(document_id)
+        if doc is None:
+            logger.warning("Document deleted during indexing: %s", document_id)
+            return {"status": "cancelled", "message": "文档在索引构建过程中被删除"}
 
         from app.models.chunk_registry import ChunkRegistry as CR
 
@@ -237,6 +251,11 @@ def reprocess_document_task(
 
         chunks = processor.chunk_text(**chunk_kwargs)
 
+        doc = Document.query.get(document_id)
+        if doc is None:
+            logger.warning("Document deleted during reprocessing: %s", document_id)
+            return {"status": "cancelled", "message": "文档在重新处理过程中被删除"}
+
         chunk_docs = [
             {
                 "id": f"{document_id}_chunk_{i}",
@@ -248,6 +267,11 @@ def reprocess_document_task(
 
         retriever = DeepFusionRetriever.get_instance()
         retriever.build_index(knowledge_base_id, chunk_docs)
+
+        doc = Document.query.get(document_id)
+        if doc is None:
+            logger.warning("Document deleted during re-indexing: %s", document_id)
+            return {"status": "cancelled", "message": "文档在索引构建过程中被删除"}
 
         for i, chunk in enumerate(chunks):
             content_hash = chunk.get("content_hash") or generate_hash(chunk.get("content", ""))
@@ -336,12 +360,33 @@ def rebuild_index(self, knowledge_base_id: str) -> Dict[str, Any]:
         processor = DocumentProcessor.get_instance()
         retriever = DeepFusionRetriever.get_instance()
 
+        from app.models.chunk_registry import ChunkRegistry as CR
+        from app.core.vector_store import VectorStore
+        from app.core.bm25_index import BM25Index
+        from app.core.knowledge_graph import KnowledgeGraph
+        from app.utils.helpers import generate_hash
+
+        vector_store = VectorStore.get_instance()
+
+        vector_store.delete_collection(knowledge_base_id)
+
+        bm25 = BM25Index.get_instance()
+        bm25.delete_index(knowledge_base_id)
+
+        kg = KnowledgeGraph.get_instance()
+        kg.delete_graph(knowledge_base_id)
+
         documents = Document.query.filter_by(
             knowledge_base_id=knowledge_base_id,
             status="completed",
         ).all()
 
+        doc_ids = [doc.id for doc in documents]
+        CR.query.filter(CR.document_id.in_(doc_ids)).delete(synchronize_session=False)
+        db.session.flush()
+
         all_chunks = []
+        doc_chunk_map = {}
         for doc in documents:
             try:
                 parsed = processor.parse_document(doc.file_path, doc.file_type)
@@ -359,6 +404,7 @@ def rebuild_index(self, knowledge_base_id: str) -> Dict[str, Any]:
                 if parsed.get("sections"):
                     chunk_kwargs["sections"] = parsed["sections"]
                 chunks = processor.chunk_text(**chunk_kwargs)
+                doc_chunk_map[doc.id] = chunks
                 for i, chunk in enumerate(chunks):
                     all_chunks.append({
                         "id": f"{doc.id}_chunk_{i}",
@@ -369,6 +415,29 @@ def rebuild_index(self, knowledge_base_id: str) -> Dict[str, Any]:
                 logger.error("Failed to process doc %s during rebuild: %s", doc.id, str(e))
 
         stats = retriever.build_index(knowledge_base_id, all_chunks)
+
+        for doc in documents:
+            chunks = doc_chunk_map.get(doc.id, [])
+            for i, chunk in enumerate(chunks):
+                content_hash = chunk.get("content_hash") or generate_hash(chunk.get("content", ""))
+                reg = CR(
+                    id=str(uuid.uuid4()),
+                    document_id=doc.id,
+                    knowledge_base_id=knowledge_base_id,
+                    chunk_index=i,
+                    content_hash=content_hash,
+                    chunk_strategy=kb.chunk_strategy,
+                    index_status="indexed",
+                    vector_id=f"{doc.id}_chunk_{i}",
+                    bm25_indexed=True,
+                    kg_indexed=True,
+                )
+                db.session.add(reg)
+            doc.chunk_count = len(chunks)
+            doc.index_version += 1
+
+        kb.total_chunks = sum(doc.chunk_count for doc in documents)
+        db.session.commit()
 
         logger.info(
             "Index rebuilt for kb_%s: %d chunks from %d documents",
@@ -384,6 +453,7 @@ def rebuild_index(self, knowledge_base_id: str) -> Dict[str, Any]:
         }
 
     except Exception as e:
+        db.session.rollback()
         logger.error("Index rebuild failed for kb_%s: %s", knowledge_base_id, str(e))
         if self.request.retries < self.max_retries:
             raise self.retry(exc=e)
@@ -578,3 +648,51 @@ def event_consume_loop(
         "group_name": group_name,
         "total_processed": total_processed,
     }
+
+
+@celery.task(name="tasks.build_index_async", max_retries=2, default_retry_delay=60)
+def build_index_async(
+    knowledge_base_id: str,
+    documents: list,
+) -> Dict[str, Any]:
+    """
+    异步构建知识图谱、GraphRAG社区、长文档索引
+
+    由DeepFusionRetriever.build_index在完成向量+BM25索引后调度，
+    不阻塞文档处理主流程，大幅缩短用户等待时间。
+    """
+    from app.core.deep_fusion_retriever import DeepFusionRetriever
+
+    retriever = DeepFusionRetriever.get_instance()
+    stats = {}
+
+    kg_stats = retriever._knowledge_graph.build_graph(knowledge_base_id, documents)
+    stats["knowledge_graph"] = kg_stats
+
+    if retriever._use_graphrag and retriever._graphrag_engine:
+        try:
+            community_stats = retriever._graphrag_engine.detect_communities(knowledge_base_id)
+            summary_stats = retriever._graphrag_engine.generate_summaries(knowledge_base_id)
+            stats["graphrag_communities"] = community_stats.get("community_count", 0)
+            stats["graphrag_summaries"] = summary_stats.get("summary_count", 0)
+        except Exception as e:
+            logger.warning("GraphRAG build failed: %s", str(e))
+            stats["graphrag_communities"] = 0
+
+    if retriever._use_long_doc and retriever._long_doc_processor:
+        long_doc_count = 0
+        for doc in documents:
+            content = doc.get("content", "")
+            if retriever._long_doc_processor.is_long_document(content):
+                try:
+                    retriever._long_doc_processor.process_long_document(
+                        content, knowledge_base_id, doc.get("id", ""),
+                        doc.get("metadata", {}),
+                    )
+                    long_doc_count += 1
+                except Exception as e:
+                    logger.warning("Long doc processing failed for %s: %s", doc.get("id"), str(e))
+        stats["long_documents"] = long_doc_count
+
+    logger.info("Async index build completed for kb_%s: %s", knowledge_base_id, stats)
+    return stats

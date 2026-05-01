@@ -1,4 +1,4 @@
-from typing import Any, Dict, Generator, List, Optional
+from typing import Any, Dict, Generator, List, Optional, Tuple
 
 from app.core.intent_detector import IntentDetector, IntentType
 from app.core.agent_graph import AgentGraph
@@ -45,6 +45,7 @@ class SmartRouter:
         self,
         query: str,
         knowledge_base_id: Optional[str] = None,
+        document_ids: Optional[List[str]] = None,
         user_id: Optional[str] = None,
         session_id: Optional[str] = None,
         has_files: bool = False,
@@ -57,18 +58,19 @@ class SmartRouter:
             logger.info("SmartRouter: query='%s' → intent=%s, info=%s", query[:50], intent.value, intent_info)
 
             if intent == IntentType.KNOWLEDGE_QA:
-                return self._handle_rag_query(query, knowledge_base_id, user_id, session_id, has_files=has_files, file_contexts=file_contexts)
+                return self._handle_rag_query(query, knowledge_base_id, user_id, session_id, document_ids=document_ids, has_files=has_files, file_contexts=file_contexts, intent_info=intent_info)
             elif intent == IntentType.TOOL_CALL:
                 return self._handle_agent_query(query, knowledge_base_id, user_id, session_id, intent_info=intent_info)
             elif intent == IntentType.CHITCHAT:
                 return self._handle_chitchat(query, user_id, session_id)
             else:
-                return self._handle_rag_query(query, knowledge_base_id, user_id, session_id, has_files=has_files, file_contexts=file_contexts)
+                return self._handle_rag_query(query, knowledge_base_id, user_id, session_id, document_ids=document_ids, has_files=has_files, file_contexts=file_contexts, intent_info=intent_info)
 
     def route_stream(
         self,
         query: str,
         knowledge_base_id: Optional[str] = None,
+        document_ids: Optional[List[str]] = None,
         user_id: Optional[str] = None,
         session_id: Optional[str] = None,
         has_files: bool = False,
@@ -81,39 +83,51 @@ class SmartRouter:
 
         try:
             if intent == IntentType.KNOWLEDGE_QA:
-                yield from self._handle_rag_query_stream(query, knowledge_base_id, user_id, session_id, has_files=has_files, file_contexts=file_contexts)
+                yield from self._handle_rag_query_stream(query, knowledge_base_id, user_id, session_id, document_ids=document_ids, has_files=has_files, file_contexts=file_contexts, intent_info=intent_info)
             elif intent == IntentType.TOOL_CALL:
                 yield from self._handle_agent_query_stream(query, knowledge_base_id, user_id, session_id, intent_info=intent_info)
             elif intent == IntentType.CHITCHAT:
                 yield from self._handle_chitchat_stream(query, user_id, session_id)
             else:
-                yield from self._handle_rag_query_stream(query, knowledge_base_id, user_id, session_id, has_files=has_files, file_contexts=file_contexts)
+                yield from self._handle_rag_query_stream(query, knowledge_base_id, user_id, session_id, document_ids=document_ids, has_files=has_files, file_contexts=file_contexts, intent_info=intent_info)
         except Exception as e:
             logger.error("SmartRouter stream error: %s", str(e), exc_info=True)
             yield {"type": "error", "data": {"message": f"处理过程中出现错误: {str(e)}"}}
 
     def _handle_rag_query(
-        self, query: str, knowledge_base_id: Optional[str], user_id: Optional[str], session_id: Optional[str], has_files: bool = False, file_contexts: Optional[List[Dict]] = None
+        self, query: str, knowledge_base_id: Optional[str], user_id: Optional[str], session_id: Optional[str], document_ids: Optional[List[str]] = None, has_files: bool = False, file_contexts: Optional[List[Dict]] = None, intent_info: Optional[Dict] = None
     ) -> Dict[str, Any]:
+        is_kb_metadata = intent_info and intent_info.get("is_kb_metadata")
+
+        if is_kb_metadata and knowledge_base_id:
+            kb_meta_result = self._handle_kb_metadata_query(query, knowledge_base_id)
+            if kb_meta_result:
+                return kb_meta_result
+
         sources = []
         context = ""
         has_degradation = False
 
-        kb_ids = self._resolve_kb_ids(knowledge_base_id, user_id, has_files)
-        if kb_ids:
-            try:
-                all_results = []
-                for kb_id in kb_ids:
-                    results = self._retriever.retrieve(kb_id, query, top_k=5)
-                    all_results.extend(results)
-                has_degradation, all_results = self._filter_degradation_marker(all_results)
-                all_results.sort(key=lambda x: x.get("score", 0), reverse=True)
-                sources = all_results[:10]
-                context = "\n\n".join(
-                    f"[来源{i+1}] {r.get('content', '')}" for i, r in enumerate(sources)
+        if document_ids:
+            doc_result = self._load_document_chunks_directly(document_ids)
+            if doc_result:
+                context = doc_result["context"]
+                sources = doc_result["sources"]
+            else:
+                logger.warning("Direct load document chunks failed for docs: %s, falling back to retrieval", document_ids)
+                filter_metadata = {"document_id": document_ids[0]} if len(document_ids) == 1 else {"document_id": {"$in": document_ids}}
+                context, sources, has_degradation = self._retrieve_from_knowledge_base(
+                    query, knowledge_base_id, user_id, has_files, filter_metadata, top_k=20,
                 )
-            except Exception as e:
-                logger.error("RAG retrieval failed: %s", str(e))
+        else:
+            prev_context = self._get_previous_rag_context(session_id)
+            if prev_context:
+                context = prev_context["context"]
+                sources = prev_context["sources"]
+            else:
+                context, sources, has_degradation = self._retrieve_from_knowledge_base(
+                    query, knowledge_base_id, user_id, has_files,
+                )
 
         file_context_str = self._build_file_context(file_contexts)
         prompt = self._build_rag_prompt(query, context, file_context_str, has_degradation=has_degradation)
@@ -129,28 +143,42 @@ class SmartRouter:
         }
 
     def _handle_rag_query_stream(
-        self, query: str, knowledge_base_id: Optional[str], user_id: Optional[str], session_id: Optional[str], has_files: bool = False, file_contexts: Optional[List[Dict]] = None
+        self, query: str, knowledge_base_id: Optional[str], user_id: Optional[str], session_id: Optional[str], document_ids: Optional[List[str]] = None, has_files: bool = False, file_contexts: Optional[List[Dict]] = None, intent_info: Optional[Dict] = None
     ) -> Generator[Dict[str, Any], None, None]:
+        is_kb_metadata = intent_info and intent_info.get("is_kb_metadata")
+
+        if is_kb_metadata and knowledge_base_id:
+            yield from self._handle_kb_metadata_query_stream(query, knowledge_base_id)
+            return
+
         sources = []
         context = ""
         has_degradation = False
 
-        kb_ids = self._resolve_kb_ids(knowledge_base_id, user_id, has_files)
-        if kb_ids:
-            try:
-                all_results = []
-                for kb_id in kb_ids:
-                    results = self._retriever.retrieve(kb_id, query, top_k=5)
-                    all_results.extend(results)
-                has_degradation, all_results = self._filter_degradation_marker(all_results)
-                all_results.sort(key=lambda x: x.get("score", 0), reverse=True)
-                sources = all_results[:10]
-                context = "\n\n".join(
-                    f"[来源{i+1}] {r.get('content', '')}" for i, r in enumerate(sources)
+        if document_ids:
+            doc_result = self._load_document_chunks_directly(document_ids)
+            if doc_result:
+                context = doc_result["context"]
+                sources = doc_result["sources"]
+                yield {"type": "sources", "data": sources}
+            else:
+                logger.warning("Direct load document chunks failed for docs: %s, falling back to retrieval", document_ids)
+                filter_metadata = {"document_id": document_ids[0]} if len(document_ids) == 1 else {"document_id": {"$in": document_ids}}
+                context, sources, has_degradation = self._retrieve_from_knowledge_base(
+                    query, knowledge_base_id, user_id, has_files, filter_metadata, top_k=20,
                 )
                 yield {"type": "sources", "data": sources}
-            except Exception as e:
-                logger.error("RAG retrieval failed: %s", str(e))
+        else:
+            prev_context = self._get_previous_rag_context(session_id)
+            if prev_context:
+                context = prev_context["context"]
+                sources = prev_context["sources"]
+                yield {"type": "sources", "data": sources}
+            else:
+                context, sources, has_degradation = self._retrieve_from_knowledge_base(
+                    query, knowledge_base_id, user_id, has_files,
+                )
+                yield {"type": "sources", "data": sources}
 
         file_context_str = self._build_file_context(file_contexts)
         prompt = self._build_rag_prompt(query, context, file_context_str, has_degradation=has_degradation)
@@ -168,6 +196,165 @@ class SmartRouter:
                 yield {"type": "content", "data": {"text": full_response}}
 
         yield {"type": "done", "data": {"response": full_response, "route_type": "rag", "sources": sources}}
+
+    def _handle_kb_metadata_query(
+        self, query: str, knowledge_base_id: str,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        处理知识库元数据查询（如'有几个文档'、'有哪些文档'等）
+
+        直接从数据库查询知识库的文档列表，构造上下文给LLM，
+        返回文档级sources而非chunk级。
+
+        Args:
+            query: 用户查询
+            knowledge_base_id: 知识库ID
+
+        Returns:
+            包含response、sources等的字典，或None
+        """
+        try:
+            from app import db
+            from app.models.knowledge_base import KnowledgeBase
+            from app.models.document import Document
+
+            kb = db.session.query(KnowledgeBase).filter(
+                KnowledgeBase.id == knowledge_base_id,
+            ).first()
+            if not kb:
+                return None
+
+            documents = db.session.query(Document).filter(
+                Document.knowledge_base_id == knowledge_base_id,
+                Document.status == "completed",
+            ).order_by(Document.created_at).all()
+
+            kb_info = (
+                f"知识库名称：{kb.name}\n"
+                f"知识库描述：{kb.description or '无'}\n"
+                f"文档总数：{len(documents)}\n"
+                f"总分块数：{kb.total_chunks}\n"
+                f"文档列表：\n"
+            )
+            for i, doc in enumerate(documents):
+                file_size_mb = round(doc.file_size / (1024 * 1024), 1) if doc.file_size else 0
+                kb_info += f"  {i + 1}. {doc.original_filename}（类型: {doc.file_type}，大小: {file_size_mb}MB，分块数: {doc.chunk_count}，状态: {doc.status}）\n"
+
+            prompt = (
+                f"以下是知识库的详细信息：\n\n"
+                f"{kb_info}\n"
+                f"用户问题：{query}\n\n"
+                f"请根据以上知识库信息准确回答用户的问题。如果用户问文档数量，请直接给出准确数字。如果用户问文档列表，请列出所有文档名称。"
+            )
+            messages = [{"role": "user", "content": prompt}]
+            result = self._llm.chat(messages, temperature=0.3)
+
+            sources = []
+            for doc in documents:
+                sources.append({
+                    "id": doc.id,
+                    "content": f"文档: {doc.original_filename}，类型: {doc.file_type}，分块数: {doc.chunk_count}",
+                    "metadata": {
+                        "filename": doc.original_filename,
+                        "document_id": doc.id,
+                        "file_type": doc.file_type,
+                        "chunk_count": doc.chunk_count,
+                        "status": doc.status,
+                    },
+                    "score": 1.0,
+                    "source": "kb_metadata",
+                })
+
+            return {
+                "response": result.get("content", ""),
+                "route_type": "rag",
+                "sources": sources,
+                "token_count": result.get("total_tokens", 0),
+                "trace_id": get_trace_id(),
+            }
+        except Exception as e:
+            logger.error("KB metadata query failed: %s", str(e))
+            return None
+
+    def _handle_kb_metadata_query_stream(
+        self, query: str, knowledge_base_id: str,
+    ) -> Generator[Dict[str, Any], None, None]:
+        """
+        流式处理知识库元数据查询
+
+        与_handle_kb_metadata_query逻辑相同，但以流式方式输出。
+        """
+        try:
+            from app import db
+            from app.models.knowledge_base import KnowledgeBase
+            from app.models.document import Document
+
+            kb = db.session.query(KnowledgeBase).filter(
+                KnowledgeBase.id == knowledge_base_id,
+            ).first()
+            if not kb:
+                yield {"type": "content", "data": {"text": "未找到该知识库信息。"}}
+                yield {"type": "done", "data": {"response": "未找到该知识库信息。", "route_type": "rag", "sources": []}}
+                return
+
+            documents = db.session.query(Document).filter(
+                Document.knowledge_base_id == knowledge_base_id,
+                Document.status == "completed",
+            ).order_by(Document.created_at).all()
+
+            sources = []
+            for doc in documents:
+                sources.append({
+                    "id": doc.id,
+                    "content": f"文档: {doc.original_filename}，类型: {doc.file_type}，分块数: {doc.chunk_count}",
+                    "metadata": {
+                        "filename": doc.original_filename,
+                        "document_id": doc.id,
+                        "file_type": doc.file_type,
+                        "chunk_count": doc.chunk_count,
+                        "status": doc.status,
+                    },
+                    "score": 1.0,
+                    "source": "kb_metadata",
+                })
+
+            yield {"type": "sources", "data": sources}
+
+            kb_info = (
+                f"知识库名称：{kb.name}\n"
+                f"知识库描述：{kb.description or '无'}\n"
+                f"文档总数：{len(documents)}\n"
+                f"总分块数：{kb.total_chunks}\n"
+                f"文档列表：\n"
+            )
+            for i, doc in enumerate(documents):
+                file_size_mb = round(doc.file_size / (1024 * 1024), 1) if doc.file_size else 0
+                kb_info += f"  {i + 1}. {doc.original_filename}（类型: {doc.file_type}，大小: {file_size_mb}MB，分块数: {doc.chunk_count}，状态: {doc.status}）\n"
+
+            prompt = (
+                f"以下是知识库的详细信息：\n\n"
+                f"{kb_info}\n"
+                f"用户问题：{query}\n\n"
+                f"请根据以上知识库信息准确回答用户的问题。如果用户问文档数量，请直接给出准确数字。如果用户问文档列表，请列出所有文档名称。"
+            )
+            messages = [{"role": "user", "content": prompt}]
+
+            full_response = ""
+            try:
+                for chunk in self._llm.chat_stream(messages, temperature=0.3):
+                    full_response += chunk
+                    yield {"type": "content", "data": {"text": chunk}}
+            except Exception as e:
+                logger.error("KB metadata stream generation failed: %s", str(e))
+                if not full_response:
+                    full_response = "抱歉，生成回答时出现错误，请稍后重试。"
+                    yield {"type": "content", "data": {"text": full_response}}
+
+            yield {"type": "done", "data": {"response": full_response, "route_type": "rag", "sources": sources}}
+
+        except Exception as e:
+            logger.error("KB metadata query stream failed: %s", str(e))
+            yield {"type": "error", "data": {"message": f"处理知识库信息查询时出现错误: {str(e)}"}}
 
     def _handle_agent_query(
         self, query: str, knowledge_base_id: Optional[str], user_id: Optional[str], session_id: Optional[str], intent_info: Optional[Dict] = None
@@ -230,6 +417,187 @@ class SmartRouter:
                 yield {"type": "content", "data": {"text": full_response}}
 
         yield {"type": "done", "data": {"response": full_response, "route_type": "chitchat"}}
+
+    def _retrieve_from_knowledge_base(
+        self,
+        query: str,
+        knowledge_base_id: Optional[str],
+        user_id: Optional[str],
+        has_files: bool,
+        filter_metadata: Optional[Dict] = None,
+        top_k: int = 5,
+    ) -> Tuple[str, List[Dict[str, Any]], bool]:
+        """
+        从知识库检索相关内容
+
+        Args:
+            query: 用户查询
+            knowledge_base_id: 知识库ID
+            user_id: 用户ID
+            has_files: 是否包含文件
+            filter_metadata: 元数据过滤条件
+            top_k: 返回结果数量
+
+        Returns:
+            (context, sources, has_degradation) 元组
+        """
+        context = ""
+        sources = []
+        has_degradation = False
+
+        kb_ids = self._resolve_kb_ids(knowledge_base_id, user_id, has_files)
+        if kb_ids:
+            try:
+                all_results = []
+                for kb_id in kb_ids:
+                    results = self._retriever.retrieve(kb_id, query, top_k=top_k, filter_metadata=filter_metadata)
+                    all_results.extend(results)
+                has_degradation, all_results = self._filter_degradation_marker(all_results)
+                all_results.sort(key=lambda x: x.get("score", 0), reverse=True)
+                sources = all_results[:10]
+                context = "\n\n".join(
+                    f"[来源{i+1}] {r.get('content', '')}" for i, r in enumerate(sources)
+                )
+            except Exception as e:
+                logger.error("RAG retrieval failed: %s", str(e))
+
+        return context, sources, has_degradation
+
+    def _load_document_chunks_directly(self, document_ids: List[str]) -> Optional[Dict[str, Any]]:
+        """
+        直接加载指定文档的全部chunk内容
+
+        当用户明确指定了文档时，跳过检索流程，直接从向量存储中
+        按ID获取该文档的所有chunk，确保文档内容完整传递给LLM。
+
+        Args:
+            document_ids: 文档ID列表
+
+        Returns:
+            包含context和sources的字典，或None
+        """
+        try:
+            from app import db
+            from app.models.chunk_registry import ChunkRegistry
+
+            chunks = ChunkRegistry.query.filter(
+                ChunkRegistry.document_id.in_(document_ids),
+                ChunkRegistry.index_status == "indexed",
+            ).order_by(ChunkRegistry.chunk_index).all()
+
+            if not chunks:
+                logger.warning("No indexed chunks found for documents: %s", document_ids)
+                return None
+
+            vector_ids = [c.vector_id for c in chunks if c.vector_id]
+            if not vector_ids:
+                logger.warning("No vector_ids found for documents: %s", document_ids)
+                return None
+
+            from app.core.vector_store import VectorStore
+            vector_store = VectorStore.get_instance()
+            doc_contents = vector_store.get_documents_by_ids(
+                chunks[0].knowledge_base_id, vector_ids,
+            )
+
+            if not doc_contents:
+                logger.warning("Vector store returned empty for documents: %s", document_ids)
+                return None
+
+            vector_id_to_chunk_index = {c.vector_id: c.chunk_index for c in chunks if c.vector_id}
+            doc_contents.sort(key=lambda d: vector_id_to_chunk_index.get(d.get("id", ""), 0))
+
+            sources = []
+            context_parts = []
+            for i, doc_data in enumerate(doc_contents):
+                content = doc_data.get("content", "")
+                if not content:
+                    continue
+                sources.append({
+                    "id": doc_data.get("id", ""),
+                    "content": content,
+                    "metadata": doc_data.get("metadata", {}),
+                    "score": 1.0,
+                    "source": "direct_load",
+                })
+                context_parts.append(f"[来源{i+1}] {content}")
+
+            if not context_parts:
+                return None
+
+            logger.info(
+                "Direct loaded %d chunks for documents: %s",
+                len(context_parts), document_ids,
+            )
+            return {
+                "context": "\n\n".join(context_parts),
+                "sources": sources,
+            }
+        except Exception as e:
+            logger.error("Direct load document chunks failed: %s", str(e))
+            return None
+
+    def _get_previous_rag_context(self, session_id: Optional[str]) -> Optional[Dict[str, Any]]:
+        """
+        获取上一轮RAG对话的上下文，用于追问场景复用
+
+        当用户在对话中追问（如"给我个摘要"、"详细说说"等），
+        从数据库中查询上一轮assistant消息的sources，
+        重建context传递给LLM，避免重新检索导致结果不一致。
+
+        Args:
+            session_id: 会话ID
+
+        Returns:
+            包含context和sources的字典，或None
+        """
+        if not session_id:
+            return None
+
+        try:
+            from app.models.chat import ChatMessage
+
+            last_assistant_msg = ChatMessage.query.filter(
+                ChatMessage.session_id == session_id,
+                ChatMessage.role == "assistant",
+                ChatMessage.route_type == "rag",
+            ).order_by(ChatMessage.created_at.desc()).first()
+
+            if not last_assistant_msg or not last_assistant_msg.sources:
+                return None
+
+            import json
+            try:
+                prev_sources = json.loads(last_assistant_msg.sources)
+            except (json.JSONDecodeError, TypeError):
+                return None
+
+            if not prev_sources or not isinstance(prev_sources, list):
+                return None
+
+            context_parts = []
+            sources = []
+            for i, s in enumerate(prev_sources):
+                content = s.get("content", "") if isinstance(s, dict) else ""
+                if not content:
+                    continue
+                sources.append(s)
+                context_parts.append(f"[来源{i+1}] {content}")
+
+            if not context_parts:
+                return None
+
+            logger.info(
+                "Reused previous RAG context: %d sources from session %s",
+                len(context_parts), session_id,
+            )
+            return {
+                "context": "\n\n".join(context_parts),
+                "sources": sources,
+            }
+        except Exception as e:
+            logger.error("Get previous RAG context failed: %s", str(e))
+            return None
 
     @staticmethod
     def _build_file_context(file_contexts: Optional[List[Dict]] = None) -> str:

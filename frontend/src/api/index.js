@@ -8,7 +8,7 @@ function _getCsrfTokenFromCookie() {
 }
 
 const api = axios.create({
-  baseURL: '/api',
+  baseURL: '/api/v1',
   timeout: 60000,
   withCredentials: true,
   headers: {
@@ -108,7 +108,7 @@ export const qaApi = {
     if (csrfToken) {
       headers['X-CSRF-Token'] = csrfToken
     }
-    return fetch('/api/qa/ask/stream', {
+    return fetch('/api/v1/qa/ask/stream', {
       method: 'POST',
       headers,
       credentials: 'include',

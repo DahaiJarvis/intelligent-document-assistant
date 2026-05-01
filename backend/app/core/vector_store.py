@@ -224,7 +224,11 @@ class VectorStore(SingletonService):
             if filter_metadata:
                 conditions = []
                 for k, v in filter_metadata.items():
-                    if isinstance(v, str):
+                    if isinstance(v, dict) and "$in" in v:
+                        values = v["$in"]
+                        in_parts = ", ".join(f'"{val}"' if isinstance(val, str) else str(val) for val in values)
+                        conditions.append(f'metadata["{k}"] in [{in_parts}]')
+                    elif isinstance(v, str):
                         conditions.append(f'metadata["{k}"] == "{v}"')
                     elif isinstance(v, (int, float, bool)):
                         conditions.append(f'metadata["{k}"] == {v}')
@@ -247,7 +251,9 @@ class VectorStore(SingletonService):
                 "n_results": top_k,
             }
             if filter_metadata:
-                kwargs["where"] = filter_metadata
+                chroma_where = self._convert_to_chroma_where(filter_metadata)
+                if chroma_where:
+                    kwargs["where"] = chroma_where
 
             results = collection.query(**kwargs)
 
@@ -269,6 +275,39 @@ class VectorStore(SingletonService):
             logger.error("Vector search failed: %s", str(e))
             return []
 
+    @staticmethod
+    def _convert_to_chroma_where(filter_metadata: Dict) -> Optional[Dict]:
+        """
+        将内部filter_metadata格式转换为ChromaDB where语法
+
+        内部格式:
+        - {"document_id": "xxx"} -> ChromaDB: {"document_id": "xxx"}
+        - {"document_id": {"$in": ["id1", "id2"]}} -> ChromaDB: {"$or": [{"document_id": "id1"}, {"document_id": "id2"}]}
+
+        ChromaDB where语法:
+        - 简单相等: {"key": "value"} 或 {"key": {"$eq": "value"}}
+        - 逻辑或: {"$or": [condition1, condition2]}
+        - 不支持$in操作符，需转换为$or
+        """
+        if not filter_metadata:
+            return None
+
+        conditions = []
+        for key, value in filter_metadata.items():
+            if isinstance(value, dict) and "$in" in value:
+                for v in value["$in"]:
+                    conditions.append({key: v})
+            elif isinstance(value, (str, int, float, bool)):
+                conditions.append({key: value})
+
+        if not conditions:
+            return None
+
+        if len(conditions) == 1:
+            return conditions[0]
+
+        return {"$or": conditions}
+
     def delete_collection(self, knowledge_base_id: str) -> bool:
         """删除知识库的整个向量集合（含所有文档向量）
 
@@ -289,6 +328,53 @@ class VectorStore(SingletonService):
         except Exception as e:
             logger.error("Failed to delete collection: %s", str(e))
             return False
+
+    def get_documents_by_ids(
+        self,
+        knowledge_base_id: str,
+        doc_ids: List[str],
+    ) -> List[Dict[str, Any]]:
+        """
+        根据文档ID列表直接获取文档内容（不进行向量检索）
+
+        用于兜底场景：当向量检索和BM25检索均未返回结果时，
+        通过ID直接从向量存储中获取文档chunk内容。
+
+        Args:
+            knowledge_base_id: 知识库ID
+            doc_ids: 文档ID列表（chunk级别的ID）
+
+        Returns:
+            文档内容列表，每个包含id、content、metadata
+        """
+        if not doc_ids:
+            return []
+
+        if self._use_milvus and self._milvus_adapter:
+            try:
+                collection_name = f"kb_{knowledge_base_id}"
+                results = self._milvus_adapter.get_by_ids(collection_name, doc_ids)
+                if results:
+                    return results
+            except Exception as e:
+                logger.warning("Milvus get_by_ids failed, falling back to ChromaDB: %s", str(e))
+
+        try:
+            collection = self.get_or_create_collection(knowledge_base_id)
+            results = collection.get(ids=doc_ids, include=["documents", "metadatas"])
+
+            doc_list = []
+            if results and results["ids"]:
+                for i, doc_id in enumerate(results["ids"]):
+                    doc_list.append({
+                        "id": doc_id,
+                        "content": results["documents"][i] if results["documents"] else "",
+                        "metadata": results["metadatas"][i] if results["metadatas"] else {},
+                    })
+            return doc_list
+        except Exception as e:
+            logger.error("Failed to get documents by IDs: %s", str(e))
+            return []
 
     def get_collection_count(self, knowledge_base_id: str) -> int:
         """获取知识库向量集合中的文档数量
