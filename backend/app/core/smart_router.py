@@ -54,17 +54,19 @@ class SmartRouter:
         from app.core.tracing import Span
 
         with Span("smart_router.route", attributes={"query_length": len(query), "has_kb": knowledge_base_id is not None}):
-            intent, intent_info = IntentDetector.detect(query, has_files=has_files)
-            logger.info("SmartRouter: query='%s' → intent=%s, info=%s", query[:50], intent.value, intent_info)
+            rewritten_query = self._rewrite_query_with_context(query, session_id)
+            effective_query = rewritten_query or query
+            intent, intent_info = IntentDetector.detect(effective_query, has_files=has_files)
+            logger.info("SmartRouter: query='%s' rewritten='%s' → intent=%s, info=%s", query[:50], effective_query[:50] if rewritten_query else "N/A", intent.value, intent_info)
 
             if intent == IntentType.KNOWLEDGE_QA:
-                return self._handle_rag_query(query, knowledge_base_id, user_id, session_id, document_ids=document_ids, has_files=has_files, file_contexts=file_contexts, intent_info=intent_info)
+                return self._handle_rag_query(effective_query, knowledge_base_id, user_id, session_id, document_ids=document_ids, has_files=has_files, file_contexts=file_contexts, intent_info=intent_info)
             elif intent == IntentType.TOOL_CALL:
-                return self._handle_agent_query(query, knowledge_base_id, user_id, session_id, intent_info=intent_info)
+                return self._handle_agent_query(effective_query, knowledge_base_id, user_id, session_id, intent_info=intent_info)
             elif intent == IntentType.CHITCHAT:
-                return self._handle_chitchat(query, user_id, session_id)
+                return self._handle_chitchat(effective_query, user_id, session_id)
             else:
-                return self._handle_rag_query(query, knowledge_base_id, user_id, session_id, document_ids=document_ids, has_files=has_files, file_contexts=file_contexts, intent_info=intent_info)
+                return self._handle_rag_query(effective_query, knowledge_base_id, user_id, session_id, document_ids=document_ids, has_files=has_files, file_contexts=file_contexts, intent_info=intent_info)
 
     def route_stream(
         self,
@@ -77,19 +79,21 @@ class SmartRouter:
         file_contexts: Optional[List[Dict]] = None,
     ) -> Generator[Dict[str, Any], None, None]:
         try:
-            intent, intent_info = IntentDetector.detect(query, has_files=has_files)
-            logger.info("SmartRouter stream: query='%s' → intent=%s, info=%s", query[:50], intent.value, intent_info)
+            rewritten_query = self._rewrite_query_with_context(query, session_id)
+            effective_query = rewritten_query or query
+            intent, intent_info = IntentDetector.detect(effective_query, has_files=has_files)
+            logger.info("SmartRouter stream: query='%s' rewritten='%s' → intent=%s, info=%s", query[:50], effective_query[:50] if rewritten_query else "N/A", intent.value, intent_info)
 
             yield {"type": "route", "data": {"intent": intent.value, "info": intent_info}}
 
             if intent == IntentType.KNOWLEDGE_QA:
-                yield from self._handle_rag_query_stream(query, knowledge_base_id, user_id, session_id, document_ids=document_ids, has_files=has_files, file_contexts=file_contexts, intent_info=intent_info)
+                yield from self._handle_rag_query_stream(effective_query, knowledge_base_id, user_id, session_id, document_ids=document_ids, has_files=has_files, file_contexts=file_contexts, intent_info=intent_info)
             elif intent == IntentType.TOOL_CALL:
-                yield from self._handle_agent_query_stream(query, knowledge_base_id, user_id, session_id, intent_info=intent_info)
+                yield from self._handle_agent_query_stream(effective_query, knowledge_base_id, user_id, session_id, intent_info=intent_info)
             elif intent == IntentType.CHITCHAT:
-                yield from self._handle_chitchat_stream(query, user_id, session_id)
+                yield from self._handle_chitchat_stream(effective_query, user_id, session_id)
             else:
-                yield from self._handle_rag_query_stream(query, knowledge_base_id, user_id, session_id, document_ids=document_ids, has_files=has_files, file_contexts=file_contexts, intent_info=intent_info)
+                yield from self._handle_rag_query_stream(effective_query, knowledge_base_id, user_id, session_id, document_ids=document_ids, has_files=has_files, file_contexts=file_contexts, intent_info=intent_info)
         except Exception as e:
             logger.error("SmartRouter stream error: %s", str(e), exc_info=True)
             yield {"type": "error", "data": {"message": f"处理过程中出现错误: {str(e)}"}}
@@ -385,10 +389,7 @@ class SmartRouter:
     def _handle_chitchat(
         self, query: str, user_id: Optional[str], session_id: Optional[str]
     ) -> Dict[str, Any]:
-        messages = [
-            {"role": "system", "content": "你是一个友好的智能助手，请简洁地回复用户的闲聊。"},
-            {"role": "user", "content": query},
-        ]
+        messages = self._build_chitchat_messages(query, session_id)
         result = self._llm.chat(messages, temperature=0.9)
         return {
             "response": result.get("content", ""),
@@ -401,10 +402,7 @@ class SmartRouter:
     def _handle_chitchat_stream(
         self, query: str, user_id: Optional[str], session_id: Optional[str]
     ) -> Generator[Dict[str, Any], None, None]:
-        messages = [
-            {"role": "system", "content": "你是一个友好的智能助手，请简洁地回复用户的闲聊。"},
-            {"role": "user", "content": query},
-        ]
+        messages = self._build_chitchat_messages(query, session_id)
         full_response = ""
         try:
             for chunk in self._llm.chat_stream(messages, temperature=0.9):
@@ -417,6 +415,36 @@ class SmartRouter:
                 yield {"type": "content", "data": {"text": full_response}}
 
         yield {"type": "done", "data": {"response": full_response, "route_type": "chitchat"}}
+
+    def _build_chitchat_messages(self, query: str, session_id: Optional[str]) -> List[Dict[str, str]]:
+        """
+        构建闲聊消息列表，包含会话历史以支持上下文理解
+
+        Args:
+            query: 当前用户查询
+            session_id: 会话ID
+
+        Returns:
+            消息列表
+        """
+        from datetime import datetime
+        now = datetime.now()
+        weekdays = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
+        date_info = f"当前日期：{now.strftime('%Y年%m月%d日')}（{weekdays[now.weekday()]}）"
+
+        messages = [
+            {"role": "system", "content": f"你是一个友好的智能助手，请简洁地回复用户。注意参考对话上下文理解用户的意图。\n{date_info}"},
+        ]
+
+        if session_id:
+            history = self._get_recent_conversation(session_id, limit=6)
+            for msg in history[:-1] if len(history) > 1 else []:
+                role = msg["role"]
+                if role in ("user", "assistant"):
+                    messages.append({"role": role, "content": msg["content"]})
+
+        messages.append({"role": "user", "content": query})
+        return messages
 
     def _retrieve_from_knowledge_base(
         self,
@@ -535,6 +563,144 @@ class SmartRouter:
             }
         except Exception as e:
             logger.error("Direct load document chunks failed: %s", str(e))
+            return None
+
+    def _rewrite_query_with_context(self, query: str, session_id: Optional[str]) -> Optional[str]:
+        """
+        基于会话历史的上下文感知查询改写
+
+        当用户输入简短追问（如"今天呢？"、"还有吗"、"详细说说"）时，
+        利用会话历史将追问改写为完整问题，使意图检测和后续处理更准确。
+
+        改写策略：
+        1. 快速判断：查询长度<=15且包含追问指示词时触发改写
+        2. 意图延续：上一轮是TOOL_CALL时，追问大概率延续相同意图
+        3. LLM改写：将最近2轮对话历史+当前查询交给LLM，生成完整问题
+
+        Args:
+            query: 原始用户查询
+            session_id: 会话ID
+
+        Returns:
+            改写后的查询，或None（无需改写）
+        """
+        if not session_id or not query or not query.strip():
+            return None
+
+        if len(query.strip()) > 15:
+            return None
+
+        follow_indicators = ["呢", "吗", "吧", "还有", "也", "再", "那", "然后",
+                             "接着", "继续", "详细", "具体", "更多", "其他",
+                             "怎么样", "如何", "什么", "哪个", "多少"]
+        has_indicator = any(ind in query for ind in follow_indicators)
+        if not has_indicator:
+            return None
+
+        history = self._get_recent_conversation(session_id, limit=4)
+        if not history:
+            return None
+
+        last_route_type = history[-1].get("route_type") if history else None
+        if last_route_type in ("agent", "chitchat"):
+            pass
+
+        rewritten = self._llm_rewrite_query(query, history)
+        if rewritten and rewritten.strip() != query.strip():
+            logger.info("Query rewritten: '%s' → '%s'", query, rewritten)
+            return rewritten
+
+        return None
+
+    def _get_recent_conversation(self, session_id: str, limit: int = 4) -> List[Dict[str, str]]:
+        """
+        获取最近几轮对话历史
+
+        Args:
+            session_id: 会话ID
+            limit: 最多获取的消息条数
+
+        Returns:
+            对话历史列表，每条包含role、content、route_type
+        """
+        try:
+            from app.models.chat import ChatMessage
+
+            messages = ChatMessage.query.filter(
+                ChatMessage.session_id == session_id,
+            ).order_by(ChatMessage.created_at.desc()).limit(limit).all()
+
+            if not messages:
+                return []
+
+            messages.reverse()
+
+            result = []
+            for msg in messages:
+                content = msg.content or ""
+                if len(content) > 200:
+                    content = content[:200] + "..."
+                result.append({
+                    "role": msg.role,
+                    "content": content,
+                    "route_type": msg.route_type or "",
+                })
+            return result
+        except Exception as e:
+            logger.error("Get recent conversation failed: %s", str(e))
+            return []
+
+    def _llm_rewrite_query(self, query: str, history: List[Dict[str, str]]) -> Optional[str]:
+        """
+        使用LLM基于对话历史改写追问为完整问题
+
+        Args:
+            query: 原始追问
+            history: 对话历史
+
+        Returns:
+            改写后的完整问题，或None
+        """
+        try:
+            history_text = ""
+            for msg in history:
+                role_label = "用户" if msg["role"] == "user" else "助手"
+                route_info = f"（通过{msg['route_type']}回答）" if msg.get("route_type") and msg["role"] == "assistant" else ""
+                history_text += f"{role_label}{route_info}: {msg['content']}\n"
+
+            from datetime import datetime
+            now = datetime.now()
+            weekdays = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
+            date_info = f"当前日期：{now.strftime('%Y年%m月%d日')}（{weekdays[now.weekday()]}）"
+
+            prompt = (
+                "根据以下对话历史，将用户的最新追问改写为一个完整的、独立的问题。\n"
+                f"{date_info}\n"
+                "改写要求：\n"
+                "1. 补全追问中省略的主语、宾语、时间、地点等关键信息\n"
+                "2. 保持用户原始意图不变\n"
+                "3. 只输出改写后的问题，不要任何解释\n"
+                "4. 如果追问本身已经是完整问题，原样输出即可\n"
+                "5. 涉及相对日期（今天/明天/昨天等）时，根据当前日期转换为绝对日期\n\n"
+                f"对话历史：\n{history_text}\n"
+                f"用户追问：{query}\n\n"
+                "改写后的完整问题："
+            )
+
+            messages = [{"role": "user", "content": prompt}]
+            result = self._llm.chat(messages, temperature=0.1, max_tokens=150)
+
+            rewritten = result.get("content", "").strip()
+            if not rewritten:
+                return None
+
+            rewritten = rewritten.strip('"\'""''')
+            if len(rewritten) > 100:
+                rewritten = rewritten[:100]
+
+            return rewritten
+        except Exception as e:
+            logger.error("LLM rewrite query failed: %s", str(e))
             return None
 
     def _get_previous_rag_context(self, session_id: Optional[str]) -> Optional[Dict[str, Any]]:

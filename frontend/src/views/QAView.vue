@@ -121,6 +121,33 @@
                 </el-collapse-item>
               </el-collapse>
             </div>
+
+            <div v-if="msg.role === 'assistant' && msg.route_type !== 'error' && msg.message_id" class="message-feedback">
+              <div class="feedback-actions">
+                <el-tooltip content="有帮助" placement="top">
+                  <el-button
+                    text
+                    size="small"
+                    class="feedback-btn"
+                    :class="{ active: msg._feedback === 'positive' }"
+                    @click="handleFeedback(msg, 'positive')"
+                  >
+                    <el-icon><Select /></el-icon>
+                  </el-button>
+                </el-tooltip>
+                <el-tooltip content="需改进" placement="top">
+                  <el-button
+                    text
+                    size="small"
+                    class="feedback-btn"
+                    :class="{ active: msg._feedback === 'negative' }"
+                    @click="handleFeedback(msg, 'negative')"
+                  >
+                    <el-icon><CloseBold /></el-icon>
+                  </el-button>
+                </el-tooltip>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -304,18 +331,56 @@
         <div class="source-preview-text" v-html="renderMarkdown(sourcePreviewContent)"></div>
       </div>
     </el-dialog>
+
+    <el-dialog
+      v-model="feedbackDialogVisible"
+      title="反馈原因"
+      width="420px"
+      class="feedback-dialog"
+      :append-to-body="true"
+      destroy-on-close
+    >
+      <div class="feedback-reason-list">
+        <div
+          v-for="option in feedbackReasonOptions"
+          :key="option.value"
+          class="feedback-reason-item"
+          :class="{ selected: feedbackReason === option.value }"
+          @click="feedbackReason = option.value"
+        >
+          <el-icon class="reason-icon"><component :is="option.icon" /></el-icon>
+          <div class="reason-info">
+            <span class="reason-label">{{ option.label }}</span>
+            <span class="reason-desc">{{ option.desc }}</span>
+          </div>
+          <el-icon v-if="feedbackReason === option.value" class="reason-check"><Select /></el-icon>
+        </div>
+      </div>
+      <el-input
+        v-model="feedbackDetail"
+        type="textarea"
+        :rows="2"
+        placeholder="补充说明（可选）"
+        class="feedback-detail-input"
+      />
+      <template #footer>
+        <el-button @click="feedbackDialogVisible = false">取消</el-button>
+        <el-button type="primary" @click="submitNegativeFeedback" :disabled="!feedbackReason">提交反馈</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <script setup>
 import { ref, onMounted, nextTick, watch, computed, onBeforeUnmount } from 'vue'
 import { useChatStore } from '../stores/chat'
-import { kbApi } from '../api'
-import { ElMessageBox } from 'element-plus'
+import { kbApi, qaApi } from '../api'
+import { ElMessageBox, ElMessage } from 'element-plus'
 import {
   Delete, Cpu, Connection, Plus, Promotion, ChatDotRound,
   Document, Folder, WarningFilled, ArrowDown, Sunny, CopyDocument,
-  Paperclip, Close, Search, View,
+  Paperclip, Close, Search, View, Select, CloseBold,
+  Warning, ChatLineSquare, Reading, EditPen,
 } from '@element-plus/icons-vue'
 import MarkdownIt from 'markdown-it'
 
@@ -333,6 +398,19 @@ const sourcePreviewVisible = ref(false)
 const sourcePreviewTitle = ref('')
 const sourcePreviewContent = ref('')
 const sourcePreviewMeta = ref(null)
+
+const feedbackDialogVisible = ref(false)
+const feedbackReason = ref('')
+const feedbackDetail = ref('')
+const feedbackTargetMsg = ref(null)
+
+const feedbackReasonOptions = [
+  { value: 'factual_error', label: '事实错误', desc: '回答中包含不准确的事实', icon: 'Warning' },
+  { value: 'irrelevant', label: '答非所问', desc: '回答与问题不相关', icon: 'ChatLineSquare' },
+  { value: 'incomplete', label: '内容不完整', desc: '回答缺少重要信息', icon: 'Reading' },
+  { value: 'unclear', label: '表述不清', desc: '回答难以理解', icon: 'EditPen' },
+  { value: 'unsafe', label: '包含不当内容', desc: '回答包含不安全或不适当的内容', icon: 'CloseBold' },
+]
 
 const selectedMentions = ref([])
 const knowledgeBases = ref([])
@@ -684,6 +762,44 @@ function handleSourceClick(src, index) {
     chunk_index: chunkIndex,
   }
   sourcePreviewVisible.value = true
+}
+
+async function handleFeedback(msg, type) {
+  if (msg._feedback === type) return
+  if (type === 'positive') {
+    try {
+      await qaApi.submitFeedback({
+        message_id: msg.message_id,
+        feedback: 'positive',
+      })
+      msg._feedback = 'positive'
+      ElMessage.success('感谢您的反馈')
+    } catch (e) {
+      ElMessage.error('反馈提交失败，请重试')
+    }
+  } else {
+    feedbackTargetMsg.value = msg
+    feedbackReason.value = ''
+    feedbackDetail.value = ''
+    feedbackDialogVisible.value = true
+  }
+}
+
+async function submitNegativeFeedback() {
+  if (!feedbackReason.value || !feedbackTargetMsg.value) return
+  try {
+    await qaApi.submitFeedback({
+      message_id: feedbackTargetMsg.value.message_id,
+      feedback: 'negative',
+      reason: feedbackReason.value,
+      detail: feedbackDetail.value,
+    })
+    feedbackTargetMsg.value._feedback = 'negative'
+    feedbackDialogVisible.value = false
+    ElMessage.success('感谢您的反馈，我们会持续改进')
+  } catch (e) {
+    ElMessage.error('反馈提交失败，请重试')
+  }
 }
 </script>
 
@@ -1645,5 +1761,99 @@ function handleSourceClick(src, index) {
 
 .source-preview-text p:last-child {
   margin-bottom: 0;
+}
+
+.message-feedback {
+  margin-top: 6px;
+}
+
+.feedback-actions {
+  display: flex;
+  gap: 2px;
+}
+
+.feedback-btn {
+  padding: 4px 8px;
+  color: #c0c4cc;
+  font-size: 16px;
+  border-radius: 6px;
+  transition: all 0.2s;
+}
+
+.feedback-btn:hover {
+  color: #606266;
+  background: #f0f1f5;
+}
+
+.feedback-btn.active.is-positive,
+.feedback-btn.active {
+  color: #4f46e5;
+  background: #eef0ff;
+}
+
+.feedback-reason-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+
+.feedback-reason-item {
+  display: flex;
+  align-items: center;
+  padding: 10px 12px;
+  border: 1px solid #eef0f4;
+  border-radius: 10px;
+  cursor: pointer;
+  transition: all 0.2s;
+}
+
+.feedback-reason-item:hover {
+  border-color: #c0c4cc;
+  background: #fafafa;
+}
+
+.feedback-reason-item.selected {
+  border-color: #4f46e5;
+  background: #f5f3ff;
+}
+
+.reason-icon {
+  font-size: 18px;
+  color: #909399;
+  margin-right: 10px;
+  flex-shrink: 0;
+}
+
+.feedback-reason-item.selected .reason-icon {
+  color: #4f46e5;
+}
+
+.reason-info {
+  flex: 1;
+}
+
+.reason-label {
+  display: block;
+  font-size: 14px;
+  color: #303133;
+  font-weight: 500;
+}
+
+.reason-desc {
+  display: block;
+  font-size: 12px;
+  color: #909399;
+  margin-top: 2px;
+}
+
+.reason-check {
+  color: #4f46e5;
+  font-size: 16px;
+  flex-shrink: 0;
+}
+
+.feedback-detail-input {
+  margin-top: 4px;
 }
 </style>

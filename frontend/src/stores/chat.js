@@ -51,6 +51,7 @@ export const useChatStore = defineStore('chat', () => {
       if (res.code === 200) {
         messages.value = (res.data || []).map(m => ({
           ...m,
+          message_id: m.id || null,
           sources: typeof m.sources === 'string' ? safeParseJSON(m.sources) : (m.sources || []),
           agent_steps: m.agent_steps || [],
           _sourcesExpanded: false,
@@ -87,6 +88,7 @@ export const useChatStore = defineStore('chat', () => {
     error.value = null
 
     let messageFinalized = false
+    let streamingDone = false
     let fileContexts = []
 
     if (options.pendingFiles && options.pendingFiles.length > 0) {
@@ -163,8 +165,10 @@ export const useChatStore = defineStore('chat', () => {
         if (!event) continue
 
         handleSSEEvent(event)
-        if (event.type === 'done' || event.type === 'error') {
+        if (event.type === 'error') {
           messageFinalized = true
+        } else if (event.type === 'done') {
+          streamingDone = true
         }
       }
     }
@@ -177,24 +181,26 @@ export const useChatStore = defineStore('chat', () => {
           const event = safeParseJSON(jsonStr)
           if (event) {
             handleSSEEvent(event)
-            if (event.type === 'done' || event.type === 'error') {
+            if (event.type === 'error') {
               messageFinalized = true
+            } else if (event.type === 'done') {
+              streamingDone = true
             }
           }
         }
       }
     }
 
-    if (!messageFinalized && streamingContent.value) {
+    if (!messageFinalized && !streamingDone && streamingContent.value) {
       finalizeStreamingMessage()
-    } else if (!messageFinalized) {
+    } else if (!messageFinalized && !streamingDone) {
       pushAssistantMessage('未收到有效回复，请重试', 'error')
     }
   } catch (err) {
     console.error('Stream error:', err)
-    if (!messageFinalized && streamingContent.value) {
+    if (!messageFinalized && !streamingDone && streamingContent.value) {
       finalizeStreamingMessage()
-    } else if (!messageFinalized) {
+    } else if (!messageFinalized && !streamingDone) {
       pushAssistantMessage('网络请求失败，请检查网络连接后重试', 'error')
     }
   } finally {
@@ -289,6 +295,10 @@ export const useChatStore = defineStore('chat', () => {
         finalizeStreamingMessage(eventData)
         break
 
+      case 'message_info':
+        updateLastAssistantMessageId(eventData.message_id)
+        break
+
       case 'error':
         pushAssistantMessage(
           eventData.message || '处理过程中出现错误',
@@ -322,7 +332,18 @@ export const useChatStore = defineStore('chat', () => {
       agent_steps: [...agentSteps.value],
       created_at: new Date().toISOString(),
       _sourcesExpanded: false,
+      message_id: null,
     })
+  }
+
+  function updateLastAssistantMessageId(messageId) {
+    if (!messageId) return
+    for (let i = messages.value.length - 1; i >= 0; i--) {
+      if (messages.value[i].role === 'assistant') {
+        messages.value[i].message_id = messageId
+        break
+      }
+    }
   }
 
   function addPendingFile(file) {

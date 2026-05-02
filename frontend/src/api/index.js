@@ -120,6 +120,7 @@ export const qaApi = {
   getSession: (id) => api.get(`/qa/sessions/${id}`),
   getMessages: (id) => api.get(`/qa/sessions/${id}/messages`),
   deleteSession: (id) => api.delete(`/qa/sessions/${id}`),
+  submitFeedback: (data) => api.post('/qa/feedback', data),
 }
 
 export const kbApi = {
@@ -205,6 +206,10 @@ export const monitoringApi = {
   auditStats: (params) => api.get('/monitoring/audit-stats', { params }),
   taskStatus: (taskId) => api.get(`/monitoring/task-status/${taskId}`),
   tokenReport: (params) => api.get('/monitoring/token-usage', { params }),
+  qualityStats: (params) => api.get('/monitoring/quality-stats', { params }),
+  feedbackList: (params) => api.get('/monitoring/feedback-list', { params }),
+  qualityRecords: (params) => api.get('/monitoring/quality-records', { params }),
+  qualityReevaluate: (data) => api.post('/monitoring/quality-reevaluate', data),
 }
 
 export const workflowApi = {

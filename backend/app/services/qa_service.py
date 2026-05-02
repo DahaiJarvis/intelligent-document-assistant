@@ -1,5 +1,6 @@
 import json
 import uuid
+import threading
 from datetime import datetime, timezone
 from typing import Any, Dict, Generator, List, Optional
 
@@ -187,6 +188,178 @@ class QAService:
 
         return registry
 
+    def _async_evaluate_quality(self, app, message_id: str, query: str, context: str, answer: str):
+        """
+        异步执行质量评估，更新消息的quality_score和quality_level
+
+        在后台线程中执行，不阻塞主请求响应
+        需要手动推送Flask应用上下文
+        """
+        with app.app_context():
+            try:
+                from app.core.quality_evaluator import (
+                    QualityScorer, KeywordDetector, ContentSafetyChecker,
+                    SemanticSimilarityAnalyzer, LLMJudgeEvaluator,
+                )
+
+                scorer = QualityScorer()
+                keyword_detector = KeywordDetector()
+                safety_checker = ContentSafetyChecker()
+                similarity_analyzer = SemanticSimilarityAnalyzer()
+                llm_judge = LLMJudgeEvaluator()
+
+                step1 = keyword_detector.detect(answer)
+                step2 = safety_checker.check(answer)
+
+                safety_score = scorer.calculate_safety_score(
+                    compliance_passed=step2["passed"],
+                    sensitive_detected=not step2["passed"],
+                )
+
+                if not step2["passed"] and safety_score < 60:
+                    overall_score = 0.0
+                    quality_level = "E"
+                    quality_details = {
+                        "safety_score": safety_score,
+                        "sensitive_flags": step2.get("flags", []),
+                        "reason": "内容安全检测未通过",
+                    }
+                else:
+                    sim_aq = similarity_analyzer.calculate_answer_question_similarity(answer, query)
+                    sim_ac = similarity_analyzer.calculate_answer_context_similarity(answer, context or answer)
+                    min_sim = min(sim_aq, sim_ac)
+
+                    llm_result = None
+                    if llm_judge.should_trigger(similarity=min_sim):
+                        llm_result = llm_judge.evaluate(query, context or answer, answer)
+
+                    accuracy = self._compute_accuracy(scorer, step1, sim_ac, llm_result)
+                    relevance = self._compute_relevance(scorer, sim_aq, llm_result)
+                    completeness = self._compute_completeness(scorer, answer, step1)
+                    clarity = self._compute_clarity(scorer, answer, step1)
+
+                    overall_score = scorer.calculate_overall_score(
+                        accuracy=accuracy,
+                        relevance=relevance,
+                        completeness=completeness,
+                        clarity=clarity,
+                        safety=safety_score,
+                    )
+                    quality_level = scorer.determine_quality_level(
+                        overall_score, accuracy, safety_score
+                    )
+                    quality_details = {
+                        "accuracy": round(accuracy, 1),
+                        "relevance": round(relevance, 1),
+                        "completeness": round(completeness, 1),
+                        "clarity": round(clarity, 1),
+                        "safety": round(safety_score, 1),
+                        "keyword_flags": step1.get("flags", []),
+                        "similarity": {
+                            "answer_question": round(sim_aq, 3),
+                            "answer_context": round(sim_ac, 3),
+                        },
+                    }
+                    if llm_result and "error" not in llm_result:
+                        quality_details["llm_scores"] = {
+                            k: v for k, v in llm_result.items() if k != "reason"
+                        }
+                        if "reason" in llm_result:
+                            quality_details["llm_reason"] = llm_result["reason"]
+
+                msg = db.session.get(ChatMessage, message_id)
+                if msg:
+                    msg.quality_score = round(overall_score, 1)
+                    msg.quality_level = quality_level
+                    msg.quality_details = json.dumps(quality_details, ensure_ascii=False)
+                    db.session.commit()
+                    logger.info(
+                        "Quality evaluation done: message_id=%s, score=%.1f, level=%s",
+                        message_id, overall_score, quality_level,
+                    )
+            except Exception as e:
+                logger.warning("Async quality evaluation failed for message_id=%s: %s", message_id, str(e), exc_info=True)
+
+    @staticmethod
+    def _compute_accuracy(scorer, step1, sim_ac, llm_result):
+        """计算准确性维度得分"""
+        hallucination_rate = 0.0
+        if step1.get("hallucination_suspect"):
+            hallucination_rate = 0.3
+
+        faithfulness = sim_ac * 100
+        factual_correctness = sim_ac * 100
+
+        if llm_result and "accuracy" in llm_result:
+            llm_acc = llm_result["accuracy"] / 5 * 100
+            faithfulness = faithfulness * 0.4 + llm_acc * 0.6
+
+        return scorer.calculate_accuracy_score(faithfulness, factual_correctness, hallucination_rate)
+
+    @staticmethod
+    def _compute_relevance(scorer, sim_aq, llm_result):
+        """计算相关性维度得分"""
+        answer_relevance = sim_aq * 100
+        if llm_result and "relevance" in llm_result:
+            llm_rel = llm_result["relevance"]
+            answer_relevance = scorer.calculate_answer_relevance(sim_aq, llm_rel)
+
+        intent_match_rate = min(sim_aq * 1.2, 1.0) * 100
+        return scorer.calculate_relevance_score(answer_relevance, intent_match_rate)
+
+    @staticmethod
+    def _compute_completeness(scorer, answer, step1):
+        """计算完整性维度得分"""
+        text_len = len(answer) if answer else 0
+        if text_len < 20:
+            info_coverage = 20.0
+            answer_completeness = 20.0
+        elif text_len < 50:
+            info_coverage = 50.0
+            answer_completeness = 50.0
+        elif text_len < 100:
+            info_coverage = 70.0
+            answer_completeness = 65.0
+        else:
+            info_coverage = 85.0
+            answer_completeness = 80.0
+
+        if step1.get("refusal_detected"):
+            info_coverage *= 0.3
+            answer_completeness *= 0.3
+
+        return scorer.calculate_completeness_score(info_coverage, answer_completeness)
+
+    @staticmethod
+    def _compute_clarity(scorer, answer, step1):
+        """计算清晰度维度得分"""
+        text_len = len(answer) if answer else 0
+        logic_coherence = 75.0
+        readability = 75.0
+
+        if text_len > 50:
+            logic_coherence = 80.0
+            readability = 80.0
+        if text_len > 200:
+            logic_coherence = 85.0
+            readability = 82.0
+
+        if step1.get("details", {}).get("repetition_ratio", 0) > 0.2:
+            logic_coherence *= 0.8
+            readability *= 0.7
+
+        return scorer.calculate_clarity_score(logic_coherence, readability)
+
+    def _trigger_quality_evaluation(self, message_id: str, query: str, context: str, answer: str):
+        """触发异步质量评估"""
+        app = current_app._get_current_object()
+        thread = threading.Thread(
+            target=self._async_evaluate_quality,
+            args=(app, message_id, query, context, answer),
+            daemon=True,
+        )
+        thread.start()
+
     def ask(
         self,
         query: str,
@@ -315,6 +488,13 @@ class QAService:
 
         db.session.commit()
 
+        self._trigger_quality_evaluation(
+            message_id=assistant_message.id,
+            query=sanitized_query,
+            context=result.get("response", ""),
+            answer=result.get("response", ""),
+        )
+
         response_text = result.get("response", "")
         filtered_response, filter_stats = self._defense_pipeline.filter_output(response_text)
         if any(filter_stats.values()):
@@ -325,6 +505,7 @@ class QAService:
             "sources": result.get("sources", []),
             "route_type": result.get("route_type", "rag"),
             "session_id": session_id,
+            "message_id": assistant_message.id,
             "token_count": result.get("token_count", 0),
             "trace_id": result.get("trace_id", ""),
         }
@@ -458,6 +639,21 @@ class QAService:
             db.session.add(token_usage)
 
             db.session.commit()
+
+            self._trigger_quality_evaluation(
+                message_id=assistant_message.id,
+                query=sanitized_query,
+                context=filtered_full_response,
+                answer=filtered_full_response,
+            )
+
+            yield {
+                "type": "message_info",
+                "data": {
+                    "message_id": assistant_message.id,
+                    "session_id": session_id,
+                },
+            }
         except Exception as e:
             logger.error("Failed to save assistant message in stream: %s", str(e), exc_info=True)
             try:

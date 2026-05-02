@@ -143,15 +143,21 @@ class PlanNode:
         if intent_info:
             intent_context = f"意图信息：{json.dumps(intent_info, ensure_ascii=False)}\n"
 
+        from datetime import datetime
+        now = datetime.now()
+        weekdays = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
+        date_info = f"当前日期：{now.strftime('%Y年%m月%d日')}（{weekdays[now.weekday()]}）"
+
         prompt = (
             f"基于以下分析，制定工具调用计划：\n\n"
+            f"{date_info}\n"
             f"用户问题：{query}\n"
             f"分析结果：{thought.get('analysis', '')}\n"
             f"{intent_context}"
             f"可用工具：{json.dumps(tool_details, ensure_ascii=False)}\n\n"
             f"请制定执行计划，用JSON格式回复：\n"
             f'{{"steps": [{{"id": "step_1", "tool": "工具名", "params": {{}}, "purpose": "目的"}}]}}\n\n'
-            f"注意：params中的参数必须与工具的parameters_schema匹配。"
+            f"注意：params中的参数必须与工具的parameters_schema匹配。如果用户问题涉及相对日期（今天/明天/昨天等），请在搜索参数中使用绝对日期。"
         )
 
         messages = [{"role": "user", "content": prompt}]
@@ -202,8 +208,27 @@ class FastPlanNode:
     优化效果：减少1次LLM调用，响应时间缩短约2-3秒
     """
 
+    RELATIVE_DATE_MAP = {
+        "今天": 0, "今日": 0,
+        "明天": 1, "明日": 1,
+        "后天": 2,
+        "大后天": 3,
+        "昨天": -1, "昨日": -1,
+        "前天": -2,
+    }
+
     def __init__(self, tool_registry: AgentToolRegistry):
         self._tool_registry = tool_registry
+
+    def _resolve_relative_dates(self, query: str) -> str:
+        from datetime import datetime, timedelta
+        resolved = query
+        for word, offset in self.RELATIVE_DATE_MAP.items():
+            if word in resolved:
+                target_date = datetime.now() + timedelta(days=offset)
+                date_str = target_date.strftime("%Y年%m月%d日")
+                resolved = resolved.replace(word, date_str)
+        return resolved
 
     def execute(self, state: AgentState) -> Dict:
         query = state.get("query", "")
@@ -217,7 +242,11 @@ class FastPlanNode:
                 tool_name = list(all_tools.keys())[0]
                 adapter = all_tools[tool_name]
 
-        params = {"query": query}
+        search_query = query
+        if tool_name == "web_search":
+            search_query = self._resolve_relative_dates(query)
+
+        params = {"query": search_query}
         if tool_name == "knowledge_search":
             kb_id = state.get("knowledge_base_id")
             if kb_id:
@@ -227,7 +256,7 @@ class FastPlanNode:
             "id": "step_1",
             "tool": tool_name,
             "params": params,
-            "purpose": f"使用{tool_name}查询: {query[:50]}",
+            "purpose": f"使用{tool_name}查询: {search_query[:50]}",
         }]
 
         return {
@@ -374,21 +403,31 @@ class RespondNode:
     def __init__(self, llm: LLMClient):
         self._llm = llm
 
+    @staticmethod
+    def _get_date_context() -> str:
+        from datetime import datetime
+        now = datetime.now()
+        weekdays = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
+        return f"当前日期：{now.strftime('%Y年%m月%d日')}（{weekdays[now.weekday()]}）"
+
     def execute(self, state: AgentState) -> Dict:
         query = state.get("query", "")
         completed_calls = state.get("completed_tool_calls", [])
 
         context = self._build_context(query, completed_calls)
+        date_context = self._get_date_context()
 
         prompt = (
             f"基于以下信息回答用户问题，请给出准确、完整、有价值的回答。\n\n"
+            f"{date_context}\n\n"
             f"用户问题：{query}\n\n"
             f"工具执行结果：\n{context}\n\n"
             f"要求：\n"
             f"1. 综合以上信息回答，不要简单重复工具结果\n"
             f"2. 如果工具结果包含搜索结果，请整合信息给出完整回答\n"
             f"3. 如果工具结果不足以回答，请基于已有信息给出最佳回答并说明局限\n"
-            f"4. 使用中文回答"
+            f"4. 使用中文回答\n"
+            f"5. 涉及日期时，请根据当前日期准确计算，不要混淆今天/明天/后天等相对日期"
         )
 
         messages = [{"role": "user", "content": prompt}]
@@ -403,16 +442,19 @@ class RespondNode:
         completed_calls = state.get("completed_tool_calls", [])
 
         context = self._build_context(query, completed_calls)
+        date_context = self._get_date_context()
 
         prompt = (
             f"基于以下信息回答用户问题，请给出准确、完整、有价值的回答。\n\n"
+            f"{date_context}\n\n"
             f"用户问题：{query}\n\n"
             f"工具执行结果：\n{context}\n\n"
             f"要求：\n"
             f"1. 综合以上信息回答，不要简单重复工具结果\n"
             f"2. 如果工具结果包含搜索结果，请整合信息给出完整回答\n"
             f"3. 如果工具结果不足以回答，请基于已有信息给出最佳回答并说明局限\n"
-            f"4. 使用中文回答"
+            f"4. 使用中文回答\n"
+            f"5. 涉及日期时，请根据当前日期准确计算，不要混淆今天/明天/后天等相对日期"
         )
 
         messages = [{"role": "user", "content": prompt}]

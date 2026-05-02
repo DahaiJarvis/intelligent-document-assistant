@@ -1,3 +1,4 @@
+import json
 import os
 import platform
 import time
@@ -210,6 +211,8 @@ def quality_stats():
     - level: 按质量等级筛选A/B/C/D/E（可选）
     """
     from app.models.quality_evaluation import QualityEvaluation, QualityDailyStats
+    from app.models.chat import ChatMessage
+    from sqlalchemy import func
 
     start_date_str = request.args.get("start_date")
     end_date_str = request.args.get("end_date")
@@ -225,54 +228,195 @@ def quality_stats():
     except ValueError:
         return jsonify({"code": 400, "message": "日期格式错误，应为YYYY-MM-DD"}), 400
 
-    query = QualityDailyStats.query.filter(
+    start_datetime = datetime.combine(start_date, datetime.min.time())
+    end_datetime = datetime.combine(end_date, datetime.max.time())
+
+    daily_stats = QualityDailyStats.query.filter(
         QualityDailyStats.stat_date >= start_date,
         QualityDailyStats.stat_date <= end_date,
-    )
+    ).order_by(QualityDailyStats.stat_date).all()
 
-    daily_stats = query.order_by(QualityDailyStats.stat_date).all()
+    has_daily_data = any(s.total_answers > 0 for s in daily_stats)
 
-    total_answers = sum(s.total_answers for s in daily_stats)
-    total_auto = sum(s.auto_evaluated for s in daily_stats)
-    total_positive = sum(s.total_positive for s in daily_stats)
-    total_negative = sum(s.total_negative for s in daily_stats)
+    if has_daily_data:
+        total_answers = sum(s.total_answers for s in daily_stats)
+        total_auto = sum(s.auto_evaluated for s in daily_stats)
+        total_positive = sum(s.total_positive for s in daily_stats)
+        total_negative = sum(s.total_negative for s in daily_stats)
 
-    level_dist = {
-        "A": sum(s.level_a_count for s in daily_stats),
-        "B": sum(s.level_b_count for s in daily_stats),
-        "C": sum(s.level_c_count for s in daily_stats),
-        "D": sum(s.level_d_count for s in daily_stats),
-        "E": sum(s.level_e_count for s in daily_stats),
-    }
+        level_dist = {
+            "A": sum(s.level_a_count for s in daily_stats),
+            "B": sum(s.level_b_count for s in daily_stats),
+            "C": sum(s.level_c_count for s in daily_stats),
+            "D": sum(s.level_d_count for s in daily_stats),
+            "E": sum(s.level_e_count for s in daily_stats),
+        }
+
+        avg_score = 0
+        if total_auto > 0:
+            weighted_sum = sum(s.avg_overall_score * s.auto_evaluated for s in daily_stats)
+            avg_score = round(weighted_sum / total_auto, 1) if total_auto > 0 else 0
+
+        hallucination_rate = 0
+        blocked_count = sum(s.blocked_count for s in daily_stats)
+
+        trend = []
+        for s in daily_stats:
+            trend.append({
+                "date": s.stat_date.isoformat(),
+                "avg_score": s.avg_overall_score,
+                "positive_rate": s.positive_rate,
+                "dimensions": {
+                    "accuracy": s.avg_accuracy,
+                    "relevance": s.avg_relevance,
+                    "completeness": s.avg_completeness,
+                    "clarity": s.avg_clarity,
+                    "safety": s.avg_safety,
+                },
+            })
+
+        dimension_scores = {
+            "accuracy": round(sum(s.avg_accuracy * s.auto_evaluated for s in daily_stats) / total_auto, 1) if total_auto > 0 else 0,
+            "relevance": round(sum(s.avg_relevance * s.auto_evaluated for s in daily_stats) / total_auto, 1) if total_auto > 0 else 0,
+            "completeness": round(sum(s.avg_completeness * s.auto_evaluated for s in daily_stats) / total_auto, 1) if total_auto > 0 else 0,
+            "clarity": round(sum(s.avg_clarity * s.auto_evaluated for s in daily_stats) / total_auto, 1) if total_auto > 0 else 0,
+            "safety": round(sum(s.avg_safety * s.auto_evaluated for s in daily_stats) / total_auto, 1) if total_auto > 0 else 0,
+        }
+    else:
+        base_q = ChatMessage.query.filter(
+            ChatMessage.role == "assistant",
+            ChatMessage.created_at >= start_datetime,
+            ChatMessage.created_at <= end_datetime,
+        )
+
+        total_answers = base_q.count()
+
+        positive_q = ChatMessage.query.filter(
+            ChatMessage.role == "assistant",
+            ChatMessage.created_at >= start_datetime,
+            ChatMessage.created_at <= end_datetime,
+            ChatMessage.feedback == "positive",
+        )
+        total_positive = positive_q.count()
+
+        negative_q = ChatMessage.query.filter(
+            ChatMessage.role == "assistant",
+            ChatMessage.created_at >= start_datetime,
+            ChatMessage.created_at <= end_datetime,
+            ChatMessage.feedback == "negative",
+        )
+        total_negative = negative_q.count()
+
+        scored_q = ChatMessage.query.filter(
+            ChatMessage.role == "assistant",
+            ChatMessage.created_at >= start_datetime,
+            ChatMessage.created_at <= end_datetime,
+            ChatMessage.quality_score.isnot(None),
+        )
+        scored_messages = scored_q.all()
+
+        avg_score = 0
+        if scored_messages:
+            avg_score = round(sum(m.quality_score for m in scored_messages) / len(scored_messages), 1)
+
+        level_dist = {"A": 0, "B": 0, "C": 0, "D": 0, "E": 0}
+        for m in scored_messages:
+            if m.quality_level and m.quality_level in level_dist:
+                level_dist[m.quality_level] += 1
+
+        hallucination_rate = 0
+        blocked_count = 0
+
+        dim_accum = {"accuracy": [], "relevance": [], "completeness": [], "clarity": [], "safety": []}
+        for m in scored_messages:
+            if m.quality_details:
+                try:
+                    details = json.loads(m.quality_details) if isinstance(m.quality_details, str) else m.quality_details
+                    for dk in dim_accum:
+                        if dk in details and isinstance(details[dk], (int, float)):
+                            dim_accum[dk].append(details[dk])
+                except (json.JSONDecodeError, TypeError):
+                    pass
+
+        dimension_scores = {}
+        for dk, vals in dim_accum.items():
+            dimension_scores[dk] = round(sum(vals) / len(vals), 1) if vals else 0
+
+        daily_rows = db.session.query(
+            func.date(ChatMessage.created_at).label("day"),
+            func.count(ChatMessage.id).label("cnt"),
+            func.avg(ChatMessage.quality_score).label("avg_score"),
+        ).filter(
+            ChatMessage.role == "assistant",
+            ChatMessage.created_at >= start_datetime,
+            ChatMessage.created_at <= end_datetime,
+        ).group_by(func.date(ChatMessage.created_at)).order_by(func.date(ChatMessage.created_at)).all()
+
+        daily_feedback_rows = db.session.query(
+            func.date(ChatMessage.created_at).label("day"),
+            func.sum(db.case((ChatMessage.feedback == "positive", 1), else_=0)).label("pos"),
+            func.sum(db.case((ChatMessage.feedback == "negative", 1), else_=0)).label("neg"),
+        ).filter(
+            ChatMessage.role == "assistant",
+            ChatMessage.created_at >= start_datetime,
+            ChatMessage.created_at <= end_datetime,
+            ChatMessage.feedback.isnot(None),
+        ).group_by(func.date(ChatMessage.created_at)).all()
+
+        feedback_by_day = {}
+        for row in daily_feedback_rows:
+            feedback_by_day[str(row.day)] = {
+                "pos": int(row.pos or 0),
+                "neg": int(row.neg or 0),
+            }
+
+        daily_dim_rows = ChatMessage.query.filter(
+            ChatMessage.role == "assistant",
+            ChatMessage.created_at >= start_datetime,
+            ChatMessage.created_at <= end_datetime,
+            ChatMessage.quality_details.isnot(None),
+        ).all()
+
+        daily_dim_accum = {}
+        for m in daily_dim_rows:
+            if not m.created_at:
+                continue
+            day_key = m.created_at.strftime("%Y-%m-%d")
+            if day_key not in daily_dim_accum:
+                daily_dim_accum[day_key] = {"accuracy": [], "relevance": [], "completeness": [], "clarity": [], "safety": []}
+            try:
+                details = json.loads(m.quality_details) if isinstance(m.quality_details, str) else m.quality_details
+                for dk in daily_dim_accum[day_key]:
+                    if dk in details and isinstance(details[dk], (int, float)):
+                        daily_dim_accum[day_key][dk].append(details[dk])
+            except (json.JSONDecodeError, TypeError):
+                pass
+
+        trend = []
+        for row in daily_rows:
+            day_str = str(row.day)
+            fb = feedback_by_day.get(day_str, {"pos": 0, "neg": 0})
+            total_fb = fb["pos"] + fb["neg"]
+            pr = round(fb["pos"] / total_fb * 100, 1) if total_fb > 0 else 0
+            day_dims = daily_dim_accum.get(day_str, {})
+            dim_vals = {}
+            for dk in ["accuracy", "relevance", "completeness", "clarity", "safety"]:
+                dv = day_dims.get(dk, [])
+                dim_vals[dk] = round(sum(dv) / len(dv), 1) if dv else 0
+            trend.append({
+                "date": day_str,
+                "avg_score": round(row.avg_score, 1) if row.avg_score else 0,
+                "positive_rate": pr,
+                "dimensions": dim_vals,
+            })
 
     if level and level in level_dist:
         level_dist = {level: level_dist[level]}
 
-    avg_score = 0
-    if total_auto > 0:
-        weighted_sum = sum(s.avg_overall_score * s.auto_evaluated for s in daily_stats)
-        avg_score = round(weighted_sum / total_auto, 1) if total_auto > 0 else 0
-
     positive_rate = round(total_positive / (total_positive + total_negative) * 100, 1) if (total_positive + total_negative) > 0 else 0
 
-    hallucination_rate = 0
-    blocked_count = sum(s.blocked_count for s in daily_stats)
-
-    trend = []
-    for s in daily_stats:
-        trend.append({
-            "date": s.stat_date.isoformat(),
-            "avg_score": s.avg_overall_score,
-            "positive_rate": s.positive_rate,
-        })
-
-    dimension_scores = {
-        "accuracy": round(sum(s.avg_accuracy * s.auto_evaluated for s in daily_stats) / total_auto, 1) if total_auto > 0 else 0,
-        "relevance": round(sum(s.avg_relevance * s.auto_evaluated for s in daily_stats) / total_auto, 1) if total_auto > 0 else 0,
-        "completeness": round(sum(s.avg_completeness * s.auto_evaluated for s in daily_stats) / total_auto, 1) if total_auto > 0 else 0,
-        "clarity": round(sum(s.avg_clarity * s.auto_evaluated for s in daily_stats) / total_auto, 1) if total_auto > 0 else 0,
-        "safety": round(sum(s.avg_safety * s.auto_evaluated for s in daily_stats) / total_auto, 1) if total_auto > 0 else 0,
-    }
+    total_feedback = total_positive + total_negative
+    feedback_rate = round(total_feedback / total_answers * 100, 1) if total_answers > 0 else 0
 
     return jsonify({
         "code": 200,
@@ -283,11 +427,289 @@ def quality_stats():
                 "level_distribution": level_dist,
                 "positive_rate": positive_rate,
                 "hallucination_rate": hallucination_rate,
+                "feedback_rate": feedback_rate,
+                "total_positive": total_positive,
+                "total_negative": total_negative,
             },
             "trend": trend,
             "dimension_scores": dimension_scores,
         },
     })
+
+
+@monitoring_bp.route("/feedback-list", methods=["GET"])
+@admin_required
+def feedback_list():
+    """
+    反馈记录列表API
+
+    查询参数：
+    - start_date: 开始日期 YYYY-MM-DD（可选）
+    - end_date: 结束日期 YYYY-MM-DD（可选）
+    - feedback: 反馈类型 positive/negative（可选）
+    - page: 页码，默认1
+    - per_page: 每页条数，默认20
+    """
+    from app.models.chat import ChatMessage
+    from sqlalchemy import func
+
+    start_date_str = request.args.get("start_date")
+    end_date_str = request.args.get("end_date")
+    feedback_type = request.args.get("feedback")
+    page = request.args.get("page", 1, type=int)
+    per_page = request.args.get("per_page", 20, type=int)
+
+    query = ChatMessage.query.filter(
+        ChatMessage.role == "assistant",
+        ChatMessage.feedback.isnot(None),
+    )
+
+    if start_date_str:
+        try:
+            start_dt = datetime.combine(
+                datetime.strptime(start_date_str, "%Y-%m-%d").date(),
+                datetime.min.time(),
+            )
+            query = query.filter(ChatMessage.created_at >= start_dt)
+        except ValueError:
+            pass
+
+    if end_date_str:
+        try:
+            end_dt = datetime.combine(
+                datetime.strptime(end_date_str, "%Y-%m-%d").date(),
+                datetime.max.time(),
+            )
+            query = query.filter(ChatMessage.created_at <= end_dt)
+        except ValueError:
+            pass
+
+    if feedback_type in ("positive", "negative"):
+        query = query.filter(ChatMessage.feedback == feedback_type)
+
+    query = query.order_by(ChatMessage.created_at.desc())
+    pagination = query.paginate(page=page, per_page=per_page, error_out=False)
+
+    items = []
+    for msg in pagination.items:
+        user_question = ""
+        context_messages = []
+        if msg.session_id:
+            session_msgs = ChatMessage.query.filter(
+                ChatMessage.session_id == msg.session_id,
+                ChatMessage.created_at < msg.created_at,
+            ).order_by(ChatMessage.created_at.desc()).limit(4).all()
+            session_msgs.reverse()
+            for sm in session_msgs:
+                context_messages.append({
+                    "role": sm.role,
+                    "content": (sm.content[:80] + "...") if sm.content and len(sm.content) > 80 else (sm.content or ""),
+                })
+            for sm in reversed(session_msgs):
+                if sm.role == "user":
+                    user_question = sm.content or ""
+                    break
+
+        items.append({
+            "id": msg.id,
+            "session_id": msg.session_id,
+            "user_question": user_question,
+            "content": (msg.content[:200] + "...") if msg.content and len(msg.content) > 200 else (msg.content or ""),
+            "full_content": msg.content or "",
+            "feedback": msg.feedback,
+            "feedback_reason": msg.feedback_reason,
+            "feedback_detail": msg.feedback_detail,
+            "route_type": msg.route_type,
+            "quality_score": msg.quality_score,
+            "quality_level": msg.quality_level,
+            "context": context_messages,
+            "created_at": msg.created_at.isoformat() if msg.created_at else None,
+        })
+
+    return jsonify({
+        "code": 200,
+        "data": {
+            "items": items,
+            "total": pagination.total,
+            "page": page,
+            "per_page": per_page,
+            "total_pages": pagination.pages,
+        },
+    })
+
+
+@monitoring_bp.route("/quality-records", methods=["GET"])
+@admin_required
+def quality_records():
+    """
+    质量评估记录列表API - 展示所有回答的评分详情
+
+    查询参数：
+    - start_date: 开始日期 YYYY-MM-DD（可选）
+    - end_date: 结束日期 YYYY-MM-DD（可选）
+    - level: 质量等级 A/B/C/D/E（可选）
+    - min_score: 最低评分（可选）
+    - page: 页码，默认1
+    - per_page: 每页条数，默认20
+    """
+    from app.models.chat import ChatMessage
+    from sqlalchemy import func
+
+    start_date_str = request.args.get("start_date")
+    end_date_str = request.args.get("end_date")
+    level = request.args.get("level")
+    min_score = request.args.get("min_score", type=float)
+    page = request.args.get("page", 1, type=int)
+    per_page = request.args.get("per_page", 20, type=int)
+
+    query = ChatMessage.query.filter(
+        ChatMessage.role == "assistant",
+    )
+
+    if start_date_str:
+        try:
+            start_dt = datetime.combine(
+                datetime.strptime(start_date_str, "%Y-%m-%d").date(),
+                datetime.min.time(),
+            )
+            query = query.filter(ChatMessage.created_at >= start_dt)
+        except ValueError:
+            pass
+
+    if end_date_str:
+        try:
+            end_dt = datetime.combine(
+                datetime.strptime(end_date_str, "%Y-%m-%d").date(),
+                datetime.max.time(),
+            )
+            query = query.filter(ChatMessage.created_at <= end_dt)
+        except ValueError:
+            pass
+
+    if level and level in ("A", "B", "C", "D", "E"):
+        query = query.filter(ChatMessage.quality_level == level)
+
+    if min_score is not None:
+        query = query.filter(ChatMessage.quality_score >= min_score)
+
+    query = query.order_by(ChatMessage.created_at.desc())
+    pagination = query.paginate(page=page, per_page=per_page, error_out=False)
+
+    items = []
+    for msg in pagination.items:
+        user_question = ""
+        if msg.session_id:
+            prev_msg = ChatMessage.query.filter(
+                ChatMessage.session_id == msg.session_id,
+                ChatMessage.role == "user",
+                ChatMessage.created_at < msg.created_at,
+            ).order_by(ChatMessage.created_at.desc()).first()
+            if prev_msg:
+                user_question = prev_msg.content or ""
+
+        items.append({
+            "id": msg.id,
+            "session_id": msg.session_id,
+            "user_question": user_question,
+            "content": (msg.content[:200] + "...") if msg.content and len(msg.content) > 200 else (msg.content or ""),
+            "route_type": msg.route_type,
+            "quality_score": msg.quality_score,
+            "quality_level": msg.quality_level,
+            "quality_details": msg.quality_details,
+            "feedback": msg.feedback,
+            "feedback_reason": msg.feedback_reason,
+            "created_at": msg.created_at.isoformat() if msg.created_at else None,
+        })
+
+    return jsonify({
+        "code": 200,
+        "data": {
+            "items": items,
+            "total": pagination.total,
+            "page": page,
+            "per_page": per_page,
+            "total_pages": pagination.pages,
+        },
+    })
+
+
+@monitoring_bp.route("/quality-reevaluate", methods=["POST"])
+@admin_required
+def quality_reevaluate():
+    """
+    对未评分的回答消息执行补评
+
+    请求体（可选）：
+    - message_id: 指定单条消息ID（可选，不传则补评所有未评分消息）
+    - limit: 批量补评上限，默认50
+    """
+    import threading
+    from flask import current_app
+    from app.models.chat import ChatMessage
+    from app.services.qa_service import QAService
+
+    data = request.get_json(silent=True) or {}
+    message_id = data.get("message_id")
+    limit = data.get("limit", 50)
+
+    if message_id:
+        msg = db.session.get(ChatMessage, message_id)
+        if not msg or msg.role != "assistant":
+            return jsonify({"code": 404, "message": "消息不存在或非assistant消息"}), 404
+
+        user_question = ""
+        if msg.session_id:
+            prev_msg = ChatMessage.query.filter(
+                ChatMessage.session_id == msg.session_id,
+                ChatMessage.role == "user",
+                ChatMessage.created_at < msg.created_at,
+            ).order_by(ChatMessage.created_at.desc()).first()
+            if prev_msg:
+                user_question = prev_msg.content or ""
+
+        qa_service = QAService()
+        qa_service._trigger_quality_evaluation(
+            message_id=msg.id,
+            query=user_question,
+            context=msg.content or "",
+            answer=msg.content or "",
+        )
+        return jsonify({"code": 200, "message": "已触发补评", "data": {"message_id": message_id}})
+
+    unevaluated = ChatMessage.query.filter(
+        ChatMessage.role == "assistant",
+        db.or_(
+            ChatMessage.quality_score.is_(None),
+            ChatMessage.quality_level.is_(None),
+            ChatMessage.quality_score == 0,
+        ),
+    ).order_by(ChatMessage.created_at.desc()).limit(limit).all()
+
+    if not unevaluated:
+        return jsonify({"code": 200, "message": "没有待评估的消息", "data": {"count": 0}})
+
+    qa_service = QAService()
+    count = 0
+    for msg in unevaluated:
+        user_question = ""
+        if msg.session_id:
+            prev_msg = ChatMessage.query.filter(
+                ChatMessage.session_id == msg.session_id,
+                ChatMessage.role == "user",
+                ChatMessage.created_at < msg.created_at,
+            ).order_by(ChatMessage.created_at.desc()).first()
+            if prev_msg:
+                user_question = prev_msg.content or ""
+
+        qa_service._trigger_quality_evaluation(
+            message_id=msg.id,
+            query=user_question,
+            context=msg.content or "",
+            answer=msg.content or "",
+        )
+        count += 1
+
+    return jsonify({"code": 200, "message": f"已触发{count}条消息的补评", "data": {"count": count}})
 
 
 @monitoring_bp.route("/doc-status", methods=["GET"])

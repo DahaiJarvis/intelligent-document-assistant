@@ -46,6 +46,12 @@ const routes = [
         meta: { requiresAdmin: true },
       },
       {
+        path: 'quality',
+        name: 'Quality',
+        component: () => import('../views/QualityView.vue'),
+        meta: { requiresAdmin: true },
+      },
+      {
         path: 'graph',
         name: 'Graph',
         component: () => import('../views/GraphView.vue'),

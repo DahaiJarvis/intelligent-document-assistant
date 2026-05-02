@@ -51,6 +51,10 @@
           <el-icon><DataAnalysis /></el-icon>
           <span>{{ t('nav.monitor') }}</span>
         </el-menu-item>
+        <el-menu-item v-if="authStore.isAdmin" index="/quality">
+          <el-icon><TrendCharts /></el-icon>
+          <span>质量看板</span>
+        </el-menu-item>
         <el-menu-item index="/profile">
           <el-icon><User /></el-icon>
           <span>{{ t('nav.profile') }}</span>
@@ -124,7 +128,7 @@ import ThemeSettings from '../components/common/ThemeSettings.vue'
 import {
   ChatDotRound, Folder, User, UserFilled, DataAnalysis,
   Share, Setting, Connection, Fold, Expand, Sunny, Moon,
-  Brush, SwitchButton,
+  Brush, SwitchButton, TrendCharts,
 } from '@element-plus/icons-vue'
 
 const route = useRoute()
