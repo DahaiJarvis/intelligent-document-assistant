@@ -259,7 +259,7 @@ class QAService:
             session = self.create_session(user_id, knowledge_base_id)
             session_id = session.id
         else:
-            session = ChatSession.query.get(session_id)
+            session = db.session.get(ChatSession, session_id)
             if session is None:
                 session = self.create_session(user_id, knowledge_base_id)
                 session_id = session.id
@@ -353,92 +353,117 @@ class QAService:
 
         sanitized_query = XSSProtector.sanitize(query)
 
-        if session_id is None:
-            session = self.create_session(user_id, knowledge_base_id)
-            session_id = session.id
-        else:
-            session = ChatSession.query.get(session_id)
-            if session is None:
+        try:
+            if session_id is None:
                 session = self.create_session(user_id, knowledge_base_id)
                 session_id = session.id
+            else:
+                session = db.session.get(ChatSession, session_id)
+                if session is None:
+                    session = self.create_session(user_id, knowledge_base_id)
+                    session_id = session.id
 
-        user_message = ChatMessage(
-            session_id=session_id,
-            role="user",
-            content=sanitized_query,
-        )
-        db.session.add(user_message)
+            user_message = ChatMessage(
+                session_id=session_id,
+                role="user",
+                content=sanitized_query,
+            )
+            db.session.add(user_message)
 
-        self._auto_update_title(session, sanitized_query)
+            self._auto_update_title(session, sanitized_query)
 
-        db.session.commit()
+            db.session.commit()
+        except Exception as e:
+            logger.error("Failed to save user message in stream: %s", str(e), exc_info=True)
+            yield {"type": "content", "data": {"text": "抱歉，系统处理异常，请稍后重试。"}}
+            yield {"type": "done", "data": {"route_type": "error"}}
+            return
 
         full_response = ""
         route_type = "rag"
         sources = []
+        stream_error = False
 
-        for event in self._smart_router.route_stream(
-            query=sanitized_query,
-            knowledge_base_id=knowledge_base_id,
-            document_ids=document_ids,
-            user_id=user_id,
-            session_id=session_id,
-            has_files=has_files,
-            file_contexts=file_contexts,
-        ):
-            event_type = event.get("type", "")
-            event_data = event.get("data", {})
+        try:
+            for event in self._smart_router.route_stream(
+                query=sanitized_query,
+                knowledge_base_id=knowledge_base_id,
+                document_ids=document_ids,
+                user_id=user_id,
+                session_id=session_id,
+                has_files=has_files,
+                file_contexts=file_contexts,
+            ):
+                event_type = event.get("type", "")
+                event_data = event.get("data", {})
 
-            if event_type == "route":
-                yield event
-            elif event_type == "sources":
-                sources = event_data
-                yield event
-            elif event_type == "content":
-                text = event_data.get("text", "")
-                full_response += text
-                yield event
-            elif event_type == "done":
-                route_type = event_data.get("route_type", route_type)
-                if event_data.get("sources"):
-                    sources = event_data["sources"]
-                yield event
-            else:
-                yield event
+                if event_type == "route":
+                    yield event
+                elif event_type == "sources":
+                    sources = event_data
+                    yield event
+                elif event_type == "content":
+                    text = event_data.get("text", "")
+                    full_response += text
+                    yield event
+                elif event_type == "done":
+                    route_type = event_data.get("route_type", route_type)
+                    if event_data.get("sources"):
+                        sources = event_data["sources"]
+                    yield event
+                elif event_type == "error":
+                    stream_error = True
+                    yield event
+                else:
+                    yield event
+        except Exception as e:
+            logger.error("Stream generation failed: %s", str(e), exc_info=True)
+            if not full_response:
+                full_response = "抱歉，生成回答时出现错误，请稍后重试。"
+                yield {"type": "content", "data": {"text": full_response}}
+            yield {"type": "done", "data": {"route_type": route_type}}
+            stream_error = True
 
-        filtered_full_response, filter_stats = self._defense_pipeline.filter_output(full_response)
-        if any(filter_stats.values()):
-            logger.info("Stream output filtered: %s", filter_stats)
+        try:
+            filtered_full_response, filter_stats = self._defense_pipeline.filter_output(full_response)
+            if any(filter_stats.values()):
+                logger.info("Stream output filtered: %s", filter_stats)
 
-        sources_json = json.dumps(sources, ensure_ascii=False)
-        retrieval_source_types = list(set(
-            s.get("source", "unknown") for s in sources if isinstance(s, dict)
-        ))
-        retrieval_sources_json = json.dumps(retrieval_source_types, ensure_ascii=False)
-        assistant_message = ChatMessage(
-            session_id=session_id,
-            role="assistant",
-            content=filtered_full_response,
-            sources=sources_json,
-            route_type=route_type,
-            retrieval_sources=retrieval_sources_json,
-        )
-        db.session.add(assistant_message)
+            sources_json = json.dumps(sources, ensure_ascii=False)
+            retrieval_source_types = list(set(
+                s.get("source", "unknown") for s in sources if isinstance(s, dict)
+            ))
+            retrieval_sources_json = json.dumps(retrieval_source_types, ensure_ascii=False)
+            assistant_message = ChatMessage(
+                session_id=session_id,
+                role="assistant",
+                content=filtered_full_response,
+                sources=sources_json,
+                route_type=route_type,
+                retrieval_sources=retrieval_sources_json,
+            )
+            db.session.add(assistant_message)
 
-        llm_stats = self._llm.get_stats()
-        estimated_tokens = len(full_response) // 2
-        token_usage = TokenUsage(
-            user_id=user_id,
-            session_id=session_id,
-            model_name=current_app.config.get("DASHSCOPE_MODEL_NAME", "qwen-plus"),
-            prompt_tokens=0,
-            completion_tokens=estimated_tokens,
-            total_tokens=estimated_tokens,
-            request_type=route_type,
-        )
-        db.session.add(token_usage)
+            llm_stats = self._llm.get_stats()
+            estimated_tokens = len(full_response) // 2
+            token_usage = TokenUsage(
+                user_id=user_id,
+                session_id=session_id,
+                model_name=current_app.config.get("DASHSCOPE_MODEL_NAME", "qwen-plus"),
+                prompt_tokens=0,
+                completion_tokens=estimated_tokens,
+                total_tokens=estimated_tokens,
+                request_type=route_type,
+            )
+            db.session.add(token_usage)
 
-        db.session.commit()
+            db.session.commit()
+        except Exception as e:
+            logger.error("Failed to save assistant message in stream: %s", str(e), exc_info=True)
+            try:
+                db.session.rollback()
+            except Exception:
+                pass
 
     def create_session(
         self, user_id: str, knowledge_base_id: Optional[str] = None, title: str = "新对话"
@@ -453,7 +478,7 @@ class QAService:
         return session
 
     def get_session(self, session_id: str) -> Optional[ChatSession]:
-        return ChatSession.query.get(session_id)
+        return db.session.get(ChatSession, session_id)
 
     def get_user_sessions(self, user_id: str, page: int = 1, per_page: int = 20) -> Dict:
         pagination = ChatSession.query.filter_by(
@@ -474,7 +499,7 @@ class QAService:
         return [m.to_dict() for m in messages]
 
     def delete_session(self, session_id: str) -> bool:
-        session = ChatSession.query.get(session_id)
+        session = db.session.get(ChatSession, session_id)
         if session is None:
             return False
         session.is_active = False

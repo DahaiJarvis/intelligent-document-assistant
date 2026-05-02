@@ -69,9 +69,10 @@ def _init_database(app):
     except Exception as e:
         logger.warning("Flask-Migrate upgrade failed (%s), falling back to create_all", str(e))
         db.create_all()
-        _migrate_email_nullable()
-        _migrate_folder_path()
-        _migrate_feedback_columns()
+
+    _migrate_email_nullable()
+    _migrate_folder_path()
+    _migrate_feedback_columns()
 
 
 def _migrate_email_nullable():
@@ -105,7 +106,7 @@ def _migrate_folder_path():
 
 
 def _migrate_feedback_columns():
-    """为ChatMessage表添加feedback和retrieval_sources列"""
+    """为ChatMessage表添加feedback、质量评估等列，并创建质量评估相关表"""
     try:
         with db.engine.connect() as conn:
             dialect = db.engine.dialect.name
@@ -119,10 +120,157 @@ def _migrate_feedback_columns():
                 ))
                 columns = {row[0] for row in result.fetchall()}
 
-            if "feedback" not in columns:
-                conn.execute(db.text("ALTER TABLE chat_messages ADD COLUMN feedback VARCHAR(10)"))
-            if "retrieval_sources" not in columns:
-                conn.execute(db.text("ALTER TABLE chat_messages ADD COLUMN retrieval_sources TEXT"))
+            new_columns = [
+                ("feedback", "VARCHAR(10)"),
+                ("retrieval_sources", "TEXT"),
+                ("feedback_reason", "VARCHAR(50)"),
+                ("feedback_detail", "TEXT"),
+                ("conversation_rating", "INTEGER"),
+                ("quality_score", "FLOAT"),
+                ("quality_level", "VARCHAR(2)"),
+                ("quality_details", "TEXT"),
+            ]
+            for col_name, col_type in new_columns:
+                if col_name not in columns:
+                    conn.execute(db.text(
+                        f"ALTER TABLE chat_messages ADD COLUMN {col_name} {col_type}"
+                    ))
+            conn.commit()
+    except Exception:
+        pass
+
+    _ensure_quality_tables()
+
+
+def _ensure_quality_tables():
+    """确保质量评估相关表存在"""
+    try:
+        with db.engine.connect() as conn:
+            dialect = db.engine.dialect.name
+            if dialect == "sqlite":
+                result = conn.execute(db.text(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ))
+                tables = {row[0] for row in result.fetchall()}
+            else:
+                result = conn.execute(db.text(
+                    "SELECT table_name FROM information_schema.tables "
+                    "WHERE table_schema = CURRENT_SCHEMA()"
+                ))
+                tables = {row[0] for row in result.fetchall()}
+
+            if "quality_evaluations" not in tables:
+                conn.execute(db.text("""
+                    CREATE TABLE quality_evaluations (
+                        id VARCHAR(36) PRIMARY KEY,
+                        message_id VARCHAR(36) NOT NULL,
+                        session_id VARCHAR(36) NOT NULL,
+                        overall_score FLOAT DEFAULT 0,
+                        quality_level VARCHAR(2) DEFAULT 'C',
+                        accuracy_score FLOAT DEFAULT 0,
+                        relevance_score FLOAT DEFAULT 0,
+                        completeness_score FLOAT DEFAULT 0,
+                        clarity_score FLOAT DEFAULT 0,
+                        safety_score FLOAT DEFAULT 0,
+                        faithfulness FLOAT DEFAULT 0,
+                        hallucination_rate FLOAT DEFAULT 0,
+                        answer_relevance FLOAT DEFAULT 0,
+                        intent_match BOOLEAN DEFAULT 0,
+                        information_coverage FLOAT DEFAULT 0,
+                        answer_completeness FLOAT DEFAULT 0,
+                        keyword_check_passed BOOLEAN DEFAULT 1,
+                        keyword_flags TEXT DEFAULT '[]',
+                        sensitive_check_passed BOOLEAN DEFAULT 1,
+                        sensitive_categories TEXT DEFAULT '[]',
+                        semantic_similarity_aq FLOAT DEFAULT 0,
+                        semantic_similarity_ac FLOAT DEFAULT 0,
+                        semantic_similarity_cq FLOAT DEFAULT 0,
+                        eval_method VARCHAR(20) DEFAULT 'auto',
+                        action_taken VARCHAR(20) DEFAULT 'normal',
+                        eval_duration_ms FLOAT DEFAULT 0,
+                        created_at DATETIME
+                    )
+                """))
+                conn.execute(db.text(
+                    "CREATE INDEX ix_quality_evaluations_message_id "
+                    "ON quality_evaluations (message_id)"
+                ))
+                conn.execute(db.text(
+                    "CREATE INDEX ix_quality_evaluations_session_id "
+                    "ON quality_evaluations (session_id)"
+                ))
+
+            if "quality_reviews" not in tables:
+                conn.execute(db.text("""
+                    CREATE TABLE quality_reviews (
+                        id VARCHAR(36) PRIMARY KEY,
+                        evaluation_id VARCHAR(36) NOT NULL,
+                        message_id VARCHAR(36) NOT NULL,
+                        reviewer_id VARCHAR(36) NOT NULL,
+                        accuracy_score INTEGER DEFAULT 3,
+                        relevance_score INTEGER DEFAULT 3,
+                        completeness_score INTEGER DEFAULT 3,
+                        clarity_score INTEGER DEFAULT 3,
+                        safety_score INTEGER DEFAULT 3,
+                        overall_score FLOAT DEFAULT 0,
+                        quality_level VARCHAR(2) DEFAULT 'C',
+                        review_notes TEXT DEFAULT '',
+                        issue_type VARCHAR(30) DEFAULT '',
+                        root_cause VARCHAR(30) DEFAULT '',
+                        review_round INTEGER DEFAULT 1,
+                        is_calibration BOOLEAN DEFAULT 0,
+                        disagreement_with_auto FLOAT DEFAULT 0,
+                        created_at DATETIME
+                    )
+                """))
+                conn.execute(db.text(
+                    "CREATE INDEX ix_quality_reviews_evaluation_id "
+                    "ON quality_reviews (evaluation_id)"
+                ))
+                conn.execute(db.text(
+                    "CREATE INDEX ix_quality_reviews_message_id "
+                    "ON quality_reviews (message_id)"
+                ))
+                conn.execute(db.text(
+                    "CREATE INDEX ix_quality_reviews_reviewer_id "
+                    "ON quality_reviews (reviewer_id)"
+                ))
+
+            if "quality_daily_stats" not in tables:
+                conn.execute(db.text("""
+                    CREATE TABLE quality_daily_stats (
+                        id VARCHAR(36) PRIMARY KEY,
+                        stat_date DATE NOT NULL,
+                        total_answers INTEGER DEFAULT 0,
+                        auto_evaluated INTEGER DEFAULT 0,
+                        llm_judged INTEGER DEFAULT 0,
+                        manual_reviewed INTEGER DEFAULT 0,
+                        level_a_count INTEGER DEFAULT 0,
+                        level_b_count INTEGER DEFAULT 0,
+                        level_c_count INTEGER DEFAULT 0,
+                        level_d_count INTEGER DEFAULT 0,
+                        level_e_count INTEGER DEFAULT 0,
+                        avg_overall_score FLOAT DEFAULT 0,
+                        avg_accuracy FLOAT DEFAULT 0,
+                        avg_relevance FLOAT DEFAULT 0,
+                        avg_completeness FLOAT DEFAULT 0,
+                        avg_clarity FLOAT DEFAULT 0,
+                        avg_safety FLOAT DEFAULT 0,
+                        total_positive INTEGER DEFAULT 0,
+                        total_negative INTEGER DEFAULT 0,
+                        positive_rate FLOAT DEFAULT 0,
+                        hallucination_rate FLOAT DEFAULT 0,
+                        blocked_count INTEGER DEFAULT 0,
+                        feedback_reason_distribution TEXT DEFAULT '{}',
+                        created_at DATETIME,
+                        updated_at DATETIME
+                    )
+                """))
+                conn.execute(db.text(
+                    "CREATE UNIQUE INDEX ix_quality_daily_stats_stat_date "
+                    "ON quality_daily_stats (stat_date)"
+                ))
+
             conn.commit()
     except Exception:
         pass

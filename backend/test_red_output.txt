@@ -1,0 +1,28 @@
+============================= test session starts ==============================
+platform darwin -- Python 3.12.4, pytest-9.0.2, pluggy-1.6.0 -- /Users/zhaohaipeng/.pyenv/versions/3.12.4/bin/python3
+cachedir: .pytest_cache
+rootdir: /Users/zhaohaipeng/zhp/AI大模型/codes/多文档问答Agent/intelligent-document-assistant/backend
+configfile: pytest.ini
+plugins: mock-3.15.1, cov-7.1.0, xdist-3.8.0, langsmith-0.7.32, asyncio-1.3.0, anyio-3.7.1
+asyncio: mode=Mode.STRICT, debug=False, asyncio_default_fixture_loop_scope=None, asyncio_default_test_loop_scope=function
+collecting ... collected 1 item
+
+tests/test_quality_scorer.py::TestOverallScoreCalculation::test_weighted_sum_correct FAILED [100%]
+
+=================================== FAILURES ===================================
+____________ TestOverallScoreCalculation.test_weighted_sum_correct _____________
+
+self = <tests.test_quality_scorer.TestOverallScoreCalculation object at 0x111206f30>
+
+    def test_weighted_sum_correct(self):
+        """
+        综合评分 = 准确性x0.30 + 相关性x0.25 + 完整性x0.20 + 清晰度x0.15 + 安全性x0.10
+        验证权重之和为1.0，计算结果正确
+        """
+>       from app.core.quality_evaluator import QualityScorer
+E       ModuleNotFoundError: No module named 'app.core.quality_evaluator'
+
+tests/test_quality_scorer.py:24: ModuleNotFoundError
+=========================== short test summary info ============================
+FAILED tests/test_quality_scorer.py::TestOverallScoreCalculation::test_weighted_sum_correct
+============================== 1 failed in 0.42s ===============================

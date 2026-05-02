@@ -76,12 +76,12 @@ class SmartRouter:
         has_files: bool = False,
         file_contexts: Optional[List[Dict]] = None,
     ) -> Generator[Dict[str, Any], None, None]:
-        intent, intent_info = IntentDetector.detect(query, has_files=has_files)
-        logger.info("SmartRouter stream: query='%s' → intent=%s, info=%s", query[:50], intent.value, intent_info)
-
-        yield {"type": "route", "data": {"intent": intent.value, "info": intent_info}}
-
         try:
+            intent, intent_info = IntentDetector.detect(query, has_files=has_files)
+            logger.info("SmartRouter stream: query='%s' → intent=%s, info=%s", query[:50], intent.value, intent_info)
+
+            yield {"type": "route", "data": {"intent": intent.value, "info": intent_info}}
+
             if intent == IntentType.KNOWLEDGE_QA:
                 yield from self._handle_rag_query_stream(query, knowledge_base_id, user_id, session_id, document_ids=document_ids, has_files=has_files, file_contexts=file_contexts, intent_info=intent_info)
             elif intent == IntentType.TOOL_CALL:

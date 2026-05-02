@@ -70,6 +70,12 @@ class ChatMessage(db.Model):
     token_count = db.Column(db.Integer, default=0)
     route_type = db.Column(db.String(20), default="rag")
     feedback = db.Column(db.String(10), nullable=True)
+    feedback_reason = db.Column(db.String(50), nullable=True)
+    feedback_detail = db.Column(db.Text, nullable=True)
+    conversation_rating = db.Column(db.Integer, nullable=True)
+    quality_score = db.Column(db.Float, nullable=True)
+    quality_level = db.Column(db.String(2), nullable=True)
+    quality_details = db.Column(db.Text, nullable=True)
     retrieval_sources = db.Column(db.Text, nullable=True)
     created_at = db.Column(
         db.DateTime, default=lambda: datetime.now(timezone.utc)

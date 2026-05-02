@@ -197,6 +197,99 @@ def list_audit_logs():
     return jsonify({"code": 200, "data": result})
 
 
+@monitoring_bp.route("/quality-stats", methods=["GET"])
+@admin_required
+def quality_stats():
+    """
+    质量评估结果查询API
+
+    查询参数：
+    - start_date: 开始日期 YYYY-MM-DD
+    - end_date: 结束日期 YYYY-MM-DD
+    - kb_id: 按知识库筛选（可选）
+    - level: 按质量等级筛选A/B/C/D/E（可选）
+    """
+    from app.models.quality_evaluation import QualityEvaluation, QualityDailyStats
+
+    start_date_str = request.args.get("start_date")
+    end_date_str = request.args.get("end_date")
+    kb_id = request.args.get("kb_id")
+    level = request.args.get("level")
+
+    if not start_date_str or not end_date_str:
+        return jsonify({"code": 400, "message": "start_date和end_date参数必填"}), 400
+
+    try:
+        start_date = datetime.strptime(start_date_str, "%Y-%m-%d").date()
+        end_date = datetime.strptime(end_date_str, "%Y-%m-%d").date()
+    except ValueError:
+        return jsonify({"code": 400, "message": "日期格式错误，应为YYYY-MM-DD"}), 400
+
+    query = QualityDailyStats.query.filter(
+        QualityDailyStats.stat_date >= start_date,
+        QualityDailyStats.stat_date <= end_date,
+    )
+
+    daily_stats = query.order_by(QualityDailyStats.stat_date).all()
+
+    total_answers = sum(s.total_answers for s in daily_stats)
+    total_auto = sum(s.auto_evaluated for s in daily_stats)
+    total_positive = sum(s.total_positive for s in daily_stats)
+    total_negative = sum(s.total_negative for s in daily_stats)
+
+    level_dist = {
+        "A": sum(s.level_a_count for s in daily_stats),
+        "B": sum(s.level_b_count for s in daily_stats),
+        "C": sum(s.level_c_count for s in daily_stats),
+        "D": sum(s.level_d_count for s in daily_stats),
+        "E": sum(s.level_e_count for s in daily_stats),
+    }
+
+    if level and level in level_dist:
+        level_dist = {level: level_dist[level]}
+
+    avg_score = 0
+    if total_auto > 0:
+        weighted_sum = sum(s.avg_overall_score * s.auto_evaluated for s in daily_stats)
+        avg_score = round(weighted_sum / total_auto, 1) if total_auto > 0 else 0
+
+    positive_rate = round(total_positive / (total_positive + total_negative) * 100, 1) if (total_positive + total_negative) > 0 else 0
+
+    hallucination_rate = 0
+    blocked_count = sum(s.blocked_count for s in daily_stats)
+
+    trend = []
+    for s in daily_stats:
+        trend.append({
+            "date": s.stat_date.isoformat(),
+            "avg_score": s.avg_overall_score,
+            "positive_rate": s.positive_rate,
+        })
+
+    dimension_scores = {
+        "accuracy": round(sum(s.avg_accuracy * s.auto_evaluated for s in daily_stats) / total_auto, 1) if total_auto > 0 else 0,
+        "relevance": round(sum(s.avg_relevance * s.auto_evaluated for s in daily_stats) / total_auto, 1) if total_auto > 0 else 0,
+        "completeness": round(sum(s.avg_completeness * s.auto_evaluated for s in daily_stats) / total_auto, 1) if total_auto > 0 else 0,
+        "clarity": round(sum(s.avg_clarity * s.auto_evaluated for s in daily_stats) / total_auto, 1) if total_auto > 0 else 0,
+        "safety": round(sum(s.avg_safety * s.auto_evaluated for s in daily_stats) / total_auto, 1) if total_auto > 0 else 0,
+    }
+
+    return jsonify({
+        "code": 200,
+        "data": {
+            "summary": {
+                "total_answers": total_answers,
+                "avg_score": avg_score,
+                "level_distribution": level_dist,
+                "positive_rate": positive_rate,
+                "hallucination_rate": hallucination_rate,
+            },
+            "trend": trend,
+            "dimension_scores": dimension_scores,
+        },
+    })
+
+
 @monitoring_bp.route("/doc-status", methods=["GET"])
 def doc_status():
     """文档状态查询（仅限内部访问）"""

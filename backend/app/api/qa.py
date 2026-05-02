@@ -317,9 +317,13 @@ def get_session(session_id):
 @qa_bp.route("/sessions/<session_id>/messages", methods=["GET"])
 @login_required
 def get_messages(session_id):
-    qa_service = QAService()
-    messages = qa_service.get_session_messages(session_id)
-    return jsonify({"code": 200, "data": messages})
+    try:
+        qa_service = QAService()
+        messages = qa_service.get_session_messages(session_id)
+        return jsonify({"code": 200, "data": messages})
+    except Exception as e:
+        logger.error("Failed to get messages for session %s: %s", session_id, str(e), exc_info=True)
+        return jsonify({"code": 500, "message": "获取消息列表失败"}), 500
 
 
 @qa_bp.route("/sessions/<session_id>", methods=["DELETE"])
@@ -415,12 +419,32 @@ def submit_feedback():
     from app.models.chat import ChatMessage
     from app.extensions import db
 
-    message = ChatMessage.query.get(message_id)
+    message = db.session.get(ChatMessage, message_id)
     if message is None:
         return jsonify({"code": 404, "message": "消息不存在"}), 404
 
     message.feedback = feedback
+
+    reason = data.get("reason")
+    detail = data.get("detail")
+    if reason:
+        valid_reasons = [
+            "factual_error", "irrelevant", "incomplete",
+            "unclear", "unsafe", "outdated", "other",
+        ]
+        if reason not in valid_reasons:
+            return jsonify({"code": 400, "message": f"reason必须为{valid_reasons}之一"}), 400
+        message.feedback_reason = reason
+    if detail:
+        message.feedback_detail = detail
+
     db.session.commit()
+
+    try:
+        from app.core.metrics import record_qa_feedback
+        record_qa_feedback(feedback_type=feedback, reason=reason or "")
+    except Exception as e:
+        logger.warning("Record feedback metric failed: %s", str(e))
 
     try:
         from app.core.adaptive_weight_learner import AdaptiveWeightLearner
@@ -433,7 +457,67 @@ def submit_feedback():
     except Exception as e:
         logger.warning("Adaptive weight update failed: %s", str(e))
 
-    return jsonify({"code": 200, "message": "反馈已提交"})
+    return jsonify({"code": 200, "data": {"feedback_recorded": True}, "message": "反馈已提交"})
+
+
+@qa_bp.route("/conversation-rating", methods=["POST"])
+@login_required
+def submit_conversation_rating():
+    """提交对话评分
+    ---
+    tags:
+      - 问答
+    security:
+      - BearerAuth: []
+      - CookieAuth: []
+    parameters:
+      - in: body
+        name: body
+        required: true
+        schema:
+          type: object
+          required:
+            - session_id
+            - rating
+          properties:
+            session_id:
+              type: string
+              description: 会话ID
+            rating:
+              type: integer
+              description: 评分1-5
+              minimum: 1
+              maximum: 5
+    responses:
+      200:
+        description: 评分已提交
+    """
+    data = request.get_json()
+    if not data or not data.get("session_id") or data.get("rating") is None:
+        return jsonify({"code": 400, "message": "session_id和rating不能为空"}), 400
+
+    rating = data["rating"]
+    if not isinstance(rating, int) or rating < 1 or rating > 5:
+        return jsonify({"code": 400, "message": "rating必须为1-5的整数"}), 400
+
+    from app.models.chat import ChatMessage, ChatSession
+    from app.extensions import db
+
+    session = db.session.get(ChatSession, data["session_id"])
+    if session is None:
+        return jsonify({"code": 404, "message": "会话不存在"}), 404
+
+    assistant_messages = ChatMessage.query.filter_by(
+        session_id=data["session_id"],
+        role="assistant",
+    ).all()
+
+    for msg in assistant_messages:
+        msg.conversation_rating = rating
+
+    db.session.commit()
+
+    return jsonify({"code": 200, "message": "评分已提交"})
 
 
 @qa_bp.route("/adaptive-weights", methods=["GET"])

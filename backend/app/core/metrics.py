@@ -186,6 +186,32 @@ class MetricsRegistry:
             labels=["workflow_id"],
         )
 
+        self.histogram(
+            "ida_qa_quality_score",
+            "QA answer quality score distribution",
+            labels=["level", "kb_id"],
+        )
+        self.counter(
+            "ida_qa_hallucination_total",
+            "Total hallucination detections",
+            labels=["severity"],
+        )
+        self.counter(
+            "ida_qa_safety_block_total",
+            "Total answers blocked by safety check",
+            labels=["category"],
+        )
+        self.counter(
+            "ida_qa_feedback_total",
+            "Total user feedback",
+            labels=["type", "reason"],
+        )
+        self.histogram(
+            "ida_qa_eval_duration_seconds",
+            "Quality evaluation duration",
+            labels=["method"],
+        )
+
     def counter(self, name: str, help_text: str, labels: Optional[List[str]] = None) -> Metric:
         if name not in self._metrics:
             self._metrics[name] = Metric(name, MetricType.COUNTER, help_text, labels)
@@ -305,3 +331,32 @@ def update_system_gauges():
             doc_gauge.set(float(doc_count))
     except Exception as e:
         logger.warning("Failed to update system gauges: %s", str(e))
+
+
+def record_quality_eval(method: str, duration: float, level: str, kb_id: str = ""):
+    """记录质量评估指标"""
+    registry = MetricsRegistry()
+
+    score_metric = registry.get_metric("ida_qa_quality_score")
+    if score_metric:
+        score_metric.observe(duration, labels={"level": level, "kb_id": kb_id})
+
+    eval_duration = registry.get_metric("ida_qa_eval_duration_seconds")
+    if eval_duration:
+        eval_duration.observe(duration, labels={"method": method})
+
+
+def record_safety_block(category: str):
+    """记录安全拦截指标"""
+    registry = MetricsRegistry()
+    metric = registry.get_metric("ida_qa_safety_block_total")
+    if metric:
+        metric.inc(labels={"category": category})
+
+
+def record_qa_feedback(feedback_type: str, reason: str = ""):
+    """记录用户反馈指标"""
+    registry = MetricsRegistry()
+    metric = registry.get_metric("ida_qa_feedback_total")
+    if metric:
+        metric.inc(labels={"type": feedback_type, "reason": reason})
