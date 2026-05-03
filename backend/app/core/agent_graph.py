@@ -508,8 +508,8 @@ class AgentGraph:
         self._max_iterations = max_iterations
         self._thought_node = ThoughtNode(llm, tool_registry)
         self._plan_node = PlanNode(llm, tool_registry)
-        self._fast_plan_node = FastPlanNode(tool_registry)
-        self._act_node = ActNode(tool_registry)
+        self._fast_plan_node = FastPlanNode(tool_registry=tool_registry)
+        self._act_node = ActNode(tool_registry=tool_registry)
         self._observe_node = ObserveNode(llm)
         self._respond_node = RespondNode(llm)
         self._trace_logger = None

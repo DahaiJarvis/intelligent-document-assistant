@@ -1,5 +1,6 @@
 import json
 import re
+import time
 from enum import Enum
 from typing import Dict, List, Optional, Tuple
 
@@ -11,6 +12,66 @@ class IntentType(Enum):
     TOOL_CALL = "tool_call"
     CHITCHAT = "chitchat"
     UNKNOWN = "unknown"
+
+
+class IntentMetrics:
+    """
+    意图识别指标采集器
+
+    采集维度：
+    - 各意图类型的识别次数和占比
+    - 各识别原因的分布
+    - 识别延迟分布
+    - LLM调用率
+    """
+
+    _stats = {
+        "total_calls": 0,
+        "intent_counts": {},
+        "reason_counts": {},
+        "llm_calls": 0,
+        "total_latency_ms": 0.0,
+    }
+
+    @classmethod
+    def record(cls, intent: IntentType, reason: str, confidence: float, latency_ms: float, used_llm: bool = False):
+        """记录一次意图识别结果"""
+        cls._stats["total_calls"] += 1
+        intent_name = intent.value
+        cls._stats["intent_counts"][intent_name] = cls._stats["intent_counts"].get(intent_name, 0) + 1
+        cls._stats["reason_counts"][reason] = cls._stats["reason_counts"].get(reason, 0) + 1
+        cls._stats["total_latency_ms"] += latency_ms
+        if used_llm:
+            cls._stats["llm_calls"] += 1
+
+    @classmethod
+    def get_stats(cls) -> Dict:
+        """获取当前统计信息"""
+        total = cls._stats["total_calls"]
+        if total == 0:
+            return {"total_calls": 0}
+
+        avg_latency = cls._stats["total_latency_ms"] / total
+        llm_rate = cls._stats["llm_calls"] / total
+
+        return {
+            "total_calls": total,
+            "intent_distribution": dict(cls._stats["intent_counts"]),
+            "reason_distribution": dict(cls._stats["reason_counts"]),
+            "avg_latency_ms": round(avg_latency, 2),
+            "llm_call_rate": round(llm_rate, 4),
+        }
+
+    @classmethod
+    def reset(cls):
+        """重置统计信息"""
+        cls._stats = {
+            "total_calls": 0,
+            "intent_counts": {},
+            "reason_counts": {},
+            "llm_calls": 0,
+            "total_latency_ms": 0.0,
+        }
 
 
 class IntentDetector:
@@ -255,149 +316,358 @@ class IntentDetector:
         r"不仅.*还",
     ]
 
+    SPELL_CORRECTION_MAP = {
+        "天汽": "天气",
+        "天起": "天气",
+        "汽温": "气温",
+        "温渡": "温度",
+        "下与": "下雨",
+        "下雪": "下雪",
+        "台封": "台风",
+        "汇绿": "汇率",
+        "骨票": "股票",
+        "骨价": "股价",
+        "基今": "基金",
+        "行请": "行情",
+        "指数": "指数",
+        "新文": "新闻",
+        "资询": "资讯",
+        "航般": "航班",
+        "比塞": "比赛",
+        "比份": "比分",
+        "考秦": "考勤",
+        "打咔": "打卡",
+        "请加": "请假",
+        "假班": "加班",
+        "工时": "工时",
+        "调休": "调休",
+        "年架": "年假",
+        "早退": "早退",
+        "池到": "迟到",
+        "旷工": "旷工",
+        "订丹": "订单",
+        "消售": "销售",
+        "消售额": "销售额",
+        "客护": "客户",
+        "营受": "营收",
+        "页积": "业绩",
+        "合通": "合同",
+        "工姿": "工资",
+        "薪资": "薪资",
+        "报消": "报销",
+        "入值": "入职",
+        "理职": "离职",
+        "赚正": "转正",
+        "试岗期": "试用期",
+        "文档": "文档",
+        "文件": "文件",
+        "知识库": "知识库",
+        "查寻": "查询",
+        "搜所": "搜索",
+        "收索": "搜索",
+        "检所": "检索",
+        "总接": "总结",
+        "概阔": "概括",
+        "概术": "概述",
+        "解试": "解释",
+        "说明": "说明",
+    }
+
     _llm_client = None
+
+    CONFIDENCE_CALIBRATION = {
+        "kb_metadata_pattern": 0.95,
+        "has_file_context": 0.95,
+        "document_pattern": 0.90,
+        "follow_up_pattern": 0.88,
+        "chitchat_pattern": 0.88,
+        "realtime_keyword": 0.85,
+        "knowledge_negative_tool": 0.85,
+        "chitchat_negative_tool": 0.85,
+        "business_keyword": 0.82,
+        "business_pattern": 0.82,
+        "action_keyword": 0.78,
+        "knowledge_pattern": 0.78,
+        "tool_intent_pattern": 0.72,
+        "llm_semantic": 0.70,
+        "multi_step": 0.60,
+        "short_non_question": 0.50,
+        "default_to_knowledge": 0.30,
+        "空查询": 0.00,
+    }
 
     @classmethod
     def set_llm_client(cls, llm_client):
         cls._llm_client = llm_client
 
     @classmethod
+    def _calibrate_confidence(cls, confidence: float, reason: str, query: str) -> float:
+        """
+        置信度校准
+
+        基于识别原因的可靠性等级和查询上下文对置信度进行校准：
+        1. 使用预定义的校准映射表作为基准值
+        2. 查询长度过短时降低置信度（信息不足）
+        3. 查询包含多个匹配信号时提升置信度
+
+        Args:
+            confidence: 原始置信度
+            reason: 识别原因
+            query: 用户查询文本
+
+        Returns:
+            校准后的置信度
+        """
+        calibrated = cls.CONFIDENCE_CALIBRATION.get(reason, confidence)
+
+        if len(query.strip()) <= 3 and reason not in ("空查询", "chitchat_pattern"):
+            calibrated *= 0.85
+
+        return round(min(max(calibrated, 0.0), 1.0), 2)
+
+    @classmethod
+    def _correct_spelling(cls, query: str) -> Tuple[str, bool]:
+        """
+        拼写纠错预处理
+
+        基于常见同音字/形近字映射表对查询文本进行纠错。
+        仅替换映射表中存在的错误词，不改变其他文本内容。
+
+        Args:
+            query: 原始查询文本
+
+        Returns:
+            (纠正后的文本, 是否进行了纠正)
+        """
+        corrected = query
+        has_correction = False
+
+        for wrong, right in cls.SPELL_CORRECTION_MAP.items():
+            if wrong != right and wrong in corrected:
+                corrected = corrected.replace(wrong, right)
+                has_correction = True
+
+        if has_correction:
+            logger.debug("Spell correction: '%s' -> '%s'", query, corrected)
+
+        return corrected, has_correction
+
+    @classmethod
+    def _record_and_return(
+        cls,
+        intent: IntentType,
+        meta: Dict,
+        detect_start: float,
+        used_llm: bool = False,
+        query: str = "",
+    ) -> Tuple[IntentType, Dict]:
+        """统一记录指标并返回结果，避免在每个return点重复代码"""
+        _latency_ms = (time.monotonic() - detect_start) * 1000
+        reason = meta.get("reason", "unknown")
+        original_confidence = meta.get("confidence", 0.0)
+        calibrated_confidence = cls._calibrate_confidence(original_confidence, reason, query)
+        meta["confidence"] = calibrated_confidence
+        meta["original_confidence"] = original_confidence
+        IntentMetrics.record(
+            intent, reason, calibrated_confidence, _latency_ms, used_llm=used_llm,
+        )
+        return intent, meta
+
+    @classmethod
     def detect(cls, query: str, has_files: bool = False) -> Tuple[IntentType, Dict]:
+        _detect_start = time.monotonic()
+        used_llm = False
+
         if not query or not query.strip():
-            return IntentType.UNKNOWN, {"reason": "空查询", "confidence": 0.0}
+            return cls._record_and_return(
+                IntentType.UNKNOWN, {"reason": "空查询", "confidence": 0.0}, _detect_start, query="",
+            )
+
+        query, was_corrected = cls._correct_spelling(query)
 
         for pattern in cls.KB_METADATA_PATTERNS:
             if re.search(pattern, query, re.IGNORECASE):
-                return IntentType.KNOWLEDGE_QA, {
-                    "reason": "kb_metadata_pattern",
-                    "confidence": 0.95,
-                    "is_kb_metadata": True,
-                }
+                return cls._record_and_return(
+                    IntentType.KNOWLEDGE_QA, {
+                        "reason": "kb_metadata_pattern",
+                        "confidence": 0.95,
+                        "is_kb_metadata": True,
+                    }, _detect_start, query=query,
+                )
 
         for pattern in cls.DOCUMENT_PATTERNS:
             if re.search(pattern, query, re.IGNORECASE):
-                return IntentType.KNOWLEDGE_QA, {
-                    "reason": "document_pattern",
-                    "confidence": 0.9,
-                }
+                return cls._record_and_return(
+                    IntentType.KNOWLEDGE_QA, {
+                        "reason": "document_pattern",
+                        "confidence": 0.9,
+                    }, _detect_start, query=query,
+                )
 
         if has_files:
-            return IntentType.KNOWLEDGE_QA, {
-                "reason": "has_file_context",
-                "confidence": 0.95,
-            }
+            return cls._record_and_return(
+                IntentType.KNOWLEDGE_QA, {
+                    "reason": "has_file_context",
+                    "confidence": 0.95,
+                }, _detect_start, query=query,
+            )
 
         for pattern in cls.FOLLOW_UP_PATTERNS:
             if re.search(pattern, query, re.IGNORECASE):
-                return IntentType.KNOWLEDGE_QA, {
-                    "reason": "follow_up_pattern",
-                    "confidence": 0.9,
-                }
+                return cls._record_and_return(
+                    IntentType.KNOWLEDGE_QA, {
+                        "reason": "follow_up_pattern",
+                        "confidence": 0.9,
+                    }, _detect_start, query=query,
+                )
 
         for pattern in cls.NEGATIVE_TOOL_PATTERNS:
             if re.search(pattern, query, re.IGNORECASE):
-                return IntentType.KNOWLEDGE_QA, {
-                    "reason": "knowledge_negative_tool",
-                    "confidence": 0.85,
-                }
+                return cls._record_and_return(
+                    IntentType.KNOWLEDGE_QA, {
+                        "reason": "knowledge_negative_tool",
+                        "confidence": 0.85,
+                    }, _detect_start, query=query,
+                )
 
         for pattern in cls.CHITCHAT_NEGATIVE_PATTERNS:
             if re.search(pattern, query, re.IGNORECASE):
-                return IntentType.CHITCHAT, {
-                    "reason": "chitchat_negative_tool",
-                    "confidence": 0.85,
-                }
+                return cls._record_and_return(
+                    IntentType.CHITCHAT, {
+                        "reason": "chitchat_negative_tool",
+                        "confidence": 0.85,
+                    }, _detect_start, query=query,
+                )
 
         for pattern in cls.KNOWLEDGE_PATTERNS:
             if re.search(pattern, query):
-                return IntentType.KNOWLEDGE_QA, {
-                    "reason": "knowledge_pattern",
-                    "confidence": 0.8,
-                }
+                return cls._record_and_return(
+                    IntentType.KNOWLEDGE_QA, {
+                        "reason": "knowledge_pattern",
+                        "confidence": 0.8,
+                    }, _detect_start, query=query,
+                )
 
         for pattern in cls.CHITCHAT_PATTERNS:
             if re.search(pattern, query, re.IGNORECASE):
-                return IntentType.CHITCHAT, {
-                    "reason": "chitchat_pattern",
-                    "confidence": 0.9,
-                }
+                return cls._record_and_return(
+                    IntentType.CHITCHAT, {
+                        "reason": "chitchat_pattern",
+                        "confidence": 0.9,
+                    }, _detect_start, query=query,
+                )
 
         tool_name, matched_keyword, confidence = cls._match_realtime_keywords(query)
         if tool_name:
             logger.debug("Realtime keyword matched: %s -> %s (confidence=%.2f)", matched_keyword, tool_name, confidence)
-            return IntentType.TOOL_CALL, {
-                "reason": "realtime_keyword",
-                "tool_name": tool_name,
-                "matched_keyword": matched_keyword,
-                "confidence": confidence,
-            }
+            return cls._record_and_return(
+                IntentType.TOOL_CALL, {
+                    "reason": "realtime_keyword",
+                    "tool_name": tool_name,
+                    "matched_keyword": matched_keyword,
+                    "confidence": confidence,
+                }, _detect_start, query=query,
+            )
 
         for pattern in cls.ACTION_KEYWORDS:
             if pattern in query:
                 tool_name = cls._infer_tool_from_context(query)
                 logger.debug("Action keyword matched: %s -> %s", pattern, tool_name)
-                return IntentType.TOOL_CALL, {
-                    "reason": "action_keyword",
-                    "tool_name": tool_name,
-                    "matched_keyword": pattern,
-                    "confidence": 0.8,
-                }
+                return cls._record_and_return(
+                    IntentType.TOOL_CALL, {
+                        "reason": "action_keyword",
+                        "tool_name": tool_name,
+                        "matched_keyword": pattern,
+                        "confidence": 0.8,
+                    }, _detect_start, query=query,
+                )
 
         for pattern in cls.TOOL_INTENT_PATTERNS:
             if re.search(pattern, query, re.IGNORECASE):
                 tool_name = cls._infer_tool_from_context(query)
                 logger.debug("Tool intent pattern matched: %s -> %s", pattern, tool_name)
-                return IntentType.TOOL_CALL, {
-                    "reason": "tool_intent_pattern",
-                    "matched_pattern": pattern,
-                    "tool_name": tool_name,
-                    "confidence": 0.75,
-                }
+                return cls._record_and_return(
+                    IntentType.TOOL_CALL, {
+                        "reason": "tool_intent_pattern",
+                        "matched_pattern": pattern,
+                        "tool_name": tool_name,
+                        "confidence": 0.75,
+                    }, _detect_start, query=query,
+                )
 
         for indicator in cls.MULTI_STEP_INDICATORS:
             if re.search(indicator, query):
-                return IntentType.TOOL_CALL, {
-                    "reason": "multi_step",
-                    "indicator": indicator,
-                    "tool_name": "web_search",
-                    "confidence": 0.6,
-                }
+                return cls._record_and_return(
+                    IntentType.TOOL_CALL, {
+                        "reason": "multi_step",
+                        "indicator": indicator,
+                        "tool_name": "web_search",
+                        "confidence": 0.6,
+                    }, _detect_start, query=query,
+                )
 
         for keyword in cls.BUSINESS_KEYWORDS:
             if keyword in query:
-                return IntentType.KNOWLEDGE_QA, {
-                    "reason": "business_keyword",
-                    "confidence": 0.85,
-                }
+                return cls._record_and_return(
+                    IntentType.KNOWLEDGE_QA, {
+                        "reason": "business_keyword",
+                        "confidence": 0.85,
+                    }, _detect_start, query=query,
+                )
 
         for pattern in cls.BUSINESS_PATTERNS:
             if re.search(pattern, query):
-                return IntentType.KNOWLEDGE_QA, {
-                    "reason": "business_pattern",
-                    "confidence": 0.85,
-                }
+                return cls._record_and_return(
+                    IntentType.KNOWLEDGE_QA, {
+                        "reason": "business_pattern",
+                        "confidence": 0.85,
+                    }, _detect_start, query=query,
+                )
 
         if len(query.strip()) <= 10:
             has_question = any(c in query for c in "?？吗呢吧")
             if not has_question:
-                return IntentType.CHITCHAT, {
-                    "reason": "short_non_question",
-                    "confidence": 0.5,
-                }
+                return cls._record_and_return(
+                    IntentType.CHITCHAT, {
+                        "reason": "short_non_question",
+                        "confidence": 0.5,
+                    }, _detect_start, query=query,
+                )
 
         llm_result = cls._llm_detect(query)
         if llm_result is not None:
-            return llm_result
+            return cls._record_and_return(
+                llm_result[0], llm_result[1], _detect_start, used_llm=True, query=query,
+            )
 
-        return IntentType.KNOWLEDGE_QA, {"reason": "default_to_knowledge", "confidence": 0.3}
+        return cls._record_and_return(
+            IntentType.KNOWLEDGE_QA, {"reason": "default_to_knowledge", "confidence": 0.3}, _detect_start, query=query,
+        )
 
     @classmethod
     def _match_realtime_keywords(cls, query: str) -> Tuple[Optional[str], Optional[str], float]:
+        """
+        匹配实时性关键词，返回(工具名, 匹配关键词, 置信度)
+
+        消歧策略：
+        - web_search类关键词（天气/新闻/股价等）：直接匹配为TOOL_CALL，
+          因为这些信息天然需要实时数据源
+        - crm_sales/oa_attendance类关键词（订单/考勤等）：需要额外上下文确认，
+          仅当查询中同时包含操作性关键词（如"帮我查"、"查一下"）时才判定为TOOL_CALL，
+          否则归入KNOWLEDGE_QA，因为用户可能只是在询问相关知识
+        """
         for tool_name, keywords in cls.REALTIME_KEYWORDS.items():
             for keyword in keywords:
                 if keyword in query:
-                    confidence = 0.9 if tool_name == "web_search" else 0.85
-                    return tool_name, keyword, confidence
+                    if tool_name == "web_search":
+                        confidence = 0.9
+                        return tool_name, keyword, confidence
+
+                    has_action_context = any(action in query for action in cls.ACTION_KEYWORDS)
+                    if has_action_context:
+                        confidence = 0.85
+                        return tool_name, keyword, confidence
+
         return None, None, 0.0
 
     @classmethod

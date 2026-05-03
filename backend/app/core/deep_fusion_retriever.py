@@ -1,3 +1,5 @@
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.services.base import SingletonService
@@ -52,6 +54,7 @@ class DeepFusionRetriever(SingletonService):
         self._enable_self_rag = True
         self._relevance_threshold = 0.5
         self._max_correction_rounds = 2
+        self._self_rag_max_llm_calls = 2
 
         self._use_adaptive_weights = True
         self._adaptive_learner = None
@@ -64,6 +67,9 @@ class DeepFusionRetriever(SingletonService):
         self._use_long_doc = True
         self._degradation_manager = None
         self._encryption_service = None
+
+        self._parallel_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="retriever")
+        self._retrieval_timeout_seconds = 5.0
 
         self._init_graphrag()
         self._init_retrieval_cache()
@@ -261,6 +267,8 @@ class DeepFusionRetriever(SingletonService):
         filter_metadata: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
         """retrieve的实际实现"""
+        _total_start = time.monotonic()
+
         cache_key = self._generate_cache_key(
             knowledge_base_id, query, top_k, use_knowledge_graph, use_graphrag,
         ) + f":filter:{str(filter_metadata)}"
@@ -284,12 +292,14 @@ class DeepFusionRetriever(SingletonService):
         expanded_queries = []
 
         if enable_rewrite and self._enable_rewrite:
+            _rewrite_start = time.monotonic()
             rewrite_result = self._query_rewriter.rewrite(query)
             search_query = rewrite_result.get("rewritten_query", query)
             expanded_queries = rewrite_result.get("expanded_queries", [])
+            _rewrite_ms = (time.monotonic() - _rewrite_start) * 1000
             logger.debug(
-                "Query rewritten: %s -> %s (strategy=%s)",
-                query[:50], search_query[:50], rewrite_result.get("strategy"),
+                "Query rewritten: %s -> %s (strategy=%s, cost=%.1fms)",
+                query[:50], search_query[:50], rewrite_result.get("strategy"), _rewrite_ms,
             )
 
         result_lists = []
@@ -298,53 +308,13 @@ class DeepFusionRetriever(SingletonService):
 
         available_strategies = StrategyRegistry.get_available()
 
-        if "vector" in available_strategies:
-            vector_strategy = available_strategies["vector"]
-            try:
-                vector_results = vector_strategy.retrieve(
-                    knowledge_base_id, search_query, top_k * 2,
-                    filter_metadata=filter_metadata,
-                )
-                if vector_results:
-                    result_lists.append(("vector", vector_results, weights.get("vector", 0.4)))
-                if self._degradation_manager and self._degradation_manager.is_degraded("vector"):
-                    self._degradation_manager.try_recover("vector")
-            except Exception as e:
-                logger.warning("Vector retrieval failed: %s", str(e))
-                if self._degradation_manager:
-                    self._degradation_manager.check_and_degrade("vector", e)
-
-        if "bm25" in available_strategies:
-            bm25_strategy = available_strategies["bm25"]
-            try:
-                bm25_results = bm25_strategy.retrieve(knowledge_base_id, search_query, top_k * 2, filter_metadata=filter_metadata)
-                if bm25_results:
-                    result_lists.append(("bm25", bm25_results, weights.get("bm25", 0.25)))
-            except Exception as e:
-                logger.warning("BM25 retrieval failed: %s", str(e))
-
-        if use_knowledge_graph and "kg" in available_strategies:
-            if self._degradation_manager and self._degradation_manager.is_degraded("kg"):
-                logger.info("KG retrieval skipped due to degradation")
-            else:
-                kg_strategy = available_strategies["kg"]
-                try:
-                    kg_results = kg_strategy.retrieve(knowledge_base_id, search_query, top_k * 2, filter_metadata=filter_metadata)
-                    if kg_results:
-                        result_lists.append(("kg", kg_results, weights.get("kg", 0.15)))
-                except Exception as e:
-                    logger.warning("KG retrieval failed: %s", str(e))
-                    if self._degradation_manager:
-                        self._degradation_manager.check_and_degrade("kg", e)
-
-        if use_graphrag and self._use_graphrag and "graphrag" in available_strategies:
-            try:
-                graphrag_strategy = available_strategies["graphrag"]
-                graphrag_results = graphrag_strategy.retrieve(knowledge_base_id, search_query, top_k, filter_metadata=filter_metadata)
-                if graphrag_results:
-                    result_lists.append(("graphrag", graphrag_results, weights.get("graphrag", 0.2)))
-            except Exception as e:
-                logger.warning("GraphRAG retrieval failed: %s", str(e))
+        _parallel_start = time.monotonic()
+        result_lists = self._parallel_retrieve(
+            available_strategies, knowledge_base_id, search_query, top_k,
+            use_knowledge_graph, use_graphrag, weights, filter_metadata,
+        )
+        _parallel_ms = (time.monotonic() - _parallel_start) * 1000
+        logger.debug("Parallel retrieval completed in %.1fms, %d result lists", _parallel_ms, len(result_lists))
 
         for eq in expanded_queries[:3]:
             if "vector" in available_strategies:
@@ -372,7 +342,10 @@ class DeepFusionRetriever(SingletonService):
         if not result_lists:
             return []
 
+        _fuse_start = time.monotonic()
         fused_results = self._reciprocal_rank_fusion(result_lists, top_k * 2)
+        _fuse_ms = (time.monotonic() - _fuse_start) * 1000
+        logger.debug("RRF fusion completed in %.1fms", _fuse_ms)
 
         if filter_metadata and "document_id" in filter_metadata:
             doc_id_filter = filter_metadata["document_id"]
@@ -383,19 +356,25 @@ class DeepFusionRetriever(SingletonService):
                 fused_results = [r for r in fused_results if r.get("metadata", {}).get("document_id") == doc_id_filter]
 
         if self._enable_rerank and fused_results:
+            _rerank_start = time.monotonic()
             fused_results = self._result_reranker.rerank(
                 query=query,
                 results=fused_results,
                 strategy="auto",
                 top_k=top_k,
             )
+            _rerank_ms = (time.monotonic() - _rerank_start) * 1000
+            logger.debug("Rerank completed in %.1fms", _rerank_ms)
 
         if self._enable_self_rag and fused_results:
+            _self_rag_start = time.monotonic()
             fused_results = self._self_rag_loop(
                 knowledge_base_id, query, fused_results, top_k,
                 use_knowledge_graph, use_graphrag, weights,
                 filter_metadata=filter_metadata,
             )
+            _self_rag_ms = (time.monotonic() - _self_rag_start) * 1000
+            logger.debug("Self-RAG completed in %.1fms", _self_rag_ms)
 
         if self._use_multilevel_cache and self._retrieval_cache:
             self._retrieval_cache.put(cache_key, fused_results)
@@ -414,7 +393,189 @@ class DeepFusionRetriever(SingletonService):
 
         fused_results = self._decrypt_results(fused_results, knowledge_base_id)
 
+        _total_ms = (time.monotonic() - _total_start) * 1000
+        logger.info(
+            "Retrieval completed: kb=%s, query='%s', total=%.1fms, parallel=%.1fms, fuse=%.1fms, results=%d",
+            knowledge_base_id, query[:30], _total_ms, _parallel_ms, _fuse_ms, len(fused_results),
+        )
+
         return fused_results
+
+    def _parallel_retrieve(
+        self,
+        available_strategies: Dict,
+        knowledge_base_id: str,
+        search_query: str,
+        top_k: int,
+        use_knowledge_graph: bool,
+        use_graphrag: bool,
+        weights: Dict[str, float],
+        filter_metadata: Optional[Dict[str, Any]],
+    ) -> List[Tuple[str, List[Dict[str, Any]], float]]:
+        """
+        并行执行多路检索
+
+        使用ThreadPoolExecutor并行执行向量检索、BM25检索、知识图谱检索和GraphRAG检索，
+        各路检索独立执行，互不阻塞。每路检索设置独立的超时时间，
+        超时的检索路径自动跳过，不影响其他路径的结果返回。
+
+        Args:
+            available_strategies: 可用的检索策略注册表
+            knowledge_base_id: 知识库ID
+            search_query: 检索查询文本
+            top_k: 返回结果数量
+            use_knowledge_graph: 是否启用知识图谱检索
+            use_graphrag: 是否启用GraphRAG检索
+            weights: 各路检索权重
+            filter_metadata: 元数据过滤条件
+
+        Returns:
+            (source_name, results, weight) 元组列表
+        """
+        futures = {}
+
+        if "vector" in available_strategies:
+            vector_strategy = available_strategies["vector"]
+            future = self._parallel_executor.submit(
+                self._safe_vector_retrieve,
+                vector_strategy, knowledge_base_id, search_query, top_k,
+                weights, filter_metadata,
+            )
+            futures[future] = "vector"
+
+        if "bm25" in available_strategies:
+            bm25_strategy = available_strategies["bm25"]
+            future = self._parallel_executor.submit(
+                self._safe_bm25_retrieve,
+                bm25_strategy, knowledge_base_id, search_query, top_k,
+                weights, filter_metadata,
+            )
+            futures[future] = "bm25"
+
+        if use_knowledge_graph and "kg" in available_strategies:
+            if self._degradation_manager and self._degradation_manager.is_degraded("kg"):
+                logger.info("KG retrieval skipped due to degradation")
+            else:
+                kg_strategy = available_strategies["kg"]
+                future = self._parallel_executor.submit(
+                    self._safe_kg_retrieve,
+                    kg_strategy, knowledge_base_id, search_query, top_k,
+                    weights, filter_metadata,
+                )
+                futures[future] = "kg"
+
+        if use_graphrag and self._use_graphrag and "graphrag" in available_strategies:
+            graphrag_strategy = available_strategies["graphrag"]
+            future = self._parallel_executor.submit(
+                self._safe_graphrag_retrieve,
+                graphrag_strategy, knowledge_base_id, search_query, top_k,
+                weights, filter_metadata,
+            )
+            futures[future] = "graphrag"
+
+        result_lists = []
+        per_path_timeout = self._retrieval_timeout_seconds / max(len(futures), 1)
+
+        for future in as_completed(futures, timeout=self._retrieval_timeout_seconds):
+            source_name = futures[future]
+            try:
+                result = future.result(timeout=per_path_timeout)
+                if result is not None:
+                    result_lists.append(result)
+            except Exception as e:
+                logger.warning("Parallel retrieval failed for %s: %s", source_name, str(e))
+
+        return result_lists
+
+    def _safe_vector_retrieve(
+        self,
+        vector_strategy,
+        knowledge_base_id: str,
+        search_query: str,
+        top_k: int,
+        weights: Dict[str, float],
+        filter_metadata: Optional[Dict[str, Any]],
+    ) -> Optional[Tuple[str, List[Dict[str, Any]], float]]:
+        """向量检索的安全包装，捕获异常并处理降级"""
+        try:
+            vector_results = vector_strategy.retrieve(
+                knowledge_base_id, search_query, top_k * 2,
+                filter_metadata=filter_metadata,
+            )
+            if vector_results:
+                if self._degradation_manager and self._degradation_manager.is_degraded("vector"):
+                    self._degradation_manager.try_recover("vector")
+                return ("vector", vector_results, weights.get("vector", 0.4))
+        except Exception as e:
+            logger.warning("Vector retrieval failed: %s", str(e))
+            if self._degradation_manager:
+                self._degradation_manager.check_and_degrade("vector", e)
+        return None
+
+    def _safe_bm25_retrieve(
+        self,
+        bm25_strategy,
+        knowledge_base_id: str,
+        search_query: str,
+        top_k: int,
+        weights: Dict[str, float],
+        filter_metadata: Optional[Dict[str, Any]],
+    ) -> Optional[Tuple[str, List[Dict[str, Any]], float]]:
+        """BM25检索的安全包装"""
+        try:
+            bm25_results = bm25_strategy.retrieve(
+                knowledge_base_id, search_query, top_k * 2,
+                filter_metadata=filter_metadata,
+            )
+            if bm25_results:
+                return ("bm25", bm25_results, weights.get("bm25", 0.25))
+        except Exception as e:
+            logger.warning("BM25 retrieval failed: %s", str(e))
+        return None
+
+    def _safe_kg_retrieve(
+        self,
+        kg_strategy,
+        knowledge_base_id: str,
+        search_query: str,
+        top_k: int,
+        weights: Dict[str, float],
+        filter_metadata: Optional[Dict[str, Any]],
+    ) -> Optional[Tuple[str, List[Dict[str, Any]], float]]:
+        """知识图谱检索的安全包装"""
+        try:
+            kg_results = kg_strategy.retrieve(
+                knowledge_base_id, search_query, top_k * 2,
+                filter_metadata=filter_metadata,
+            )
+            if kg_results:
+                return ("kg", kg_results, weights.get("kg", 0.15))
+        except Exception as e:
+            logger.warning("KG retrieval failed: %s", str(e))
+            if self._degradation_manager:
+                self._degradation_manager.check_and_degrade("kg", e)
+        return None
+
+    def _safe_graphrag_retrieve(
+        self,
+        graphrag_strategy,
+        knowledge_base_id: str,
+        search_query: str,
+        top_k: int,
+        weights: Dict[str, float],
+        filter_metadata: Optional[Dict[str, Any]],
+    ) -> Optional[Tuple[str, List[Dict[str, Any]], float]]:
+        """GraphRAG检索的安全包装"""
+        try:
+            graphrag_results = graphrag_strategy.retrieve(
+                knowledge_base_id, search_query, top_k,
+                filter_metadata=filter_metadata,
+            )
+            if graphrag_results:
+                return ("graphrag", graphrag_results, weights.get("graphrag", 0.2))
+        except Exception as e:
+            logger.warning("GraphRAG retrieval failed: %s", str(e))
+        return None
 
     def _encrypt_content(self, content: str, kb_id: str) -> str:
         """加密文档内容"""
@@ -570,12 +731,39 @@ class DeepFusionRetriever(SingletonService):
         )
 
         if sorted_results:
-            max_score = sorted_results[0]["score"]
-            if max_score > 0:
+            scores = [r["score"] for r in sorted_results]
+            p90_score = self._percentile(scores, 90)
+            if p90_score > 0:
                 for r in sorted_results:
-                    r["score"] = r["score"] / max_score
+                    r["score"] = min(r["score"] / p90_score, 1.0)
 
         return sorted_results[:top_k]
+
+    @staticmethod
+    def _percentile(values: List[float], pct: int) -> float:
+        """
+        计算百分位数
+
+        相比最大值归一化，百分位归一化的优势：
+        - 不受极端值影响：单个异常高分不会压低其他文档的归一化分数
+        - 更稳定的分数分布：大部分文档的分数分布在0~1之间更均匀
+        - 保留排序信息：归一化后仍保持原始排序关系
+
+        Args:
+            values: 数值列表
+            pct: 百分位（0~100）
+
+        Returns:
+            对应百分位的值
+        """
+        if not values:
+            return 0.0
+        sorted_vals = sorted(values)
+        idx = (pct / 100.0) * (len(sorted_vals) - 1)
+        lower = int(idx)
+        upper = min(lower + 1, len(sorted_vals) - 1)
+        frac = idx - lower
+        return sorted_vals[lower] * (1 - frac) + sorted_vals[upper] * frac
 
     @staticmethod
     def _get_dynamic_weights(query: str, use_graphrag: bool = True) -> Dict[str, float]:
@@ -652,13 +840,22 @@ class DeepFusionRetriever(SingletonService):
             纠正后的检索结果列表
         """
         current_results = results
+        llm_call_count = 0
 
         for round_num in range(self._max_correction_rounds):
+            if llm_call_count >= self._self_rag_max_llm_calls:
+                logger.info(
+                    "Self-RAG stopped: LLM call limit reached (%d calls), returning current results",
+                    llm_call_count,
+                )
+                return current_results
+
             relevance_score, reason = self._evaluate_relevance(query, current_results)
+            llm_call_count += 1
 
             logger.info(
-                "Self-RAG round %d: relevance_score=%.2f, threshold=%.2f, reason=%s",
-                round_num + 1, relevance_score, self._relevance_threshold, reason,
+                "Self-RAG round %d: relevance_score=%.2f, threshold=%.2f, reason=%s, llm_calls=%d",
+                round_num + 1, relevance_score, self._relevance_threshold, reason, llm_call_count,
             )
 
             if relevance_score >= self._relevance_threshold:
@@ -681,10 +878,19 @@ class DeepFusionRetriever(SingletonService):
                 filter_metadata=filter_metadata,
             )
 
-        final_score, final_reason = self._evaluate_relevance(query, current_results)
+            if llm_call_count < self._self_rag_max_llm_calls:
+                final_score, final_reason = self._evaluate_relevance(query, current_results)
+                llm_call_count += 1
+                logger.info(
+                    "Self-RAG post-correction evaluation: score=%.2f, reason=%s, llm_calls=%d",
+                    final_score, final_reason, llm_call_count,
+                )
+                if final_score >= self._relevance_threshold:
+                    return current_results
+
         logger.info(
-            "Self-RAG completed after %d rounds: final_score=%.2f, reason=%s",
-            self._max_correction_rounds, final_score, final_reason,
+            "Self-RAG completed after %d rounds, %d LLM calls: returning current results",
+            self._max_correction_rounds, llm_call_count,
         )
 
         return current_results

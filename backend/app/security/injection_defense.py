@@ -42,6 +42,58 @@ class InjectionDefensePipeline:
 
         return True, ""
 
+    def check_input(self, text: str) -> Dict[str, Any]:
+        """
+        检测输入文本安全性，返回结构化字典
+
+        与check()方法不同，此方法返回包含详细信息的字典，
+        供业务层（如QAService）使用，支持风险分级和清洗后文本返回。
+
+        Args:
+            text: 待检测文本
+
+        Returns:
+            {
+                "is_safe": bool, 是否安全
+                "risk_level": str, 风险等级 (none/medium/high)
+                "semantic_score": float, 语义注入评分
+                "rule_detected": bool, 是否触发规则检测
+                "sanitized_input": str, 清洗后的文本
+            }
+        """
+        from app.security.prompt_injection import PromptInjectionDetector
+
+        rule_detected = False
+        rule_reason = ""
+
+        detected, reason = PromptInjectionDetector.detect(text)
+        if detected:
+            rule_detected = True
+            rule_reason = reason
+
+        is_injection, score, details = self._semantic_detector.detect(text)
+
+        if rule_detected and score >= 0.7:
+            risk_level = "high"
+        elif rule_detected or is_injection:
+            risk_level = "medium"
+        else:
+            risk_level = "none"
+
+        is_safe = risk_level == "none"
+
+        sanitized_input = text
+        if rule_detected:
+            sanitized_input = PromptInjectionDetector.sanitize(text)
+
+        return {
+            "is_safe": is_safe,
+            "risk_level": risk_level,
+            "semantic_score": score,
+            "rule_detected": rule_detected,
+            "sanitized_input": sanitized_input,
+        }
+
     def is_safe(self, text: str) -> bool:
         """检查文本是否安全"""
         safe, _ = self.check(text)
