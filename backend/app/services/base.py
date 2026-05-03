@@ -45,6 +45,10 @@ class SingletonService:
     def initialize(self) -> None:
         pass
 
+    def shutdown(self) -> None:
+        """关闭服务，释放资源。子类可重写此方法执行清理逻辑"""
+        pass
+
     @classmethod
     def get_instance(cls) -> "SingletonService":
         with cls._lock:

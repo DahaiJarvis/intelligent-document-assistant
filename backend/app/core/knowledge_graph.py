@@ -200,6 +200,8 @@ class KnowledgeGraph(SingletonService):
 
             relations.extend(batch_relations)
 
+        entities = self._deduplicate_entities(entities)
+
         all_entity_list = list(entities.values())
         full_text = "\n".join(doc.get("content", "") for doc in documents)
 
@@ -207,26 +209,34 @@ class KnowledgeGraph(SingletonService):
             global_relations = self._extract_relations_enhanced(full_text, all_entity_list)
             relations.extend(global_relations)
 
-        co_occurrence_relations = self._extract_co_occurrence_relations(entities, text=full_text)
+        co_occurrence_relations = self._extract_co_occurrence_relations(
+            entities, text=full_text, existing_relations=relations
+        )
         relations.extend(co_occurrence_relations)
 
         deduped_relations = self._deduplicate_relations(relations)
+
+        valid_names = {e.get("name", "") for e in entities.values()}
+        deduped_relations = [
+            r for r in deduped_relations
+            if r.get("source", "") in valid_names and r.get("target", "") in valid_names
+        ]
 
         for relation in deduped_relations:
             src = relation["source"]
             tgt = relation["target"]
             if src not in adjacency:
-                adjacency[src] = []
-            adjacency[src].append(tgt)
+                adjacency[src] = set()
+            adjacency[src].add(tgt)
             if tgt not in adjacency:
-                adjacency[tgt] = []
-            adjacency[tgt].append(src)
+                adjacency[tgt] = set()
+            adjacency[tgt].add(src)
 
         graph = {
             "entities": entities,
             "relations": deduped_relations,
             "adjacency": adjacency,
-            "doc_contents": {doc.get("id", ""): doc.get("content", "") for doc in documents},
+            "doc_ids": {doc.get("id", "") for doc in documents if doc.get("id")},
             "doc_metadatas": {doc.get("id", ""): doc.get("metadata", {}) for doc in documents},
         }
 
@@ -342,17 +352,17 @@ class KnowledgeGraph(SingletonService):
             "entities": {},
             "relations": [],
             "adjacency": {},
-            "doc_contents": {},
+            "doc_ids": set(),
             "doc_metadatas": {},
         })
 
         existing_entities = graph.get("entities", {})
         existing_relations = graph.get("relations", [])
         adjacency = graph.get("adjacency", {})
-        doc_contents = graph.get("doc_contents", {})
+        doc_ids = graph.get("doc_ids", set())
         doc_metadatas = graph.get("doc_metadatas", {})
 
-        doc_contents[doc_id] = doc_content
+        doc_ids.add(doc_id)
         doc_metadatas[doc_id] = document.get("metadata", {})
 
         added_entity_count = 0
@@ -378,6 +388,14 @@ class KnowledgeGraph(SingletonService):
                     entity.get("confidence", 0),
                 )
 
+        existing_entities = self._deduplicate_entities(existing_entities)
+
+        valid_names = {e.get("name", "") for e in existing_entities.values()}
+        existing_relations = [
+            r for r in existing_relations
+            if r.get("source", "") in valid_names and r.get("target", "") in valid_names
+        ]
+
         added_relation_count = 0
         existing_rel_keys = {
             f"{r['source']}::{r['target']}::{r['type']}" for r in existing_relations
@@ -392,16 +410,16 @@ class KnowledgeGraph(SingletonService):
                 src = rel["source"]
                 tgt = rel["target"]
                 if src not in adjacency:
-                    adjacency[src] = []
-                adjacency[src].append(tgt)
+                    adjacency[src] = set()
+                adjacency[src].add(tgt)
                 if tgt not in adjacency:
-                    adjacency[tgt] = []
-                adjacency[tgt].append(src)
+                    adjacency[tgt] = set()
+                adjacency[tgt].add(src)
 
         graph["entities"] = existing_entities
         graph["relations"] = existing_relations
         graph["adjacency"] = adjacency
-        graph["doc_contents"] = doc_contents
+        graph["doc_ids"] = doc_ids
         graph["doc_metadatas"] = doc_metadatas
         with self._graphs_lock:
             self._graphs[knowledge_base_id] = graph
@@ -527,8 +545,11 @@ class KnowledgeGraph(SingletonService):
             )[:top_k]
 
             graph = self._graphs.get(knowledge_base_id, {})
-            doc_contents = graph.get("doc_contents", {})
             doc_metadatas = graph.get("doc_metadatas", {})
+            result_doc_ids = [doc_id for doc_id, _ in sorted_results]
+            doc_contents = self._load_doc_contents_from_vector_store(
+                knowledge_base_id, result_doc_ids
+            )
 
             return [
                 {
@@ -588,8 +609,11 @@ class KnowledgeGraph(SingletonService):
             doc_scores.items(), key=lambda x: x[1], reverse=True
         )[:top_k]
 
-        doc_contents = graph.get("doc_contents", {})
         doc_metadatas = graph.get("doc_metadatas", {})
+        result_doc_ids = [doc_id for doc_id, _ in sorted_results]
+        doc_contents = self._load_doc_contents_from_vector_store(
+            knowledge_base_id, result_doc_ids
+        )
 
         return [
             {
@@ -795,6 +819,35 @@ class KnowledgeGraph(SingletonService):
             "storage": "neo4j" if (self._neo4j_store and self._neo4j_store.is_available) else "memory_json",
         }
 
+    def invalidate_cache(self, knowledge_base_id: str) -> None:
+        """失效指定知识库的内存缓存"""
+        with self._graphs_lock:
+            if knowledge_base_id in self._graphs:
+                del self._graphs[knowledge_base_id]
+                logger.info("Invalidated KG cache for kb_%s", knowledge_base_id)
+
+    def shutdown(self) -> None:
+        """关闭知识图谱服务，释放内存缓存"""
+        with self._graphs_lock:
+            count = len(self._graphs)
+            self._graphs.clear()
+        logger.info("KnowledgeGraph shutdown, released %d cached graphs", count)
+
+    def _load_doc_contents_from_vector_store(
+        self, knowledge_base_id: str, doc_ids: List[str]
+    ) -> Dict[str, str]:
+        """从VectorStore按需加载文档原文，避免在图谱中冗余存储"""
+        if not doc_ids:
+            return {}
+        try:
+            from app.core.vector_store import VectorStore
+            vs = VectorStore.get_instance()
+            docs = vs.get_documents_by_ids(knowledge_base_id, doc_ids)
+            return {d.get("id", ""): d.get("content", "") for d in docs if d.get("content")}
+        except Exception as e:
+            logger.warning("Failed to load doc contents from vector store: %s", str(e))
+            return {}
+
     def _extract_entities_enhanced(self, text: str) -> List[Dict]:
         """
         增强版实体识别 - 优先使用LLM，降级为规则方案
@@ -874,7 +927,110 @@ class KnowledgeGraph(SingletonService):
         for pattern, entity_type in patterns:
             matches = re.findall(pattern, text)
             for match in matches:
-                entities.append({"name": match, "type": entity_type})
+                cleaned = KnowledgeGraph._clean_rule_entity_name(match)
+                if cleaned and len(cleaned) >= 2:
+                    entities.append({"name": cleaned, "type": entity_type})
+
+        return entities
+
+    @staticmethod
+    def _clean_rule_entity_name(name: str) -> str:
+        """清洗规则提取的实体名称，去除动词前缀和噪声字符"""
+        cleaned = name
+        verb_prefixes = [
+            "使用", "采用", "基于", "通过", "利用", "借助", "依靠", "运用",
+            "开发", "构建", "实现", "设计", "部署", "应用",
+            "解决", "处理", "应对", "提出", "推出", "发布",
+            "提供", "给予", "进行", "开展", "执行", "完成",
+            "认定", "认可", "指定", "批准", "审核",
+        ]
+        noise_prefixes = [
+            "或", "和", "与", "及", "的", "了", "在", "向", "从", "被", "把",
+            "让", "给", "对", "由", "为", "将", "于", "则", "其", "该",
+            "未", "无", "非", "不", "已", "应", "须", "可", "需",
+        ]
+        changed = True
+        while changed:
+            changed = False
+            for prefix in verb_prefixes:
+                if cleaned.startswith(prefix) and len(cleaned) > len(prefix):
+                    cleaned = cleaned[len(prefix):]
+                    changed = True
+                    break
+            if not changed:
+                for prefix in noise_prefixes:
+                    if cleaned.startswith(prefix) and len(cleaned) > len(prefix) + 1:
+                        cleaned = cleaned[len(prefix):]
+                        changed = True
+                        break
+        while cleaned.endswith("的") and len(cleaned) > 3:
+            cleaned = cleaned[:-1]
+        return cleaned
+
+    @staticmethod
+    def _deduplicate_entities(entities: Dict[str, Dict]) -> Dict[str, Dict]:
+        """
+        实体子串去重 - 如果实体A是实体B的子串，且A更精炼，则移除B
+
+        例如："司法鉴定机构" vs "人应提供司法鉴定机构" -> 保留"司法鉴定机构"
+              "仲裁机构" vs "保险单载明的仲裁机构" -> 保留"仲裁机构"
+        """
+        if not entities:
+            return entities
+
+        name_to_key = {}
+        for key, entity in entities.items():
+            name = entity.get("name", "")
+            if name:
+                name_to_key[name] = key
+
+        names = list(name_to_key.keys())
+        names_to_remove = set()
+
+        verb_prefixes = [
+            "使用", "采用", "基于", "通过", "利用", "借助", "依靠", "运用",
+            "开发", "构建", "实现", "设计", "部署", "应用",
+            "解决", "处理", "应对", "提出", "推出", "发布",
+            "提供", "给予", "进行", "开展", "执行", "完成",
+            "认定", "认可", "指定", "批准", "审核",
+        ]
+        noise_chars = frozenset("的了着过在向从被把让给对与和及或为将于则其该未无非不已应须可需人")
+
+        for name in names:
+            if name in names_to_remove:
+                continue
+            for other in names:
+                if name == other or other in names_to_remove:
+                    continue
+                if len(other) > len(name) and name in other:
+                    diff = other.replace(name, "", 1)
+                    if not diff:
+                        names_to_remove.add(other)
+                        continue
+                    cleaned_diff = diff
+                    changed = True
+                    while changed:
+                        changed = False
+                        for prefix in verb_prefixes:
+                            if cleaned_diff.startswith(prefix):
+                                cleaned_diff = cleaned_diff[len(prefix):]
+                                changed = True
+                                break
+                        if not changed:
+                            for c in cleaned_diff:
+                                if c in noise_chars:
+                                    cleaned_diff = cleaned_diff[1:]
+                                    changed = True
+                                    break
+                    if not cleaned_diff:
+                        names_to_remove.add(other)
+
+        for name in names_to_remove:
+            key = name_to_key[name]
+            entities.pop(key, None)
+
+        if names_to_remove:
+            logger.debug("Deduplicated entities: removed %d fragment entities", len(names_to_remove))
 
         return entities
 
@@ -997,13 +1153,20 @@ class KnowledgeGraph(SingletonService):
 
     @staticmethod
     def _extract_co_occurrence_relations(
-        entities: Dict[str, Dict], text: str = "", max_distance: int = 150
+        entities: Dict[str, Dict], text: str = "", max_distance: int = 150,
+        existing_relations: Optional[List[Dict]] = None,
     ) -> List[Dict]:
         """
-        基于文本共现距离提取关系
+        基于文本共现距离提取关系 - 滑动窗口优化
 
-        当两个实体在文本中距离小于 max_distance 时，建立共现关系。
-        如果没有文本，则降级为基于共享文档ID（限制每文档最多关联数）。
+        有文本时：基于文本位置滑动窗口，只配对窗口内实体，O(n*w)
+        无文本时：基于文档共现，限制每文档最大配对数
+
+        Args:
+            entities: 实体字典
+            text: 原始文本
+            max_distance: 最大共现距离（字符数）
+            existing_relations: 已有的语义关系列表，用于去重
         """
         from collections import defaultdict
 
@@ -1019,6 +1182,13 @@ class KnowledgeGraph(SingletonService):
         ]
         if len(valid_entities) < 2:
             return relations
+
+        existing_pairs = set()
+        if existing_relations:
+            for rel in existing_relations:
+                pair = tuple(sorted([rel.get("source", ""), rel.get("target", "")]))
+                if pair[0] and pair[1]:
+                    existing_pairs.add(pair)
 
         if text:
             name_positions = {}
@@ -1036,25 +1206,37 @@ class KnowledgeGraph(SingletonService):
                     name_positions[name] = positions
 
             seen_pairs = set()
-            names = list(name_positions.keys())
-            for i, name_a in enumerate(names):
-                for name_b in names[i + 1:]:
-                    min_dist = float("inf")
-                    for pa in name_positions[name_a]:
-                        for pb in name_positions[name_b]:
-                            d = abs(pa - pb)
-                            if d < min_dist:
-                                min_dist = d
-                    if min_dist <= max_distance:
-                        pair_key = tuple(sorted([name_a, name_b]))
+            sorted_events = []
+            for name, positions in name_positions.items():
+                for pos in positions:
+                    sorted_events.append((pos, name))
+            sorted_events.sort(key=lambda x: x[0])
+
+            window_names = []
+            left = 0
+            for right in range(len(sorted_events)):
+                window_names.append(sorted_events[right][1])
+                while sorted_events[right][0] - sorted_events[left][0] > max_distance:
+                    window_names.pop(0)
+                    left += 1
+                current_name = sorted_events[right][1]
+                for other_name in window_names:
+                    if other_name != current_name:
+                        pair_key = tuple(sorted([current_name, other_name]))
                         if pair_key not in seen_pairs:
                             seen_pairs.add(pair_key)
+                            dist = sorted_events[right][0] - sorted_events[left][0]
+                            confidence = round(max(0.3, 1.0 - dist / max_distance), 2)
+                            if pair_key in existing_pairs:
+                                continue
+                            if confidence < 0.5:
+                                continue
                             relations.append({
-                                "source": name_a,
-                                "target": name_b,
+                                "source": pair_key[0],
+                                "target": pair_key[1],
                                 "type": "co_occurs",
                                 "description": "文本共现",
-                                "confidence": round(max(0.3, 1.0 - min_dist / max_distance), 2),
+                                "confidence": confidence,
                             })
         else:
             doc_entity_map = defaultdict(list)
@@ -1064,22 +1246,29 @@ class KnowledgeGraph(SingletonService):
                     doc_entity_map[doc_id].append(name)
 
             seen_pairs = set()
+            max_pairs_per_doc = 20
             for doc_id, names in doc_entity_map.items():
                 unique_names = list(dict.fromkeys(names))
                 if len(unique_names) > 10:
-                    continue
+                    unique_names = unique_names[:10]
+                pair_count = 0
                 for i in range(len(unique_names)):
+                    if pair_count >= max_pairs_per_doc:
+                        break
                     for j in range(i + 1, len(unique_names)):
+                        if pair_count >= max_pairs_per_doc:
+                            break
                         pair_key = tuple(sorted([unique_names[i], unique_names[j]]))
-                        if pair_key not in seen_pairs:
+                        if pair_key not in seen_pairs and pair_key not in existing_pairs:
                             seen_pairs.add(pair_key)
                             relations.append({
                                 "source": unique_names[i],
                                 "target": unique_names[j],
                                 "type": "co_occurs",
                                 "description": "共现于同一文档",
-                                "confidence": 0.5,
+                                "confidence": 0.4,
                             })
+                            pair_count += 1
 
         return relations
 
@@ -1087,7 +1276,6 @@ class KnowledgeGraph(SingletonService):
         self, knowledge_base_id: str, graph: Dict
     ) -> None:
         """当关系为空时，从文档内容中重新提取关系"""
-        doc_contents = graph.get("doc_contents", {})
         entities_data = graph.get("entities", {})
         entity_list = list(entities_data.values())
 
@@ -1095,21 +1283,15 @@ class KnowledgeGraph(SingletonService):
             return
 
         text_parts = []
-        if doc_contents:
+        all_doc_ids = set()
+        for entity in entity_list:
+            for did in entity.get("doc_ids", []):
+                all_doc_ids.add(did)
+        if all_doc_ids:
+            doc_contents = self._load_doc_contents_from_vector_store(
+                knowledge_base_id, list(all_doc_ids)
+            )
             text_parts = list(doc_contents.values())
-        else:
-            try:
-                from app.core.vector_store import VectorStore
-                vs = VectorStore.get_instance()
-                all_doc_ids = set()
-                for entity in entity_list:
-                    for did in entity.get("doc_ids", []):
-                        all_doc_ids.add(did)
-                if all_doc_ids:
-                    docs = vs.get_documents_by_ids(knowledge_base_id, list(all_doc_ids))
-                    text_parts = [d.get("content", "") for d in docs if d.get("content")]
-            except Exception as e:
-                logger.warning("Failed to load doc contents from vector store: %s", str(e))
 
         if not text_parts:
             co_occurrence_relations = self._extract_co_occurrence_relations(entities_data)
@@ -1122,13 +1304,11 @@ class KnowledgeGraph(SingletonService):
                         src = relation["source"]
                         tgt = relation["target"]
                         if src not in adjacency:
-                            adjacency[src] = []
-                        if tgt not in adjacency[src]:
-                            adjacency[src].append(tgt)
+                            adjacency[src] = set()
+                        adjacency[src].add(tgt)
                         if tgt not in adjacency:
-                            adjacency[tgt] = []
-                        if src not in adjacency[tgt]:
-                            adjacency[tgt].append(src)
+                            adjacency[tgt] = set()
+                        adjacency[tgt].add(src)
                     graph["adjacency"] = adjacency
                     self._persist_graph(knowledge_base_id, graph)
                     logger.info(
@@ -1144,7 +1324,9 @@ class KnowledgeGraph(SingletonService):
         if pattern_relations:
             new_relations.extend(pattern_relations)
 
-        co_occurrence_relations = self._extract_co_occurrence_relations(entities_data, text=full_text)
+        co_occurrence_relations = self._extract_co_occurrence_relations(
+            entities_data, text=full_text, existing_relations=new_relations
+        )
         if co_occurrence_relations:
             new_relations.extend(co_occurrence_relations)
 
@@ -1179,13 +1361,11 @@ class KnowledgeGraph(SingletonService):
                 src = relation["source"]
                 tgt = relation["target"]
                 if src not in adjacency:
-                    adjacency[src] = []
-                if tgt not in adjacency[src]:
-                    adjacency[src].append(tgt)
+                    adjacency[src] = set()
+                adjacency[src].add(tgt)
                 if tgt not in adjacency:
-                    adjacency[tgt] = []
-                if src not in adjacency[tgt]:
-                    adjacency[tgt].append(src)
+                    adjacency[tgt] = set()
+                adjacency[tgt].add(src)
             graph["adjacency"] = adjacency
             self._persist_graph(knowledge_base_id, graph)
             logger.info(
@@ -1206,18 +1386,26 @@ class KnowledgeGraph(SingletonService):
         return deduped
 
     def _persist_graph(self, knowledge_base_id: str, graph: Dict) -> None:
+        """原子写入图谱JSON文件，防止写入中途崩溃导致数据损坏"""
         file_path = os.path.join(self._persist_dir, f"kg_{knowledge_base_id}.json")
+        tmp_path = file_path + ".tmp"
         try:
             serializable_graph = {
                 "entities": graph["entities"],
                 "relations": graph["relations"],
-                "doc_contents": graph.get("doc_contents", {}),
+                "doc_ids": list(graph.get("doc_ids", set())),
                 "doc_metadatas": graph.get("doc_metadatas", {}),
             }
-            with open(file_path, "w", encoding="utf-8") as f:
-                json.dump(serializable_graph, f, ensure_ascii=False, indent=2)
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(serializable_graph, f, ensure_ascii=False)
+            os.replace(tmp_path, file_path)
         except Exception as e:
             logger.error("Failed to persist graph: %s", str(e))
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
 
     def _ensure_graph_loaded(self, knowledge_base_id: str) -> None:
         """确保图谱已从磁盘加载到内存"""
@@ -1238,7 +1426,7 @@ class KnowledgeGraph(SingletonService):
                     "entities": data.get("entities", {}),
                     "relations": data.get("relations", []),
                     "adjacency": {},
-                    "doc_contents": data.get("doc_contents", {}),
+                    "doc_ids": set(data.get("doc_ids", [])),
                     "doc_metadatas": data.get("doc_metadatas", {}),
                 }
 
@@ -1248,13 +1436,11 @@ class KnowledgeGraph(SingletonService):
                     if src and tgt:
                         adj = self._graphs[knowledge_base_id]["adjacency"]
                         if src not in adj:
-                            adj[src] = []
-                        if tgt not in adj[src]:
-                            adj[src].append(tgt)
+                            adj[src] = set()
+                        adj[src].add(tgt)
                         if tgt not in adj:
-                            adj[tgt] = []
-                        if src not in adj[tgt]:
-                            adj[tgt].append(src)
+                            adj[tgt] = set()
+                        adj[tgt].add(src)
 
                 self._evict_if_needed()
                 logger.info("Loaded knowledge graph for kb_%s from disk", knowledge_base_id)
@@ -1299,8 +1485,8 @@ class KnowledgeGraph(SingletonService):
             documents: 文档/分块列表
         """
         graph = self._graphs.get(knowledge_base_id, {})
-        if "doc_contents" not in graph:
-            graph["doc_contents"] = {}
+        if "doc_ids" not in graph:
+            graph["doc_ids"] = set()
         if "doc_metadatas" not in graph:
             graph["doc_metadatas"] = {}
 
@@ -1310,7 +1496,7 @@ class KnowledgeGraph(SingletonService):
             if not doc_content:
                 continue
 
-            graph["doc_contents"][doc_id] = doc_content
+            graph["doc_ids"].add(doc_id)
             graph["doc_metadatas"][doc_id] = doc.get("metadata", {})
 
             self.build_graph_incremental(knowledge_base_id, {
@@ -1367,18 +1553,18 @@ class KnowledgeGraph(SingletonService):
             src = relation["source"]
             tgt = relation["target"]
             if src not in adjacency:
-                adjacency[src] = []
-            adjacency[src].append(tgt)
+                adjacency[src] = set()
+            adjacency[src].add(tgt)
             if tgt not in adjacency:
-                adjacency[tgt] = []
-            adjacency[tgt].append(src)
+                adjacency[tgt] = set()
+            adjacency[tgt].add(src)
         graph["adjacency"] = adjacency
 
-        doc_contents = graph.get("doc_contents", {})
+        doc_ids = graph.get("doc_ids", set())
         doc_metadatas = graph.get("doc_metadatas", {})
-        keys_to_clean = [k for k in doc_contents if k == document_id or doc_metadatas.get(k, {}).get("document_id") == document_id]
+        keys_to_clean = [k for k in list(doc_metadatas.keys()) if k == document_id or doc_metadatas.get(k, {}).get("document_id") == document_id]
         for k in keys_to_clean:
-            doc_contents.pop(k, None)
+            doc_ids.discard(k)
             doc_metadatas.pop(k, None)
 
         self._persist_graph(knowledge_base_id, graph)

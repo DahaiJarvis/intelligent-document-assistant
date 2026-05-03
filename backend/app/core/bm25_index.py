@@ -1,6 +1,9 @@
+import json
 import math
+import os
 import re
-from collections import Counter, defaultdict
+import threading
+from collections import Counter, OrderedDict, defaultdict
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.services.base import SingletonService
@@ -23,11 +26,15 @@ class BM25Index(SingletonService):
     优势：精确匹配关键词，对专有名词、ID等效果优于向量检索
     """
 
+    _MAX_CACHED_INDEXES = 30
+
     def initialize(self):
-        self._indexes: Dict[str, Dict] = {}
+        self._indexes: OrderedDict[str, Dict] = OrderedDict()
+        self._indexes_lock = threading.RLock()
         self._k1 = 1.5
         self._b = 0.75
         self._jieba_available = False
+        self._persist_dir = "data/bm25_index"
         self._init_jieba()
         logger.info("BM25Index initialized (jieba=%s)", self._jieba_available)
 
@@ -84,10 +91,14 @@ class BM25Index(SingletonService):
             "doc_lengths": doc_lengths,
             "doc_contents": doc_contents,
             "doc_metadatas": doc_metadatas,
+            "df": dict(df),
             "idf": idf,
             "avgdl": avgdl,
             "N": N,
         }
+        self._indexes.move_to_end(knowledge_base_id)
+        self._evict_if_needed()
+        self._persist_index(knowledge_base_id)
 
         logger.info(
             "Built BM25 index for kb_%s: %d docs, %d terms",
@@ -113,10 +124,15 @@ class BM25Index(SingletonService):
         Returns:
             检索结果列表，包含id、content、metadata、score、source
         """
-        index = self._indexes.get(knowledge_base_id)
-        if index is None:
-            logger.warning("BM25 index not found for kb_%s", knowledge_base_id)
-            return []
+        with self._indexes_lock:
+            index = self._indexes.get(knowledge_base_id)
+            if index is None:
+                if self._load_index(knowledge_base_id):
+                    index = self._indexes.get(knowledge_base_id)
+                if index is None:
+                    logger.warning("BM25 index not found for kb_%s", knowledge_base_id)
+                    return []
+            self._indexes.move_to_end(knowledge_base_id)
 
         query_tokens = self._tokenize(query)
         if not query_tokens:
@@ -177,8 +193,8 @@ class BM25Index(SingletonService):
     def add_documents(self, knowledge_base_id: str, documents: List[Dict[str, Any]]) -> None:
         """增量添加文档到BM25索引
 
-        优化策略：增量更新df和IDF，避免遍历整个corpus重建。
-        只对新文档计算词频，与已有df合并后重新计算IDF。
+        优化策略：增量更新df和IDF，只计算新文档的词频增量合并到已有df，
+        避免遍历整个corpus重建。
         """
         index = self._indexes.get(knowledge_base_id)
         if index is None:
@@ -189,18 +205,28 @@ class BM25Index(SingletonService):
         doc_lengths = index["doc_lengths"]
         doc_contents = index.get("doc_contents", {})
         doc_metadatas = index.get("doc_metadatas", {})
+        df = defaultdict(int, index.get("df", {}))
 
+        added_length = 0
         for doc in documents:
             doc_id = doc["id"]
+            if doc_id in corpus:
+                old_tokens = corpus[doc_id]
+                old_seen = set(old_tokens)
+                for term in old_seen:
+                    df[term] -= 1
+                    if df[term] <= 0:
+                        del df[term]
+                added_length -= doc_lengths[doc_id]
+
             tokens = self._tokenize(doc.get("content", ""))
             corpus[doc_id] = tokens
             doc_lengths[doc_id] = len(tokens)
             doc_contents[doc_id] = doc.get("content", "")
             doc_metadatas[doc_id] = doc.get("metadata", {})
+            added_length += len(tokens)
 
-        df = defaultdict(int)
-        for doc_tokens in corpus.values():
-            seen_terms = set(doc_tokens)
+            seen_terms = set(tokens)
             for term in seen_terms:
                 df[term] += 1
 
@@ -210,8 +236,10 @@ class BM25Index(SingletonService):
 
         idf = {}
         for term, freq in df.items():
-            idf[term] = math.log((N - freq + 0.5) / (freq + 0.5) + 1)
+            if freq > 0:
+                idf[term] = math.log((N - freq + 0.5) / (freq + 0.5) + 1)
 
+        index["df"] = dict(df)
         index["idf"] = idf
         index["avgdl"] = avgdl
         index["N"] = N
@@ -223,8 +251,16 @@ class BM25Index(SingletonService):
         index = self._indexes.get(knowledge_base_id)
         if index is None:
             return
+
+        df = defaultdict(int, index.get("df", {}))
         for doc_id in document_ids:
-            index["corpus"].pop(doc_id, None)
+            old_tokens = index["corpus"].pop(doc_id, None)
+            if old_tokens is not None:
+                old_seen = set(old_tokens)
+                for term in old_seen:
+                    df[term] -= 1
+                    if df[term] <= 0:
+                        del df[term]
             index["doc_lengths"].pop(doc_id, None)
             index.get("doc_contents", {}).pop(doc_id, None)
             index.get("doc_metadatas", {}).pop(doc_id, None)
@@ -233,26 +269,85 @@ class BM25Index(SingletonService):
             self.delete_index(knowledge_base_id)
             return
 
-        df = defaultdict(int)
-        for doc_tokens in index["corpus"].values():
-            seen_terms = set(doc_tokens)
-            for term in seen_terms:
-                df[term] += 1
-
         N = len(index["corpus"])
         total_length = sum(index["doc_lengths"].values())
         avgdl = total_length / N if N > 0 else 1
 
         idf = {}
         for term, freq in df.items():
-            idf[term] = math.log((N - freq + 0.5) / (freq + 0.5) + 1)
+            if freq > 0:
+                idf[term] = math.log((N - freq + 0.5) / (freq + 0.5) + 1)
 
+        index["df"] = dict(df)
         index["idf"] = idf
         index["avgdl"] = avgdl
         index["N"] = N
 
     def delete_index(self, knowledge_base_id: str) -> None:
-        self._indexes.pop(knowledge_base_id, None)
+        with self._indexes_lock:
+            self._indexes.pop(knowledge_base_id, None)
+
+    def shutdown(self) -> None:
+        """关闭BM25索引服务，释放内存缓存"""
+        with self._indexes_lock:
+            count = len(self._indexes)
+            self._indexes.clear()
+        logger.info("BM25Index shutdown, released %d cached indexes", count)
+
+    def _evict_if_needed(self) -> None:
+        """当缓存索引数量超过上限时，淘汰最久未访问的索引"""
+        while len(self._indexes) > self._MAX_CACHED_INDEXES:
+            evicted_key, _ = self._indexes.popitem(last=False)
+            logger.info("Evicted BM25 index for kb_%s (LRU)", evicted_key)
+
+    def _persist_index(self, knowledge_base_id: str) -> None:
+        """持久化BM25索引到磁盘"""
+        index = self._indexes.get(knowledge_base_id)
+        if index is None:
+            return
+        try:
+            os.makedirs(self._persist_dir, exist_ok=True)
+            file_path = os.path.join(self._persist_dir, f"bm25_{knowledge_base_id}.json")
+            tmp_path = file_path + ".tmp"
+            serializable = {
+                "corpus": {doc_id: tokens for doc_id, tokens in index["corpus"].items()},
+                "doc_lengths": index["doc_lengths"],
+                "doc_contents": index.get("doc_contents", {}),
+                "doc_metadatas": index.get("doc_metadatas", {}),
+                "df": index.get("df", {}),
+                "idf": index["idf"],
+                "avgdl": index["avgdl"],
+                "N": index["N"],
+            }
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(serializable, f, ensure_ascii=False)
+            os.replace(tmp_path, file_path)
+        except Exception as e:
+            logger.error("Failed to persist BM25 index for kb_%s: %s", knowledge_base_id, str(e))
+
+    def _load_index(self, knowledge_base_id: str) -> bool:
+        """从磁盘加载BM25索引"""
+        file_path = os.path.join(self._persist_dir, f"bm25_{knowledge_base_id}.json")
+        if not os.path.exists(file_path):
+            return False
+        try:
+            with open(file_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            self._indexes[knowledge_base_id] = {
+                "corpus": data.get("corpus", {}),
+                "doc_lengths": data.get("doc_lengths", {}),
+                "doc_contents": data.get("doc_contents", {}),
+                "doc_metadatas": data.get("doc_metadatas", {}),
+                "df": data.get("df", {}),
+                "idf": data.get("idf", {}),
+                "avgdl": data.get("avgdl", 1),
+                "N": data.get("N", 0),
+            }
+            logger.info("Loaded BM25 index for kb_%s from disk", knowledge_base_id)
+            return True
+        except Exception as e:
+            logger.error("Failed to load BM25 index for kb_%s: %s", knowledge_base_id, str(e))
+            return False
 
     @staticmethod
     def _tokenize(text: str) -> List[str]:

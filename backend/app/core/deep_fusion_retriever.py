@@ -196,6 +196,13 @@ class DeepFusionRetriever(SingletonService):
     def configure(self, rrf_k: int = 60) -> None:
         self._rrf_k = rrf_k
 
+    def invalidate_cache(self, knowledge_base_id: str) -> None:
+        """失效指定知识库的检索缓存"""
+        if self._use_multilevel_cache and self._retrieval_cache:
+            self._retrieval_cache.invalidate_knowledge_base(knowledge_base_id)
+        self._cache.invalidate_prefix(knowledge_base_id)
+        logger.info("Invalidated retriever cache for kb_%s", knowledge_base_id)
+
     def retrieve(
         self,
         knowledge_base_id: str,
@@ -262,10 +269,10 @@ class DeepFusionRetriever(SingletonService):
             cached = self._retrieval_cache.get(cache_key)
             if cached is not None:
                 return cached
-        else:
-            cached = self._cache.get(cache_key)
-            if cached is not None:
-                return cached
+
+        cached = self._cache.get(cache_key)
+        if cached is not None:
+            return cached
 
         if weights is None:
             if self._use_adaptive_weights and self._adaptive_learner:
@@ -392,8 +399,8 @@ class DeepFusionRetriever(SingletonService):
 
         if self._use_multilevel_cache and self._retrieval_cache:
             self._retrieval_cache.put(cache_key, fused_results)
-        else:
-            self._cache.put(cache_key, fused_results)
+
+        self._cache.put(cache_key, fused_results)
 
         if self._use_adaptive_weights and self._adaptive_learner:
             source_list = [r.get("source", "unknown") for r in fused_results[:top_k]]

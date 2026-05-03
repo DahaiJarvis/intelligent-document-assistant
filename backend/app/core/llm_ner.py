@@ -403,6 +403,13 @@ class RuleBasedNER:
         "解决", "处理", "应对", "提出", "推出", "发布",
     ]
 
+    NOISE_PREFIXES = [
+        "或", "和", "与", "及", "的", "了", "着", "过", "在", "向", "从", "被", "把",
+        "让", "给", "对", "由", "为", "将", "于", "则", "其", "该",
+        "未", "无", "非", "不", "已", "应", "须", "可", "需",
+        "团", "个", "种", "项", "类",
+    ]
+
     def extract_entities(self, text: str) -> List[Dict[str, Any]]:
         """
         基于正则模式提取实体
@@ -436,13 +443,14 @@ class RuleBasedNER:
 
     def _clean_entity_name(self, name: str) -> str:
         """
-        清洗实体名称，去除动词前缀和残留字符
+        清洗实体名称，去除动词前缀和噪声字符
 
         例如："使用深度学习技术" -> "深度学习技术"
               "基于云计算平台" -> "云计算平台"
-              "团采用分布式算法" -> "分布式算法"
+              "或保险人认可的机构" -> "保险人认可的机构"
+              "人应提供司法鉴定机构" -> "司法鉴定机构"
 
-        采用多次迭代策略，依次尝试去除动词前缀，直到无法继续去除为止。
+        采用多次迭代策略，依次尝试去除前缀，直到无法继续去除为止。
 
         Args:
             name: 原始匹配的实体名称
@@ -460,10 +468,14 @@ class RuleBasedNER:
                     changed = True
                     break
 
-            if not changed and len(cleaned) > 3:
-                first_char = cleaned[0]
-                if first_char in "的了着过在向从被把让给对与和团个种项类":
-                    cleaned = cleaned[1:]
-                    changed = True
+            if not changed:
+                for prefix in self.NOISE_PREFIXES:
+                    if cleaned.startswith(prefix) and len(cleaned) > len(prefix) + 1:
+                        cleaned = cleaned[len(prefix):]
+                        changed = True
+                        break
+
+        while cleaned.endswith("的") and len(cleaned) > 3:
+            cleaned = cleaned[:-1]
 
         return cleaned

@@ -26,7 +26,7 @@ import json
 import os
 import threading
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.utils.logger import logger
@@ -268,7 +268,7 @@ class RetrievalCache:
         self._l1 = LocalCache(capacity=l1_capacity, ttl=l1_ttl)
         self._l2 = RedisCache(ttl=l2_ttl)
         self._l2_initialized = False
-        self._query_counts: Dict[str, int] = {}
+        self._query_counts: Counter = Counter()
         self._query_counts_lock = threading.RLock()
 
     def initialize_redis(
@@ -463,14 +463,9 @@ class RetrievalCache:
     def _record_query(self, cache_key: str) -> None:
         """记录查询频率（用于热点查询统计）"""
         with self._query_counts_lock:
-            self._query_counts[cache_key] = self._query_counts.get(cache_key, 0) + 1
+            self._query_counts[cache_key] += 1
             if len(self._query_counts) > 1000:
-                sorted_keys = sorted(
-                    self._query_counts,
-                    key=self._query_counts.get,
-                    reverse=True,
-                )
-                self._query_counts = {k: self._query_counts[k] for k in sorted_keys[:500]}
+                self._query_counts = Counter(dict(self._query_counts.most_common(500)))
 
     def stats(self) -> Dict[str, Any]:
         """获取缓存统计信息"""

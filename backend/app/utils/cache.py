@@ -46,6 +46,14 @@ class LRUCache:
         with self._lock:
             self._cache.pop(key, None)
 
+    def invalidate_prefix(self, prefix: str) -> int:
+        """使指定前缀的所有缓存条目失效，返回失效数量"""
+        with self._lock:
+            keys_to_remove = [k for k in self._cache if k.startswith(prefix)]
+            for k in keys_to_remove:
+                del self._cache[k]
+            return len(keys_to_remove)
+
     def clear(self) -> None:
         """清空所有缓存条目"""
         with self._lock:

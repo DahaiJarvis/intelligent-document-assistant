@@ -311,6 +311,17 @@ class EmbeddingManager(SingletonService):
             "local_model_available": self._local_model is not None,
         }
 
+    def clear_cache(self) -> None:
+        """清空向量缓存"""
+        self._cache.clear()
+        logger.info("Embedding cache cleared")
+
+    def shutdown(self) -> None:
+        """关闭Embedding管理器，释放缓存和模型资源"""
+        self._cache.clear()
+        self._local_model = None
+        logger.info("EmbeddingManager shutdown, cache and model released")
+
     def embed_batch(self, texts: List[str], max_batch_size: int = 25) -> List[List[float]]:
         """
         批量Embedding接口 - 遵守最大批次大小

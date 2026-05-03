@@ -386,4 +386,77 @@ def register_event_handlers() -> None:
     bus.subscribe(EventType.INDEX_BUILT, DocumentEventHandlers.on_index_built)
     bus.subscribe(EventType.DOCUMENT_FAILED, DocumentEventHandlers.on_document_failed)
 
+    bus.subscribe(EventType.GRAPH_BUILT, CacheInvalidationHandler.on_kb_updated)
+    bus.subscribe(EventType.KNOWLEDGE_BASE_UPDATED, CacheInvalidationHandler.on_kb_updated)
+
     logger.info("Document event handlers registered")
+
+
+class CacheInvalidationHandler:
+    """缓存失效处理器 - 知识库更新时统一失效各组件缓存"""
+
+    @staticmethod
+    def on_kb_updated(event: Event) -> None:
+        """知识库更新时失效所有相关缓存"""
+        payload = event.payload
+        knowledge_base_id = payload.get("knowledge_base_id")
+        if not knowledge_base_id:
+            return
+
+        CacheInvalidationHandler._invalidate_retrieval_cache(knowledge_base_id)
+        CacheInvalidationHandler._invalidate_kg_cache(knowledge_base_id)
+        CacheInvalidationHandler._invalidate_bm25_cache(knowledge_base_id)
+        CacheInvalidationHandler._invalidate_graphrag_cache(knowledge_base_id)
+        CacheInvalidationHandler._invalidate_embedding_cache(knowledge_base_id)
+
+        logger.info("Cache invalidated for kb_%s on event %s", knowledge_base_id, event.event_type)
+
+    @staticmethod
+    def _invalidate_retrieval_cache(knowledge_base_id: str) -> None:
+        """失效检索缓存"""
+        try:
+            from app.core.deep_fusion_retriever import DeepFusionRetriever
+            retriever = DeepFusionRetriever.get_instance()
+            retriever.invalidate_cache(knowledge_base_id)
+        except Exception as e:
+            logger.debug("Retrieval cache invalidation skipped: %s", str(e))
+
+    @staticmethod
+    def _invalidate_kg_cache(knowledge_base_id: str) -> None:
+        """失效知识图谱内存缓存"""
+        try:
+            from app.core.knowledge_graph import KnowledgeGraph
+            kg = KnowledgeGraph.get_instance()
+            kg.invalidate_cache(knowledge_base_id)
+        except Exception as e:
+            logger.debug("KG cache invalidation skipped: %s", str(e))
+
+    @staticmethod
+    def _invalidate_bm25_cache(knowledge_base_id: str) -> None:
+        """失效BM25索引缓存"""
+        try:
+            from app.core.bm25_index import BM25Index
+            bm25 = BM25Index.get_instance()
+            bm25.delete_index(knowledge_base_id)
+        except Exception as e:
+            logger.debug("BM25 cache invalidation skipped: %s", str(e))
+
+    @staticmethod
+    def _invalidate_graphrag_cache(knowledge_base_id: str) -> None:
+        """失效GraphRAG社区缓存"""
+        try:
+            from app.core.graphrag_engine import GraphRAGEngine
+            engine = GraphRAGEngine.get_instance()
+            engine.invalidate_cache(knowledge_base_id)
+        except Exception as e:
+            logger.debug("GraphRAG cache invalidation skipped: %s", str(e))
+
+    @staticmethod
+    def _invalidate_embedding_cache(knowledge_base_id: str) -> None:
+        """清除Embedding缓存（知识库更新后向量可能变化）"""
+        try:
+            from app.core.embedding_manager import EmbeddingManager
+            em = EmbeddingManager.get_instance()
+            em.clear_cache()
+        except Exception as e:
+            logger.debug("Embedding cache invalidation skipped: %s", str(e))

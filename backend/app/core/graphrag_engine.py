@@ -20,7 +20,8 @@ GraphRAG社区检测引擎
 import json
 import os
 import random
-from collections import defaultdict
+import threading
+from collections import OrderedDict, defaultdict
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from app.services.base import SingletonService
@@ -393,11 +394,14 @@ class GraphRAGEngine(SingletonService):
     - 社区检索：基于摘要语义匹配，延迟<200ms
     """
 
+    _MAX_CACHED_COMMUNITIES = 30
+
     def initialize(self):
         self._detector = LouvainCommunityDetector()
         self._summarizer = CommunitySummarizer()
-        self._communities: Dict[str, Dict[int, Dict]] = {}
+        self._communities: OrderedDict[str, Dict[int, Dict]] = OrderedDict()
         self._community_summaries: Dict[str, Dict[int, Dict]] = {}
+        self._cache_lock = threading.RLock()
         self._persist_dir = "data/graphrag"
         os.makedirs(self._persist_dir, exist_ok=True)
         logger.info("GraphRAGEngine initialized")
@@ -455,6 +459,8 @@ class GraphRAGEngine(SingletonService):
                 communities[src_cid]["relations"].append(edge)
 
         self._communities[knowledge_base_id] = dict(communities)
+        self._communities.move_to_end(knowledge_base_id)
+        self._evict_if_needed()
 
         stats = {
             "status": "detected",
@@ -492,7 +498,8 @@ class GraphRAGEngine(SingletonService):
             摘要生成统计
         """
         if knowledge_base_id not in self._communities:
-            self.detect_communities(knowledge_base_id)
+            if not self._load_communities(knowledge_base_id):
+                self.detect_communities(knowledge_base_id)
 
         communities = self._communities.get(knowledge_base_id, {})
         if not communities:
@@ -547,7 +554,8 @@ class GraphRAGEngine(SingletonService):
             社区检索结果列表，每个包含community_id、score、doc_ids
         """
         if knowledge_base_id not in self._community_summaries:
-            self.generate_summaries(knowledge_base_id)
+            if not self._load_summaries(knowledge_base_id):
+                self.generate_summaries(knowledge_base_id)
 
         summaries = self._community_summaries.get(knowledge_base_id, {})
         communities = self._communities.get(knowledge_base_id, {})
@@ -760,7 +768,7 @@ class GraphRAGEngine(SingletonService):
             for cid, cdata in self._communities.get(knowledge_base_id, {}).items():
                 data[str(cid)] = cdata
             with open(path, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+                json.dump(data, f, ensure_ascii=False)
         except Exception as e:
             logger.error("Failed to persist communities: %s", str(e))
 
@@ -772,7 +780,7 @@ class GraphRAGEngine(SingletonService):
             for cid, summary in self._community_summaries.get(knowledge_base_id, {}).items():
                 data[str(cid)] = summary
             with open(path, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+                json.dump(data, f, ensure_ascii=False)
         except Exception as e:
             logger.error("Failed to persist summaries: %s", str(e))
 
@@ -803,3 +811,25 @@ class GraphRAGEngine(SingletonService):
         except Exception as e:
             logger.error("Failed to load summaries: %s", str(e))
             return False
+
+    def _evict_if_needed(self) -> None:
+        """当缓存社区数据数量超过上限时，淘汰最久未访问的社区"""
+        while len(self._communities) > self._MAX_CACHED_COMMUNITIES:
+            evicted_key, _ = self._communities.popitem(last=False)
+            self._community_summaries.pop(evicted_key, None)
+            logger.info("Evicted GraphRAG communities for kb_%s (LRU)", evicted_key)
+
+    def invalidate_cache(self, knowledge_base_id: str) -> None:
+        """失效指定知识库的社区缓存"""
+        with self._cache_lock:
+            self._communities.pop(knowledge_base_id, None)
+            self._community_summaries.pop(knowledge_base_id, None)
+            logger.info("Invalidated GraphRAG cache for kb_%s", knowledge_base_id)
+
+    def shutdown(self) -> None:
+        """关闭GraphRAG引擎，释放内存缓存"""
+        with self._cache_lock:
+            count = len(self._communities)
+            self._communities.clear()
+            self._community_summaries.clear()
+        logger.info("GraphRAGEngine shutdown, released %d cached communities", count)

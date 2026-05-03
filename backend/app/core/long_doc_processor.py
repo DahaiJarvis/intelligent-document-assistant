@@ -776,7 +776,7 @@ class LongDocumentProcessor(SingletonService):
                 ],
             }
             with open(summary_path, "w", encoding="utf-8") as f:
-                json.dump(summary_data, f, ensure_ascii=False, indent=2)
+                json.dump(summary_data, f, ensure_ascii=False)
         except Exception as e:
             logger.error("Failed to persist document summary: %s", str(e))
 
@@ -786,7 +786,7 @@ class LongDocumentProcessor(SingletonService):
         )
         try:
             with open(index_path, "w", encoding="utf-8") as f:
-                json.dump(result["global_index"], f, ensure_ascii=False, indent=2)
+                json.dump(result["global_index"], f, ensure_ascii=False)
         except Exception as e:
             logger.error("Failed to persist global index: %s", str(e))
 

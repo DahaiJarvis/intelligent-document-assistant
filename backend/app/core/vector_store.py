@@ -1,6 +1,7 @@
 import json
 import os
 import threading
+from collections import OrderedDict
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.services.base import SingletonService
@@ -31,10 +32,12 @@ class VectorStore(SingletonService):
     - 支持增量添加和删除文档向量
     """
 
+    _MAX_CACHED_COLLECTIONS = 50
+
     def initialize(self):
         self._persist_dir = "data/chroma_db"
         self._client = None
-        self._collections: Dict[str, Any] = {}
+        self._collections: OrderedDict[str, Any] = OrderedDict()
         self._lock = threading.RLock()
 
         self._milvus_adapter = None
@@ -103,6 +106,7 @@ class VectorStore(SingletonService):
     def get_or_create_collection(self, knowledge_base_id: str) -> Any:
         with self._lock:
             if knowledge_base_id in self._collections:
+                self._collections.move_to_end(knowledge_base_id)
                 return self._collections[knowledge_base_id]
             client = self._get_client()
             collection = client.get_or_create_collection(
@@ -110,6 +114,7 @@ class VectorStore(SingletonService):
                 metadata={"hnsw:space": "cosine"},
             )
             self._collections[knowledge_base_id] = collection
+            self._evict_if_needed()
             return collection
 
     def add_documents(
@@ -415,6 +420,20 @@ class VectorStore(SingletonService):
             "milvus_port": int(os.environ.get("MILVUS_PORT", "19530")),
         }
 
+    def _evict_if_needed(self) -> None:
+        """当缓存集合数量超过上限时，淘汰最久未访问的集合引用"""
+        while len(self._collections) > self._MAX_CACHED_COLLECTIONS:
+            evicted_key, _ = self._collections.popitem(last=False)
+            logger.info("Evicted ChromaDB collection ref for kb_%s (LRU)", evicted_key)
+
+    def shutdown(self) -> None:
+        """关闭向量存储服务，释放内存缓存"""
+        with self._lock:
+            count = len(self._collections)
+            self._collections.clear()
+            self._client = None
+        logger.info("VectorStore shutdown, released %d cached collections", count)
+
 
 class MockChromaClient:
     def get_or_create_collection(self, name, metadata=None):
@@ -458,3 +477,13 @@ class MockCollection:
 
     def count(self):
         return len(self._data)
+
+
+class VectorStoreLRUMixin:
+    """VectorStore的LRU淘汰辅助方法"""
+
+    @staticmethod
+    def evict_collections(collections: OrderedDict, max_size: int) -> None:
+        while len(collections) > max_size:
+            evicted_key, _ = collections.popitem(last=False)
+            logger.info("Evicted ChromaDB collection for kb_%s (LRU)", evicted_key)

@@ -44,6 +44,7 @@ class EventType(str, Enum):
     GRAPH_BUILT = "graph.built"
     DOCUMENT_FAILED = "document.failed"
     INDEX_INVALIDATED = "index.invalidated"
+    KNOWLEDGE_BASE_UPDATED = "knowledge_base.updated"
 
 
 class Event:
@@ -169,6 +170,23 @@ class EventBus(SingletonService):
             logger.warning("EventBus Redis connection failed: %s, running in fallback mode", str(e))
             self._available = False
 
+    def _check_redis_health(self) -> bool:
+        """检查Redis连接健康状态，不可用时尝试重连"""
+        if not self._redis_client:
+            return False
+        try:
+            self._redis_client.ping()
+            return True
+        except Exception:
+            self._available = False
+            logger.warning("EventBus Redis connection lost, attempting reconnect...")
+            try:
+                self._init_redis()
+                return self._available
+            except Exception as e:
+                logger.error("EventBus Redis reconnect failed: %s", str(e))
+                return False
+
     @staticmethod
     def _get_redis_url() -> Optional[str]:
         try:
@@ -239,17 +257,18 @@ class EventBus(SingletonService):
 
         stream_id = None
         if self._available and self._redis_client:
-            try:
-                stream_key = self._stream_key(event.event_type)
-                stream_id = self._redis_client.xadd(
-                    stream_key, event.to_stream_entry(),
-                )
-                logger.debug(
-                    "Event published: %s -> %s (stream_id=%s)",
-                    event.event_type, event.event_id, stream_id,
-                )
-            except Exception as e:
-                logger.error("Event publish failed: %s - %s", event.event_type, str(e))
+            if self._check_redis_health():
+                try:
+                    stream_key = self._stream_key(event.event_type)
+                    stream_id = self._redis_client.xadd(
+                        stream_key, event.to_stream_entry(),
+                    )
+                    logger.debug(
+                        "Event published: %s -> %s (stream_id=%s)",
+                        event.event_type, event.event_id, stream_id,
+                    )
+                except Exception as e:
+                    logger.error("Event publish failed: %s - %s", event.event_type, str(e))
 
         self._invoke_handlers(event)
 
@@ -405,3 +424,16 @@ class EventBus(SingletonService):
     @property
     def is_available(self) -> bool:
         return self._available
+
+    def shutdown(self) -> None:
+        """关闭事件总线，释放Redis连接和处理器"""
+        handler_count = sum(len(v) for v in self._handlers.values())
+        self._handlers.clear()
+        if self._redis_client:
+            try:
+                self._redis_client.close()
+            except Exception:
+                pass
+            self._redis_client = None
+        self._available = False
+        logger.info("EventBus shutdown, cleared %d handlers", handler_count)
