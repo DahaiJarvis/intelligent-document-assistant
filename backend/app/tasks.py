@@ -696,3 +696,85 @@ def build_index_async(
 
     logger.info("Async index build completed for kb_%s: %s", knowledge_base_id, stats)
     return stats
+
+
+@celery.task(name="tasks.enforce_data_retention")
+def enforce_data_retention() -> Dict[str, Any]:
+    """
+    执行数据保留策略定时任务
+
+    根据保留策略自动删除过期数据，建议每日凌晨执行。
+    Celery Beat配置示例：
+        'enforce-data-retention': {
+            'task': 'tasks.enforce_data_retention',
+            'schedule': crontab(hour=3, minute=0),
+        }
+    """
+    from app.core.data_retention import DataRetentionManager
+
+    manager = DataRetentionManager()
+    result = manager.enforce_retention()
+    total_deleted = sum(result.values())
+
+    logger.info("Data retention enforced: %d records deleted", total_deleted)
+    return {"deleted_by_type": result, "total_deleted": total_deleted}
+
+
+@celery.task(name="tasks.evaluate_alert_rules")
+def evaluate_alert_rules() -> Dict[str, Any]:
+    """
+    告警规则评估定时任务
+
+    定期评估所有告警规则，触发告警通知。
+    建议每分钟执行。
+    Celery Beat配置示例：
+        'evaluate-alert-rules': {
+            'task': 'tasks.evaluate_alert_rules',
+            'schedule': 60,
+        }
+    """
+    from app.core.alert_manager import AlertManager
+
+    manager = AlertManager()
+    fired = manager.evaluate_all()
+
+    return {
+        "evaluated_rules": len(manager._rules),
+        "fired_count": len(fired),
+        "fired_alerts": [a.name for a in fired],
+    }
+
+
+@celery.task(name="tasks.check_degradation_recovery")
+def check_degradation_recovery() -> Dict[str, Any]:
+    """
+    降级恢复检查定时任务
+
+    检查降级依赖是否已恢复，自动恢复服务。
+    建议每5分钟执行。
+    Celery Beat配置示例：
+        'check-degradation-recovery': {
+            'task': 'tasks.check_degradation_recovery',
+            'schedule': 300,
+        }
+    """
+    from app.core.degradation_manager import DegradationManager
+
+    manager = DegradationManager()
+    status = manager.get_status()
+
+    recovered = []
+    for name, state in status.items():
+        if state.get("status") == "degraded":
+            if manager.try_recover(name):
+                recovered.append(name)
+                logger.info("Dependency recovered: %s", name)
+
+    return {
+        "checked": len(status),
+        "recovered": recovered,
+        "still_degraded": [
+            name for name, state in status.items()
+            if state.get("status") == "degraded" and name not in recovered
+        ],
+    }

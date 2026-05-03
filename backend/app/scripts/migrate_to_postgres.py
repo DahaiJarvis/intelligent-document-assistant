@@ -17,12 +17,22 @@
 """
 
 import argparse
+import re
 import sys
 import os
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
 BATCH_SIZE = 500
+
+_SAFE_IDENTIFIER_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
+
+
+def _validate_identifier(name: str) -> str:
+    """验证SQL标识符（表名/列名）是否安全，防止SQL注入"""
+    if not _SAFE_IDENTIFIER_RE.match(name):
+        raise ValueError(f"不安全的SQL标识符: {name}")
+    return name
 
 
 def migrate(source_uri: str, target_uri: str):
@@ -68,24 +78,25 @@ def migrate(source_uri: str, target_uri: str):
             continue
 
         try:
-            columns = [col["name"] for col in source_inspector.get_columns(table_name)]
+            columns = [_validate_identifier(col["name"]) for col in source_inspector.get_columns(table_name)]
+            safe_table = _validate_identifier(table_name)
             col_list = ", ".join(columns)
             placeholders = ", ".join([f":{col}" for col in columns])
 
-            count_result = source_session.execute(text(f"SELECT COUNT(*) FROM {table_name}"))
+            count_result = source_session.execute(text(f"SELECT COUNT(*) FROM {safe_table}"))
             total_rows = count_result.scalar()
 
             if total_rows == 0:
-                print(f"表 {table_name}: 0行，跳过")
+                print(f"表 {safe_table}: 0行，跳过")
                 continue
 
-            print(f"迁移表 {table_name}: {total_rows} 行...", end=" ", flush=True)
+            print(f"迁移表 {safe_table}: {total_rows} 行...", end=" ", flush=True)
 
             offset = 0
             migrated = 0
             while offset < total_rows:
                 rows = source_session.execute(
-                    text(f"SELECT {col_list} FROM {table_name} LIMIT :limit OFFSET :offset"),
+                    text(f"SELECT {col_list} FROM {safe_table} LIMIT :limit OFFSET :offset"),
                     {"limit": BATCH_SIZE, "offset": offset},
                 )
 
@@ -99,7 +110,7 @@ def migrate(source_uri: str, target_uri: str):
                         cleaned[k] = v
 
                     target_session.execute(
-                        text(f"INSERT INTO {table_name} ({col_list}) VALUES ({placeholders})"),
+                        text(f"INSERT INTO {safe_table} ({col_list}) VALUES ({placeholders})"),
                         cleaned,
                     )
 

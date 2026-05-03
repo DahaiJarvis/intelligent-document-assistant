@@ -1,6 +1,14 @@
 import hashlib
+import os
+import random
 import re
+import time
 from typing import Any, Optional
+
+
+def safe_get_env(key: str, default: str = "") -> str:
+    """安全获取环境变量，不存在时返回默认值"""
+    return os.environ.get(key, default)
 
 
 def generate_hash(content: str) -> str:
@@ -48,4 +56,56 @@ def safe_float(value: Any, default: float = 0.0) -> float:
         return float(value)
     except (ValueError, TypeError):
         return default
+
+
+def cooperative_sleep(seconds: float) -> None:
+    """
+    协作式非阻塞sleep
+
+    优先使用eventlet/gevent的协程友好sleep，
+    避免在Gunicorn worker中阻塞整个线程。
+    如果不在协程环境中，回退到time.sleep。
+    """
+    if seconds <= 0:
+        return
+
+    try:
+        import eventlet
+        eventlet.sleep(seconds)
+        return
+    except (ImportError, Exception):
+        pass
+
+    try:
+        import gevent
+        gevent.sleep(seconds)
+        return
+    except (ImportError, Exception):
+        pass
+
+    time.sleep(seconds)
+
+
+def exponential_backoff_with_jitter(
+    attempt: int,
+    base_delay: float = 1.0,
+    max_delay: float = 30.0,
+    jitter: bool = True,
+) -> float:
+    """
+    计算带抖动的指数退避延迟
+
+    Args:
+        attempt: 当前重试次数（从0开始）
+        base_delay: 基础延迟秒数
+        max_delay: 最大延迟秒数
+        jitter: 是否添加随机抖动
+
+    Returns:
+        延迟秒数
+    """
+    delay = min(base_delay * (2 ** attempt), max_delay)
+    if jitter:
+        delay = random.uniform(0, delay)
+    return delay
 

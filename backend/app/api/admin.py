@@ -285,3 +285,156 @@ def get_user_departments(user_id):
 def get_user_permissions(user_id):
     result = PermissionService.list_user_permissions(user_id)
     return jsonify({"code": 200, "data": result})
+
+
+@admin_bp.route("/data-deletion/request", methods=["POST"])
+@admin_required
+def request_data_deletion():
+    """
+    创建用户数据删除请求
+
+    GDPR被遗忘权：用户可请求删除其个人数据。
+    删除请求需经过冷静期（30天）后才可执行。
+    """
+    data = request.get_json(silent=True) or {}
+    user_id = data.get("user_id", "")
+    scope = data.get("scope", "all")
+
+    if not user_id:
+        return jsonify({"code": 400, "message": "user_id is required"}), 400
+
+    valid_scopes = ["all", "queries", "conversations", "feedback", "sessions", "audit_logs"]
+    if scope not in valid_scopes:
+        return jsonify({"code": 400, "message": f"Invalid scope, must be one of: {valid_scopes}"}), 400
+
+    from app.core.user_data_deletion import UserDataDeletionService
+
+    service = UserDataDeletionService()
+    request_id = service.request_deletion(user_id=user_id, scope=scope)
+
+    return jsonify({
+        "code": 200,
+        "data": {
+            "request_id": request_id,
+            "user_id": user_id,
+            "scope": scope,
+            "status": "requested",
+            "message": "Deletion request created. It will be executable after the cooling period (30 days).",
+        },
+    })
+
+
+@admin_bp.route("/data-deletion/<request_id>/status", methods=["GET"])
+@admin_required
+def get_deletion_status(request_id):
+    """查询数据删除请求状态"""
+    from app.core.user_data_deletion import UserDataDeletionService
+
+    service = UserDataDeletionService()
+    status = service.get_deletion_status(request_id)
+
+    if status.get("status") == "not_found":
+        return jsonify({"code": 404, "message": "Request not found"}), 404
+
+    return jsonify({"code": 200, "data": status})
+
+
+@admin_bp.route("/data-deletion/<request_id>/cancel", methods=["POST"])
+@admin_required
+def cancel_data_deletion(request_id):
+    """取消数据删除请求"""
+    from app.core.user_data_deletion import UserDataDeletionService
+
+    service = UserDataDeletionService()
+    success = service.cancel_deletion(request_id)
+
+    if success:
+        return jsonify({"code": 200, "data": {"request_id": request_id, "status": "cancelled"}})
+    else:
+        return jsonify({"code": 400, "message": "Cannot cancel this request (not found or already processed)"}), 400
+
+
+@admin_bp.route("/data-deletion/<request_id>/execute", methods=["POST"])
+@super_admin_required
+def execute_data_deletion(request_id):
+    """
+    执行数据删除
+
+    仅超级管理员可执行。需确认冷静期已过。
+    """
+    from app.core.user_data_deletion import UserDataDeletionService
+
+    service = UserDataDeletionService()
+    result = service.execute_deletion(request_id)
+
+    if "error" in result:
+        return jsonify({"code": 400, "message": result["error"]}), 400
+
+    return jsonify({"code": 200, "data": result})
+
+
+@admin_bp.route("/data-deletion/<user_id>/export", methods=["GET"])
+@admin_required
+def export_user_data(user_id):
+    """导出用户数据（GDPR数据可携带权）"""
+    from app.core.user_data_deletion import UserDataDeletionService
+
+    service = UserDataDeletionService()
+    export_path = service.export_user_data(user_id)
+
+    return jsonify({
+        "code": 200,
+        "data": {
+            "user_id": user_id,
+            "export_path": export_path,
+            "message": "User data exported successfully",
+        },
+    })
+
+
+@admin_bp.route("/data-deletion/<user_id>/pending", methods=["GET"])
+@admin_required
+def list_pending_deletions(user_id):
+    """列出用户的待处理删除请求"""
+    from app.core.user_data_deletion import UserDataDeletionService
+
+    service = UserDataDeletionService()
+    requests = service.list_pending_requests(user_id)
+
+    return jsonify({"code": 200, "data": {"requests": requests, "total": len(requests)}})
+
+
+@admin_bp.route("/data-retention/enforce", methods=["POST"])
+@super_admin_required
+def enforce_data_retention():
+    """
+    手动执行数据保留策略
+
+    仅超级管理员可执行。根据保留策略删除过期数据。
+    """
+    from app.core.data_retention import DataRetentionManager
+
+    manager = DataRetentionManager()
+    result = manager.enforce_retention()
+
+    total_deleted = sum(result.values())
+
+    return jsonify({
+        "code": 200,
+        "data": {
+            "deleted_by_type": result,
+            "total_deleted": total_deleted,
+        },
+    })
+
+
+@admin_bp.route("/data-retention/preview", methods=["GET"])
+@admin_required
+def preview_data_retention():
+    """预览数据保留策略执行结果（不实际删除）"""
+    from app.core.data_retention import DataRetentionManager
+
+    manager = DataRetentionManager()
+    preview = manager.preview_cleanup()
+
+    return jsonify({"code": 200, "data": preview})

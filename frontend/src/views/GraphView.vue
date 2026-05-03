@@ -226,12 +226,12 @@ const communityMap = ref({})
 
 let g6Instance = null
 let echartsInstance = null
-let rawData = { nodes: [], edges: [] }
+const rawData = ref({ nodes: [], edges: [] })
 let debounceTimer = null
 
 const stats = ref({ entityCount: 0, relationCount: 0, typeDistribution: {} })
-const nodeCount = computed(() => rawData.nodes.length)
-const edgeCount = computed(() => rawData.edges.length)
+const nodeCount = computed(() => (rawData.value.nodes || []).length)
+const edgeCount = computed(() => (rawData.value.edges || []).length)
 const graphReady = computed(() => {
   if (renderMode.value === 'g6') return !!g6Instance
   return !!echartsInstance
@@ -261,6 +261,10 @@ onMounted(async () => {
 
 onUnmounted(() => {
   window.removeEventListener('resize', handleResize)
+  if (debounceTimer) {
+    clearTimeout(debounceTimer)
+    debounceTimer = null
+  }
   destroyGraph()
 })
 
@@ -295,13 +299,19 @@ async function loadGraph() {
     const fmt = renderMode.value === 'g6' ? 'g6' : 'echarts'
     const res = await graphApi.getGraph(selectedKB.value, fmt, 500, 1000, showCommunity.value)
     if (res.code === 200) {
-      rawData = res.data
-      communityMap.value = res.data.community_map || {}
+      rawData.value = {
+        nodes: res.data.nodes || [],
+        edges: res.data.edges || res.data.links || [],
+        categories: res.data.categories || [],
+        communities: res.data.communities || {},
+      }
+      communityMap.value = res.data.communities || res.data.community_map || {}
       await loadStats()
       await loadEngines()
       if (showCommunity.value) {
         await loadCommunities()
       }
+      loading.value = false
       await nextTick()
       renderGraph()
     }
@@ -516,7 +526,7 @@ async function renderG6() {
     '#FF99C3', '#269A99', '#95DE64', '#FF6B3B',
   ]
 
-  const nodes = (rawData.nodes || []).map(n => {
+  const nodes = (rawData.value.nodes || []).map(n => {
     const communityId = communityMap.value[n.id || n.name]
     let nodeStyle = {}
     if (showCommunity.value && communityId !== undefined) {
@@ -544,7 +554,7 @@ async function renderG6() {
     }
   })
 
-  const edges = (rawData.edges || []).map(e => ({
+  const edges = (rawData.value.edges || []).map(e => ({
     id: e.id,
     source: e.source,
     target: e.target,
@@ -584,7 +594,7 @@ function renderECharts() {
     '#73c0de', '#3ba272', '#fc8452', '#9a60b4',
   ]
 
-  const typeSet = new Set(rawData.nodes.map(n => n.entityType || n.type || 'unknown'))
+  const typeSet = new Set(rawData.value.nodes.map(n => n.entityType || n.type || 'unknown'))
   const categories = [...typeSet].map((t, i) => ({
     name: t,
     itemStyle: { color: getTypeColor(t) },
@@ -592,7 +602,7 @@ function renderECharts() {
   const typeIndex = {}
   categories.forEach((c, i) => { typeIndex[c.name] = i })
 
-  const nodes = (rawData.nodes || []).map(n => ({
+  const nodes = (rawData.value.nodes || []).map(n => ({
     name: n.id || n.name,
     category: typeIndex[n.entityType || n.type || 'unknown'] || 0,
     value: (n.docIds || n.doc_ids || []).length,
@@ -600,7 +610,7 @@ function renderECharts() {
     itemStyle: { color: getTypeColor(n.entityType || n.type) },
   }))
 
-  const links = (rawData.edges || []).map(e => ({
+  const links = (rawData.value.edges || []).map(e => ({
     source: e.source,
     target: e.target,
     value: e.label || e.relationType || '',
@@ -668,7 +678,7 @@ function renderECharts() {
 
   echartsInstance.on('click', (params) => {
     if (params.dataType === 'node') {
-      const nodeData = rawData.nodes.find(n => (n.id || n.name) === params.name)
+      const nodeData = rawData.value.nodes.find(n => (n.id || n.name) === params.name)
       if (nodeData) {
         selectedEntity.value = {
           name: nodeData.label || nodeData.name || nodeData.id,
@@ -793,7 +803,7 @@ function onSearchInput() {
       return
     }
     const query = searchQuery.value.trim().toLowerCase()
-    searchResults.value = rawData.nodes
+    searchResults.value = rawData.value.nodes
       .filter(n => (n.label || n.name || n.id || '').toLowerCase().includes(query))
       .slice(0, 10)
       .map(n => ({

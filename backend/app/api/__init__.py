@@ -10,6 +10,8 @@ from app.api.admin import admin_bp
 from app.api.workflow import workflow_bp
 from app.api.multimodal import multimodal_bp
 from app.api.quality_review import quality_review_bp
+from app.api.evaluation import evaluation_bp
+from app.api.prompts import prompts_bp
 
 
 API_VERSION = "v1"
@@ -25,6 +27,8 @@ _BLUEPRINT_MAPPING = {
     "workflow": workflow_bp,
     "multimodal": multimodal_bp,
     "quality_review": quality_review_bp,
+    "evaluation": evaluation_bp,
+    "prompts": prompts_bp,
 }
 
 _LEGACY_PREFIX_MAP = {

@@ -30,7 +30,33 @@ class QueryRewriter(SingletonService):
 
     def initialize(self):
         self._llm = None
+        self._prompt_manager = None
+        self._init_prompt_manager()
         logger.info("QueryRewriter initialized")
+
+    def _init_prompt_manager(self) -> None:
+        """初始化Prompt管理器"""
+        try:
+            import os
+            prompts_dir = os.path.join(os.path.dirname(__file__), "..", "prompts")
+            prompts_dir = os.path.normpath(prompts_dir)
+            if os.path.exists(prompts_dir):
+                from app.core.prompt_manager import PromptManager
+                self._prompt_manager = PromptManager(prompts_dir=prompts_dir)
+        except Exception as e:
+            logger.warning("PromptManager init failed for QueryRewriter: %s", str(e))
+            self._prompt_manager = None
+
+    def _render_prompt(self, prompt_id: str, variables: Dict[str, Any], fallback: str) -> str:
+        """渲染Prompt模板，如果模板不存在则使用fallback"""
+        if self._prompt_manager:
+            try:
+                template = self._prompt_manager.get_prompt(prompt_id)
+                if template:
+                    return self._prompt_manager.render(prompt_id, variables)
+            except Exception as e:
+                logger.warning("Prompt render failed for %s: %s", prompt_id, str(e))
+        return fallback
 
     def configure(self, llm=None) -> None:
         self._llm = llm
@@ -195,12 +221,16 @@ class QueryRewriter(SingletonService):
             elif role == "assistant":
                 history_text += f"助手: {content}\n"
 
-        prompt = (
-            "根据以下对话历史，将用户最新问题中的代词和指代词替换为具体实体。\n"
-            "只输出替换后的完整问题，不要解释。\n\n"
-            f"对话历史：\n{history_text}\n"
-            f"用户最新问题：{query}\n\n"
-            "替换后的问题："
+        prompt = self._render_prompt(
+            "query_rewriter.coreference_resolution",
+            {"history_text": history_text, "query": query},
+            (
+                "根据以下对话历史，将用户最新问题中的代词和指代词替换为具体实体。\n"
+                "只输出替换后的完整问题，不要解释。\n\n"
+                f"对话历史：\n{history_text}\n"
+                f"用户最新问题：{query}\n\n"
+                "替换后的问题："
+            ),
         )
 
         try:
@@ -281,11 +311,15 @@ class QueryRewriter(SingletonService):
         if self._llm is None:
             return None
 
-        prompt = (
-            "请根据以下问题，写一段详细的、专业的回答。"
-            "不需要考虑回答是否完全正确，只需要写一段看起来像真实文档的内容。"
-            "回答应该包含专业术语和详细解释，长度约200字。\n\n"
-            f"问题：{query}\n\n回答："
+        prompt = self._render_prompt(
+            "query_rewriter.hyde",
+            {"query": query},
+            (
+                "请根据以下问题，写一段详细的、专业的回答。"
+                "不需要考虑回答是否完全正确，只需要写一段看起来像真实文档的内容。"
+                "回答应该包含专业术语和详细解释，长度约200字。\n\n"
+                f"问题：{query}\n\n回答："
+            ),
         )
 
         try:
@@ -326,13 +360,17 @@ class QueryRewriter(SingletonService):
         if self._llm is None:
             return []
 
-        prompt = (
-            "请为以下查询生成3个不同角度的同义查询，用于信息检索。\n"
-            "要求：\n"
-            "1. 保持原始查询的核心意图\n"
-            "2. 使用不同的表达方式和词汇\n"
-            "3. 每行一个查询，不要编号\n\n"
-            f"原始查询：{query}"
+        prompt = self._render_prompt(
+            "query_rewriter.expansion",
+            {"query": query},
+            (
+                "请为以下查询生成3个不同角度的同义查询，用于信息检索。\n"
+                "要求：\n"
+                "1. 保持原始查询的核心意图\n"
+                "2. 使用不同的表达方式和词汇\n"
+                "3. 每行一个查询，不要编号\n\n"
+                f"原始查询：{query}"
+            ),
         )
 
         try:
@@ -385,10 +423,14 @@ class QueryRewriter(SingletonService):
         if self._llm is None:
             return self._rule_decompose(query)
 
-        prompt = (
-            "请将以下复杂查询分解为2-3个独立的子问题，每个子问题只包含一个核心问题。\n"
-            "每行一个子问题，不要编号。\n\n"
-            f"原始查询：{query}"
+        prompt = self._render_prompt(
+            "query_rewriter.decomposition",
+            {"query": query},
+            (
+                "请将以下复杂查询分解为2-3个独立的子问题，每个子问题只包含一个核心问题。\n"
+                "每行一个子问题，不要编号。\n\n"
+                f"原始查询：{query}"
+            ),
         )
 
         try:

@@ -1,3 +1,4 @@
+import ast
 import os
 from typing import Any, Dict, List
 
@@ -152,7 +153,7 @@ class CalculatorTool(BaseTool):
     数学计算工具 - 执行数学表达式计算
 
     支持基本的四则运算和常用数学函数。
-    使用安全的eval方式，仅允许数学运算。
+    使用AST解析实现安全计算，禁止任意代码执行。
     """
 
     ALLOWED_NAMES = {
@@ -163,6 +164,13 @@ class CalculatorTool(BaseTool):
         "pow": pow,
         "sum": sum,
     }
+
+    ALLOWED_AST_NODES = (
+        ast.Expression, ast.BinOp, ast.UnaryOp, ast.Call,
+        ast.Constant, ast.Name, ast.Load,
+        ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Mod, ast.Pow,
+        ast.USub, ast.UAdd,
+    )
 
     @property
     def name(self) -> str:
@@ -186,15 +194,25 @@ class CalculatorTool(BaseTool):
             return {"success": False, "result": f"计算错误: {str(e)}", "error": str(e)}
 
     def _safe_eval(self, expression: str) -> float:
-        cleaned = expression.replace(" ", "")
-        allowed_chars = set("0123456789+-*/.()%")
-        for char in cleaned:
-            if char not in allowed_chars:
-                for name in self.ALLOWED_NAMES:
-                    if cleaned.startswith(name):
-                        break
-                else:
-                    raise ValueError(f"不允许的字符: {char}")
+        """基于AST的安全数学表达式计算
 
-        result = eval(expression, {"__builtins__": {}}, self.ALLOWED_NAMES)
+        解析表达式为AST，仅允许数学运算节点和预定义函数调用，
+        从根本上杜绝任意代码执行。
+        """
+        try:
+            tree = ast.parse(expression, mode="eval")
+        except SyntaxError as e:
+            raise ValueError(f"表达式语法错误: {e}")
+
+        for node in ast.walk(tree):
+            if not isinstance(node, self.ALLOWED_AST_NODES):
+                raise ValueError(f"不允许的表达式元素: {type(node).__name__}")
+            if isinstance(node, ast.Name) and node.id not in self.ALLOWED_NAMES:
+                raise ValueError(f"不允许的名称: {node.id}")
+            if isinstance(node, ast.Call):
+                if not isinstance(node.func, ast.Name):
+                    raise ValueError("仅允许直接调用预定义函数")
+
+        code = compile(tree, "<calculator>", "eval")
+        result = eval(code, {"__builtins__": {}}, self.ALLOWED_NAMES)
         return float(result)

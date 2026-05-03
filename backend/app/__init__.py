@@ -1,4 +1,5 @@
 import os
+import secrets
 
 from flask import Flask
 from flask_cors import CORS
@@ -44,6 +45,7 @@ def create_app(config_name=None):
             _migrate_folder_path()
             _migrate_feedback_columns()
 
+        _migrate_user_must_change_password()
         _ensure_super_admin()
 
         _init_event_bus()
@@ -76,15 +78,17 @@ def _init_database(app):
 
 
 def _migrate_email_nullable():
+    from app.utils.logger import logger
     try:
         with db.engine.connect() as conn:
             conn.execute(db.text("UPDATE users SET email = NULL WHERE email = ''"))
             conn.commit()
-    except Exception:
-        pass
+    except Exception as e:
+        logger.debug("Email nullable migration skipped: %s", str(e))
 
 
 def _migrate_folder_path():
+    from app.utils.logger import logger
     try:
         with db.engine.connect() as conn:
             dialect = db.engine.dialect.name
@@ -101,12 +105,13 @@ def _migrate_folder_path():
             if "folder_path" not in columns:
                 conn.execute(db.text("ALTER TABLE documents ADD COLUMN folder_path VARCHAR(500) DEFAULT ''"))
                 conn.commit()
-    except Exception:
-        pass
+    except Exception as e:
+        logger.debug("Folder path migration skipped: %s", str(e))
 
 
 def _migrate_feedback_columns():
     """为ChatMessage表添加feedback、质量评估等列，并创建质量评估相关表"""
+    from app.utils.logger import logger
     try:
         with db.engine.connect() as conn:
             dialect = db.engine.dialect.name
@@ -136,14 +141,15 @@ def _migrate_feedback_columns():
                         f"ALTER TABLE chat_messages ADD COLUMN {col_name} {col_type}"
                     ))
             conn.commit()
-    except Exception:
-        pass
+    except Exception as e:
+        logger.debug("Feedback columns migration skipped: %s", str(e))
 
     _ensure_quality_tables()
 
 
 def _ensure_quality_tables():
     """确保质量评估相关表存在"""
+    from app.utils.logger import logger
     try:
         with db.engine.connect() as conn:
             dialect = db.engine.dialect.name
@@ -272,23 +278,63 @@ def _ensure_quality_tables():
                 ))
 
             conn.commit()
-    except Exception:
-        pass
+    except Exception as e:
+        logger.debug("Quality tables migration skipped: %s", str(e))
+
+
+def _migrate_user_must_change_password():
+    """为users表添加must_change_password列"""
+    from app.utils.logger import logger
+    try:
+        with db.engine.connect() as conn:
+            dialect = db.engine.dialect.name
+            if dialect == "sqlite":
+                result = conn.execute(db.text("PRAGMA table_info(users)"))
+                columns = {row[1] for row in result.fetchall()}
+            else:
+                result = conn.execute(db.text(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_name = 'users'"
+                ))
+                columns = {row[0] for row in result.fetchall()}
+
+            if "must_change_password" not in columns:
+                conn.execute(db.text(
+                    "ALTER TABLE users ADD COLUMN must_change_password BOOLEAN DEFAULT 0"
+                ))
+                conn.commit()
+                logger.info("Added must_change_password column to users table")
+    except Exception as e:
+        logger.debug("must_change_password migration skipped: %s", str(e))
 
 
 def _ensure_super_admin():
     from app.models.user import User
     import bcrypt
+    from app.utils.logger import logger
 
     super_admin = User.query.filter_by(role="super_admin").first()
     if super_admin is None:
-        password_hash = bcrypt.hashpw("admin123".encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+        initial_password = os.environ.get("ADMIN_INITIAL_PASSWORD", "")
+        if not initial_password:
+            initial_password = secrets.token_hex(8)
+            logger.warning(
+                "ADMIN_INITIAL_PASSWORD not set, generated random password for admin: %s",
+                initial_password,
+            )
+            logger.warning(
+                "Please set ADMIN_INITIAL_PASSWORD environment variable "
+                "and change the password after first login!"
+            )
+
+        password_hash = bcrypt.hashpw(initial_password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
         super_admin = User(
             username="admin",
             email="admin@system.local",
             password_hash=password_hash,
             role="super_admin",
             is_active=True,
+            must_change_password=True,
         )
         db.session.add(super_admin)
         db.session.commit()

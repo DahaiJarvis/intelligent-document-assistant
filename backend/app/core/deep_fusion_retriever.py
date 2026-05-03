@@ -62,11 +62,15 @@ class DeepFusionRetriever(SingletonService):
         self._use_graphrag = True
         self._use_multilevel_cache = True
         self._use_long_doc = True
+        self._degradation_manager = None
+        self._encryption_service = None
 
         self._init_graphrag()
         self._init_retrieval_cache()
         self._init_long_doc_processor()
         self._init_adaptive_learner()
+        self._init_degradation_manager()
+        self._init_encryption_service()
         self._register_strategies()
 
         logger.info(
@@ -128,6 +132,37 @@ class DeepFusionRetriever(SingletonService):
             logger.warning("Adaptive weight learner init failed: %s", str(e))
             self._use_adaptive_weights = False
             self._adaptive_learner = None
+
+    def _init_degradation_manager(self) -> None:
+        """初始化降级管理器，注册各检索依赖的降级策略"""
+        try:
+            from app.core.degradation_manager import DegradationManager
+            from app.core.degradation_strategies import (
+                MilvusDegradationStrategy,
+                Neo4jDegradationStrategy,
+                RedisDegradationStrategy,
+                EmbeddingDegradationStrategy,
+            )
+            self._degradation_manager = DegradationManager()
+            self._degradation_manager.register_dependency("vector", MilvusDegradationStrategy())
+            self._degradation_manager.register_dependency("kg", Neo4jDegradationStrategy())
+            self._degradation_manager.register_dependency("cache", RedisDegradationStrategy())
+            self._degradation_manager.register_dependency("embedding", EmbeddingDegradationStrategy())
+        except Exception as e:
+            logger.warning("DegradationManager init failed: %s", str(e))
+            self._degradation_manager = None
+
+    def _init_encryption_service(self) -> None:
+        """初始化文档加密服务"""
+        try:
+            from app.core.encryption_service import EncryptionService
+            import os
+            master_key = os.environ.get("ENCRYPTION_MASTER_KEY", "default-dev-key-change-in-prod")
+            enabled = os.environ.get("ENCRYPTION_ENABLED", "false").lower() == "true"
+            self._encryption_service = EncryptionService(master_key=master_key, enabled=enabled)
+        except Exception as e:
+            logger.warning("EncryptionService init failed: %s", str(e))
+            self._encryption_service = None
 
     def _register_strategies(self) -> None:
         """注册检索策略到策略注册表"""
@@ -258,30 +293,51 @@ class DeepFusionRetriever(SingletonService):
 
         if "vector" in available_strategies:
             vector_strategy = available_strategies["vector"]
-            vector_results = vector_strategy.retrieve(
-                knowledge_base_id, search_query, top_k * 2,
-                filter_metadata=filter_metadata,
-            )
-            if vector_results:
-                result_lists.append(("vector", vector_results, weights.get("vector", 0.4)))
+            try:
+                vector_results = vector_strategy.retrieve(
+                    knowledge_base_id, search_query, top_k * 2,
+                    filter_metadata=filter_metadata,
+                )
+                if vector_results:
+                    result_lists.append(("vector", vector_results, weights.get("vector", 0.4)))
+                if self._degradation_manager and self._degradation_manager.is_degraded("vector"):
+                    self._degradation_manager.try_recover("vector")
+            except Exception as e:
+                logger.warning("Vector retrieval failed: %s", str(e))
+                if self._degradation_manager:
+                    self._degradation_manager.check_and_degrade("vector", e)
 
         if "bm25" in available_strategies:
             bm25_strategy = available_strategies["bm25"]
-            bm25_results = bm25_strategy.retrieve(knowledge_base_id, search_query, top_k * 2, filter_metadata=filter_metadata)
-            if bm25_results:
-                result_lists.append(("bm25", bm25_results, weights.get("bm25", 0.25)))
+            try:
+                bm25_results = bm25_strategy.retrieve(knowledge_base_id, search_query, top_k * 2, filter_metadata=filter_metadata)
+                if bm25_results:
+                    result_lists.append(("bm25", bm25_results, weights.get("bm25", 0.25)))
+            except Exception as e:
+                logger.warning("BM25 retrieval failed: %s", str(e))
 
         if use_knowledge_graph and "kg" in available_strategies:
-            kg_strategy = available_strategies["kg"]
-            kg_results = kg_strategy.retrieve(knowledge_base_id, search_query, top_k * 2, filter_metadata=filter_metadata)
-            if kg_results:
-                result_lists.append(("kg", kg_results, weights.get("kg", 0.15)))
+            if self._degradation_manager and self._degradation_manager.is_degraded("kg"):
+                logger.info("KG retrieval skipped due to degradation")
+            else:
+                kg_strategy = available_strategies["kg"]
+                try:
+                    kg_results = kg_strategy.retrieve(knowledge_base_id, search_query, top_k * 2, filter_metadata=filter_metadata)
+                    if kg_results:
+                        result_lists.append(("kg", kg_results, weights.get("kg", 0.15)))
+                except Exception as e:
+                    logger.warning("KG retrieval failed: %s", str(e))
+                    if self._degradation_manager:
+                        self._degradation_manager.check_and_degrade("kg", e)
 
         if use_graphrag and self._use_graphrag and "graphrag" in available_strategies:
-            graphrag_strategy = available_strategies["graphrag"]
-            graphrag_results = graphrag_strategy.retrieve(knowledge_base_id, search_query, top_k, filter_metadata=filter_metadata)
-            if graphrag_results:
-                result_lists.append(("graphrag", graphrag_results, weights.get("graphrag", 0.2)))
+            try:
+                graphrag_strategy = available_strategies["graphrag"]
+                graphrag_results = graphrag_strategy.retrieve(knowledge_base_id, search_query, top_k, filter_metadata=filter_metadata)
+                if graphrag_results:
+                    result_lists.append(("graphrag", graphrag_results, weights.get("graphrag", 0.2)))
+            except Exception as e:
+                logger.warning("GraphRAG retrieval failed: %s", str(e))
 
         for eq in expanded_queries[:3]:
             if "vector" in available_strategies:
@@ -349,7 +405,35 @@ class DeepFusionRetriever(SingletonService):
                 result_ids=result_ids,
             )
 
+        fused_results = self._decrypt_results(fused_results, knowledge_base_id)
+
         return fused_results
+
+    def _encrypt_content(self, content: str, kb_id: str) -> str:
+        """加密文档内容"""
+        if not self._encryption_service or not content:
+            return content
+        try:
+            return self._encryption_service.encrypt_text(content, kb_id=kb_id)
+        except Exception as e:
+            logger.warning("Content encryption failed: %s", str(e))
+            return content
+
+    def _decrypt_results(self, results: List[Dict[str, Any]], kb_id: str) -> List[Dict[str, Any]]:
+        """解密检索结果中的内容"""
+        if not self._encryption_service or not results:
+            return results
+        decrypted = []
+        for r in results:
+            item = dict(r)
+            content = item.get("content", "")
+            if content:
+                try:
+                    item["content"] = self._encryption_service.decrypt_text(content, kb_id=kb_id)
+                except Exception as e:
+                    logger.warning("Content decryption failed: %s", str(e))
+            decrypted.append(item)
+        return decrypted
 
     def _vector_search(
         self, knowledge_base_id: str, query: str, top_k: int,
@@ -423,7 +507,7 @@ class DeepFusionRetriever(SingletonService):
         use_graphrag: bool,
     ) -> str:
         """生成缓存键"""
-        if self._use_multilevel_cache and self._retrieval_cache:
+        if getattr(self, "_use_multilevel_cache", False) and getattr(self, "_retrieval_cache", None):
             return self._retrieval_cache.generate_key(
                 knowledge_base_id, query, top_k,
                 use_kg=use_knowledge_graph,
@@ -940,19 +1024,25 @@ class DeepFusionRetriever(SingletonService):
         chunk_contents = [doc.get("content", "") for doc in documents]
         embeddings = self._embedding_manager.get_embeddings(chunk_contents)
 
+        encrypted_documents = []
         vector_docs = []
         for i, doc in enumerate(documents):
+            content = doc.get("content", "")
+            encrypted_content = self._encrypt_content(content, knowledge_base_id)
+            encrypted_doc = dict(doc)
+            encrypted_doc["content"] = encrypted_content
+            encrypted_documents.append(encrypted_doc)
             vector_docs.append({
                 "id": doc["id"],
                 "embedding": embeddings[i] if i < len(embeddings) else [],
-                "content": doc.get("content", ""),
+                "content": encrypted_content,
                 "metadata": doc.get("metadata", {}),
             })
 
         added = self._vector_store.add_documents(knowledge_base_id, vector_docs)
         stats["vector_docs"] = added
 
-        self._bm25_index.build_index(knowledge_base_id, documents)
+        self._bm25_index.build_index(knowledge_base_id, encrypted_documents)
         stats["bm25_docs"] = len(documents)
 
         if self._use_multilevel_cache and self._retrieval_cache:
@@ -1028,6 +1118,59 @@ class DeepFusionRetriever(SingletonService):
                     except Exception as e:
                         logger.warning("Long doc processing failed for %s: %s", doc.get("id"), str(e))
             stats["long_documents"] = long_doc_count
+
+    def _rrf_fuse(
+        self,
+        result_lists: List[List[Dict[str, Any]]],
+    ) -> List[Dict[str, Any]]:
+        """
+        RRF融合排序 - 简化版接口，供测试和外部调用
+
+        与 _reciprocal_rank_fusion 不同，此方法接受简单的结果列表，
+        每个列表中的文档通过 content 字段去重。
+
+        Args:
+            result_lists: 多路检索结果列表
+
+        Returns:
+            融合排序后的结果列表
+        """
+        doc_scores: Dict[str, Dict] = {}
+
+        for results in result_lists:
+            for rank, doc in enumerate(results, start=1):
+                doc_id = doc.get("content", doc.get("id", str(rank)))
+                rrf_score = 1.0 / (self._rrf_k + rank)
+
+                if doc_id not in doc_scores:
+                    doc_scores[doc_id] = {
+                        "content": doc_id,
+                        "score": 0.0,
+                        "source": doc.get("source", "unknown"),
+                    }
+                doc_scores[doc_id]["score"] += rrf_score
+
+        sorted_results = sorted(
+            doc_scores.values(), key=lambda x: x["score"], reverse=True
+        )
+        return sorted_results
+
+    def _check_cache(self, query: str, knowledge_base_id: str) -> Optional[List[Dict[str, Any]]]:
+        """检查缓存是否命中"""
+        cache_key = self._generate_cache_key(
+            knowledge_base_id, query, 10, False, False
+        )
+        cached = self._cache.get(cache_key)
+        return cached
+
+    def _get_retrieval_weights(self, query: str) -> Dict[str, float]:
+        """获取检索权重（支持自适应）"""
+        if self._use_adaptive_weights and self._adaptive_learner:
+            try:
+                return self._adaptive_learner.update_weights(query)
+            except Exception:
+                pass
+        return self._get_dynamic_weights(query, use_graphrag=self._use_graphrag)
 
     def get_cache_stats(self) -> Dict[str, Any]:
         """获取缓存统计信息"""

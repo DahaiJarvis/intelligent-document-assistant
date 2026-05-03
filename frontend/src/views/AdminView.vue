@@ -136,6 +136,77 @@
           />
         </div>
       </el-tab-pane>
+
+      <el-tab-pane label="数据管理" name="data-management">
+        <el-row :gutter="20">
+          <el-col :span="12">
+            <el-card shadow="hover">
+              <template #header>
+                <div style="display: flex; justify-content: space-between; align-items: center;">
+                  <span>数据保留策略</span>
+                  <div>
+                    <el-button size="small" @click="previewRetention" :loading="retentionLoading">预览</el-button>
+                    <el-button type="danger" size="small" @click="enforceRetention" :loading="retentionLoading">执行清理</el-button>
+                  </div>
+                </div>
+              </template>
+              <el-descriptions :column="1" border v-if="retentionPreview">
+                <el-descriptions-item v-for="(count, type) in retentionPreview" :key="type" :label="dataTypeName(type)">
+                  {{ count }} 条过期记录
+                </el-descriptions-item>
+              </el-descriptions>
+              <el-empty v-else description="点击预览查看过期数据统计" />
+            </el-card>
+          </el-col>
+          <el-col :span="12">
+            <el-card shadow="hover">
+              <template #header>
+                <span>用户数据删除请求</span>
+              </template>
+              <div style="margin-bottom: 16px;">
+                <el-form :inline="true">
+                  <el-form-item label="用户ID">
+                    <el-input v-model="deletionUserId" placeholder="输入用户ID" style="width: 200px" />
+                  </el-form-item>
+                  <el-form-item label="范围">
+                    <el-select v-model="deletionScope" style="width: 120px">
+                      <el-option label="全部" value="all" />
+                      <el-option label="查询记录" value="queries" />
+                      <el-option label="对话记录" value="conversations" />
+                      <el-option label="反馈记录" value="feedback" />
+                      <el-option label="会话记录" value="sessions" />
+                      <el-option label="审计日志" value="audit_logs" />
+                    </el-select>
+                  </el-form-item>
+                  <el-form-item>
+                    <el-button type="warning" @click="requestDataDeletion">提交删除请求</el-button>
+                  </el-form-item>
+                </el-form>
+              </div>
+              <el-table :data="pendingDeletions" stripe style="width: 100%" empty-text="暂无待处理请求">
+                <el-table-column prop="id" label="请求ID" width="160" />
+                <el-table-column prop="scope" label="范围" width="100" />
+                <el-table-column prop="status" label="状态" width="80">
+                  <template #default="{ row }">
+                    <el-tag :type="row.status === 'requested' ? 'warning' : row.status === 'completed' ? 'success' : 'info'" size="small">
+                      {{ deletionStatusLabel(row.status) }}
+                    </el-tag>
+                  </template>
+                </el-table-column>
+                <el-table-column prop="created_at" label="创建时间" width="180">
+                  <template #default="{ row }">{{ formatDate(row.created_at) }}</template>
+                </el-table-column>
+                <el-table-column label="操作" width="160">
+                  <template #default="{ row }">
+                    <el-button text size="small" type="danger" @click="executeDeletion(row.id)">执行</el-button>
+                    <el-button text size="small" @click="cancelDeletion(row.id)">取消</el-button>
+                  </template>
+                </el-table-column>
+              </el-table>
+            </el-card>
+          </el-col>
+        </el-row>
+      </el-tab-pane>
     </el-tabs>
 
     <el-dialog v-model="deptDialogVisible" :title="editingDept ? '编辑部门' : '创建部门'" width="480px" destroy-on-close>
@@ -221,7 +292,7 @@
 
 <script setup>
 import { ref, onMounted } from 'vue'
-import { adminApi, kbApi, userApi } from '../api'
+import { adminApi, kbApi, userApi, dataManagementApi } from '../api'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
 const activeTab = ref('departments')
@@ -530,7 +601,109 @@ function roleTagType(role) {
 
 function formatDate(dateStr) {
   if (!dateStr) return '-'
+  if (typeof dateStr === 'number') return new Date(dateStr * 1000).toLocaleString('zh-CN')
   return new Date(dateStr).toLocaleString('zh-CN')
+}
+
+const retentionPreview = ref(null)
+const retentionLoading = ref(false)
+const deletionUserId = ref('')
+const deletionScope = ref('all')
+const pendingDeletions = ref([])
+
+async function previewRetention() {
+  retentionLoading.value = true
+  try {
+    const res = await dataManagementApi.previewRetention()
+    if (res.code === 200) {
+      retentionPreview.value = res.data
+    }
+  } catch (e) {
+    ElMessage.error('预览失败: ' + (e.message || ''))
+  } finally {
+    retentionLoading.value = false
+  }
+}
+
+async function enforceRetention() {
+  try {
+    await ElMessageBox.confirm('确定要执行数据保留策略清理吗？此操作不可恢复。', '警告', { type: 'error' })
+    retentionLoading.value = true
+    const res = await dataManagementApi.enforceRetention()
+    if (res.code === 200) {
+      ElMessage.success(`清理完成，共删除 ${res.data.total_deleted} 条记录`)
+      retentionPreview.value = null
+    }
+  } catch (e) {
+    if (e !== 'cancel') ElMessage.error('执行失败: ' + (e.message || ''))
+  } finally {
+    retentionLoading.value = false
+  }
+}
+
+async function requestDataDeletion() {
+  if (!deletionUserId.value) {
+    ElMessage.warning('请输入用户ID')
+    return
+  }
+  try {
+    const res = await dataManagementApi.requestDeletion(deletionUserId.value, deletionScope.value)
+    if (res.code === 200) {
+      ElMessage.success('删除请求已创建')
+      await fetchPendingDeletions()
+    }
+  } catch (e) {
+    ElMessage.error('创建请求失败: ' + (e.message || ''))
+  }
+}
+
+async function fetchPendingDeletions() {
+  if (!deletionUserId.value) return
+  try {
+    const res = await dataManagementApi.listPendingDeletions(deletionUserId.value)
+    if (res.code === 200) {
+      pendingDeletions.value = res.data.requests
+    }
+  } catch (e) { /* ignore */ }
+}
+
+async function executeDeletion(requestId) {
+  try {
+    await ElMessageBox.confirm('确定要执行此删除请求吗？此操作不可恢复。', '警告', { type: 'error' })
+    const res = await dataManagementApi.executeDeletion(requestId)
+    if (res.code === 200) {
+      ElMessage.success(`删除完成，共删除 ${res.data.total_deleted} 条记录`)
+      await fetchPendingDeletions()
+    }
+  } catch (e) {
+    if (e !== 'cancel') ElMessage.error('执行失败: ' + (e.message || ''))
+  }
+}
+
+async function cancelDeletion(requestId) {
+  try {
+    const res = await dataManagementApi.cancelDeletion(requestId)
+    if (res.code === 200) {
+      ElMessage.success('请求已取消')
+      await fetchPendingDeletions()
+    }
+  } catch (e) {
+    ElMessage.error('取消失败: ' + (e.message || ''))
+  }
+}
+
+function dataTypeName(type) {
+  const map = {
+    user_queries: '用户查询', qa_conversations: '问答对话',
+    llm_audit_logs: 'LLM审计日志', agent_traces: 'Agent追踪',
+    user_feedback: '用户反馈', session_data: '会话数据',
+  }
+  return map[type] || type
+}
+
+function deletionStatusLabel(status) {
+  const map = { requested: '待处理', completed: '已完成', cancelled: '已取消', failed: '失败' }
+  return map[status] || status
 }
 </script>
 

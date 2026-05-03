@@ -189,6 +189,7 @@ class VectorStore(SingletonService):
             logger.warning("Milvus delete_documents failed, falling back to ChromaDB")
 
         try:
+
             collection = self.get_or_create_collection(knowledge_base_id)
             collection.delete(ids=document_ids)
             logger.info("Deleted %d documents from kb_%s", len(document_ids), knowledge_base_id)
@@ -199,10 +200,11 @@ class VectorStore(SingletonService):
 
     def search(
         self,
-        knowledge_base_id: str,
-        query_embedding: List[float],
+        knowledge_base_id: str = "",
+        query_embedding: Optional[List[float]] = None,
         top_k: int = 5,
         filter_metadata: Optional[Dict] = None,
+        document_ids: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
         """
         向量检索 - 基于余弦相似度查找最相关的文档
@@ -221,8 +223,10 @@ class VectorStore(SingletonService):
         if self._use_milvus and self._milvus_adapter:
             collection_name = f"kb_{knowledge_base_id}"
             filter_expr = None
+            conditions = []
+            if knowledge_base_id:
+                conditions.append(f'metadata["knowledge_base_id"] == "{knowledge_base_id}"')
             if filter_metadata:
-                conditions = []
                 for k, v in filter_metadata.items():
                     if isinstance(v, dict) and "$in" in v:
                         values = v["$in"]
@@ -232,8 +236,11 @@ class VectorStore(SingletonService):
                         conditions.append(f'metadata["{k}"] == "{v}"')
                     elif isinstance(v, (int, float, bool)):
                         conditions.append(f'metadata["{k}"] == {v}')
-                if conditions:
-                    filter_expr = " and ".join(conditions)
+            if document_ids:
+                in_parts = ", ".join(f'"{did}"' for did in document_ids)
+                conditions.append(f'metadata["document_id"] in [{in_parts}]')
+            if conditions:
+                filter_expr = " and ".join(conditions)
 
             results = self._milvus_adapter.search(
                 collection_name, query_embedding, top_k, filter_expr,
@@ -243,6 +250,12 @@ class VectorStore(SingletonService):
                     r["source"] = "vector"
                 return results
             logger.warning("Milvus search failed, falling back to ChromaDB")
+
+        if not knowledge_base_id:
+            return []
+
+        if not query_embedding:
+            return []
 
         try:
             collection = self.get_or_create_collection(knowledge_base_id)

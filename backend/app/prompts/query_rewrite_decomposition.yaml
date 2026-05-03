@@ -1,0 +1,23 @@
+prompt_id: query_rewrite_decomposition
+name: "查询改写 - 复杂查询分解"
+description: "将复杂的多意图查询分解为多个子查询"
+version: "1.0.0"
+template: |
+  请将以下复杂查询分解为多个简单的子查询。
+
+  原始查询：{{query}}
+
+  分解要求：
+  1. 识别查询中的多个意图或子问题
+  2. 每个子查询只包含一个明确的意图
+  3. 保持子查询之间的逻辑关系
+  4. 输出分解后的子查询列表，每行一个
+
+  分解结果：
+variables:
+  - name: query
+    description: "用户原始复杂查询"
+    required: true
+tags:
+  - query_rewrite
+  - decomposition

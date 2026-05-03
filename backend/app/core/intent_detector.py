@@ -72,6 +72,7 @@ class IntentDetector:
         "帮我查", "查一下", "搜索", "搜一下", "查查", "查询",
         "帮我找", "找一下", "看看", "看一下",
         "帮我算", "计算", "算一下",
+        "帮我生成", "生成一份", "帮我写", "帮我制作",
     ]
 
     TOOL_INTENT_PATTERNS = [
@@ -113,11 +114,11 @@ class IntentDetector:
         r"如何理解",
         r"怎么理解",
         r"为什么",
-        r"解释一下",
+        r"解释",
         r"说明一下",
         r"介绍一下",
         r"定义是",
-        r"原理是",
+        r"原理",
         r"有什么区别",
         r"有什么不同",
         r"对比.*和",
@@ -220,6 +221,8 @@ class IntentDetector:
         r"^(早上好|下午好|晚上好|早安|晚安)\s*[!！。.？?]*$",
         r"^(辛苦了|打扰了|不好意思)\s*[!！。.？?]*$",
         r"^(好的|明白|知道了|收到|ok)\s*[!！。.]*$",
+        r"星期几",
+        r"几号",
     ]
 
     NEGATIVE_TOOL_PATTERNS = [
@@ -229,6 +232,15 @@ class IntentDetector:
         r"什么是.*股票",
         r"股票.*原理",
         r"什么是.*汇率",
+    ]
+
+    CHITCHAT_NEGATIVE_PATTERNS = [
+        r"不想.*搜索",
+        r"不想.*查",
+        r"随便聊聊",
+        r"只是聊聊",
+        r"不用搜索",
+        r"不用查",
     ]
 
     MULTI_STEP_INDICATORS = [
@@ -289,6 +301,27 @@ class IntentDetector:
                     "confidence": 0.85,
                 }
 
+        for pattern in cls.CHITCHAT_NEGATIVE_PATTERNS:
+            if re.search(pattern, query, re.IGNORECASE):
+                return IntentType.CHITCHAT, {
+                    "reason": "chitchat_negative_tool",
+                    "confidence": 0.85,
+                }
+
+        for pattern in cls.KNOWLEDGE_PATTERNS:
+            if re.search(pattern, query):
+                return IntentType.KNOWLEDGE_QA, {
+                    "reason": "knowledge_pattern",
+                    "confidence": 0.8,
+                }
+
+        for pattern in cls.CHITCHAT_PATTERNS:
+            if re.search(pattern, query, re.IGNORECASE):
+                return IntentType.CHITCHAT, {
+                    "reason": "chitchat_pattern",
+                    "confidence": 0.9,
+                }
+
         tool_name, matched_keyword, confidence = cls._match_realtime_keywords(query)
         if tool_name:
             logger.debug("Realtime keyword matched: %s -> %s (confidence=%.2f)", matched_keyword, tool_name, confidence)
@@ -319,20 +352,6 @@ class IntentDetector:
                     "matched_pattern": pattern,
                     "tool_name": tool_name,
                     "confidence": 0.75,
-                }
-
-        for pattern in cls.CHITCHAT_PATTERNS:
-            if re.search(pattern, query, re.IGNORECASE):
-                return IntentType.CHITCHAT, {
-                    "reason": "chitchat_pattern",
-                    "confidence": 0.9,
-                }
-
-        for pattern in cls.KNOWLEDGE_PATTERNS:
-            if re.search(pattern, query):
-                return IntentType.KNOWLEDGE_QA, {
-                    "reason": "knowledge_pattern",
-                    "confidence": 0.8,
                 }
 
         for indicator in cls.MULTI_STEP_INDICATORS:

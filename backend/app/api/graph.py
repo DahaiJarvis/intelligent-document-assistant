@@ -2,6 +2,7 @@ from flask import Blueprint, jsonify, request
 
 from app.security.auth import login_required
 from app.core.knowledge_graph import KnowledgeGraph
+from app.utils.logger import logger
 
 graph_bp = Blueprint("graph", __name__, url_prefix="/api/v1/graph")
 
@@ -39,8 +40,8 @@ def get_graph(kb_id):
                 cid = c["community_id"]
                 for entity_name in c.get("key_entities", []):
                     community_map[entity_name] = cid
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug("GraphRAG community loading skipped: %s", str(e))
 
     if fmt == "g6":
         return jsonify({
@@ -377,8 +378,8 @@ def delete_graph(kb_id):
         from app.core.graphrag_engine import GraphRAGEngine
         engine = GraphRAGEngine.get_instance()
         engine.delete_communities(kb_id)
-    except Exception:
-        pass
+    except Exception as e:
+        logger.debug("GraphRAG community deletion skipped: %s", str(e))
 
     return jsonify({"code": 200, "message": "图谱已删除"})
 

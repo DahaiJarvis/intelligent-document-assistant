@@ -82,6 +82,84 @@
     <el-card shadow="hover" style="margin-top: 20px;">
       <template #header>
         <div style="display: flex; justify-content: space-between; align-items: center;">
+          <span>告警中心</span>
+          <div>
+            <el-button type="primary" size="small" @click="evaluateAlerts" :loading="evaluatingAlerts">立即评估</el-button>
+            <el-button size="small" @click="loadAlertData">刷新</el-button>
+          </div>
+        </div>
+      </template>
+      <el-row :gutter="20">
+        <el-col :span="12">
+          <div style="margin-bottom: 12px; font-weight: 600; font-size: 14px;">活跃告警</div>
+          <el-table :data="activeAlerts" stripe style="width: 100%" max-height="300" empty-text="暂无活跃告警">
+            <el-table-column prop="name" label="规则" width="160" />
+            <el-table-column prop="severity" label="级别" width="80">
+              <template #default="{ row }">
+                <el-tag :type="row.severity === 'critical' ? 'danger' : 'warning'" size="small">
+                  {{ row.severity === 'critical' ? '严重' : '警告' }}
+                </el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column prop="description" label="描述" min-width="200" />
+            <el-table-column prop="state" label="状态" width="80">
+              <template #default="{ row }">
+                <el-tag :type="row.state === 'firing' ? 'danger' : 'warning'" size="small">
+                  {{ row.state === 'firing' ? '触发' : '待定' }}
+                </el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column prop="value" label="当前值" width="100">
+              <template #default="{ row }">{{ row.value?.toFixed(4) }}</template>
+            </el-table-column>
+          </el-table>
+        </el-col>
+        <el-col :span="12">
+          <div style="margin-bottom: 12px; font-weight: 600; font-size: 14px;">告警规则</div>
+          <el-table :data="alertRules" stripe style="width: 100%" max-height="300">
+            <el-table-column prop="name" label="规则名" width="160" />
+            <el-table-column prop="severity" label="级别" width="80">
+              <template #default="{ row }">
+                <el-tag :type="row.severity === 'critical' ? 'danger' : row.severity === 'warning' ? 'warning' : 'info'" size="small">
+                  {{ row.severity === 'critical' ? '严重' : row.severity === 'warning' ? '警告' : '信息' }}
+                </el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column prop="description" label="描述" min-width="200" />
+            <el-table-column prop="threshold" label="阈值" width="80" />
+          </el-table>
+        </el-col>
+      </el-row>
+      <el-collapse style="margin-top: 16px;">
+        <el-collapse-item title="告警历史">
+          <el-table :data="alertHistory" stripe style="width: 100%" max-height="300" empty-text="暂无告警历史">
+            <el-table-column prop="name" label="规则" width="160" />
+            <el-table-column prop="event" label="事件" width="80">
+              <template #default="{ row }">
+                <el-tag :type="row.event === 'firing' ? 'danger' : 'success'" size="small">
+                  {{ row.event === 'firing' ? '触发' : '恢复' }}
+                </el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column prop="severity" label="级别" width="80">
+              <template #default="{ row }">
+                <el-tag :type="row.severity === 'critical' ? 'danger' : 'warning'" size="small">
+                  {{ row.severity === 'critical' ? '严重' : '警告' }}
+                </el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column prop="description" label="描述" min-width="200" />
+            <el-table-column prop="timestamp" label="时间" width="180">
+              <template #default="{ row }">{{ formatTime(row.timestamp) }}</template>
+            </el-table-column>
+          </el-table>
+        </el-collapse-item>
+      </el-collapse>
+    </el-card>
+
+    <el-card shadow="hover" style="margin-top: 20px;">
+      <template #header>
+        <div style="display: flex; justify-content: space-between; align-items: center;">
           <span>审计日志</span>
           <div>
             <el-select v-model="auditFilter.action" placeholder="操作类型" clearable style="width: 140px; margin-right: 8px;" @change="loadAuditLogs">
@@ -152,6 +230,11 @@ const auditLogs = ref([])
 const auditTotal = ref(0)
 const auditPage = ref(1)
 const auditFilter = ref({ action: '', resource_type: '' })
+
+const alertRules = ref([])
+const activeAlerts = ref([])
+const alertHistory = ref([])
+const evaluatingAlerts = ref(false)
 
 const auditChartRef = ref(null)
 const actionPieRef = ref(null)
@@ -245,6 +328,33 @@ async function loadAuditStats() {
   }
 }
 
+async function loadAlertData() {
+  try {
+    const [rulesRes, activeRes, historyRes] = await Promise.all([
+      monitoringApi.alertRules(),
+      monitoringApi.activeAlerts(),
+      monitoringApi.alertHistory(),
+    ])
+    if (rulesRes.code === 200) alertRules.value = rulesRes.data.rules || []
+    if (activeRes.code === 200) activeAlerts.value = activeRes.data.alerts || []
+    if (historyRes.code === 200) alertHistory.value = historyRes.data.history || []
+  } catch (e) {
+    console.error('Failed to load alert data:', e)
+  }
+}
+
+async function evaluateAlerts() {
+  evaluatingAlerts.value = true
+  try {
+    await monitoringApi.evaluateAlerts()
+    await loadAlertData()
+  } catch (e) {
+    console.error('Failed to evaluate alerts:', e)
+  } finally {
+    evaluatingAlerts.value = false
+  }
+}
+
 function renderAuditChart(data) {
   if (!auditChartRef.value) return
   const echarts = window.echarts
@@ -306,6 +416,7 @@ function renderResourcePie(data) {
 onMounted(async () => {
   await loadStats()
   await loadAuditLogs()
+  await loadAlertData()
 
   const script = document.createElement('script')
   script.src = 'https://cdn.jsdelivr.net/npm/echarts@5.5.0/dist/echarts.min.js'

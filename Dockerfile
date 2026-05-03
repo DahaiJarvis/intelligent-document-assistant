@@ -20,4 +20,4 @@ ENV FLASK_APP=app
 ENV PYTHONPATH=/app
 ENV PYTHONUNBUFFERED=1
 
-CMD ["gunicorn", "--bind", "0.0.0.0:5000", "--workers", "4", "--timeout", "120", "--access-logfile", "-", "app:create_app()"]
+CMD ["gunicorn", "-c", "gunicorn_config.py", "app:create_app()"]

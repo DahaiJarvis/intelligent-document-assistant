@@ -41,6 +41,12 @@ class CSRFProtector:
         referer = request.headers.get("Referer", "")
 
         if not origin and not referer:
+            if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+                logger.warning(
+                    "CSRF Origin check failed: no Origin/Referer for %s %s",
+                    request.method, request.path,
+                )
+                return False
             return True
 
         allowed_origins = current_app.config.get("CORS_ORIGINS", "").split(",")

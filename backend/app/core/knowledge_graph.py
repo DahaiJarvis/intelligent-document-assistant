@@ -1,5 +1,8 @@
 import json
 import os
+import re
+import threading
+from collections import OrderedDict
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from app.services.base import SingletonService
@@ -30,8 +33,29 @@ class KnowledgeGraph(SingletonService):
     - 增量更新：文档变更时仅更新受影响的图谱节点和边
     """
 
+    _STOP_WORDS = frozenset({
+        "the", "a", "an", "is", "are", "was", "were", "be", "been",
+        "have", "has", "had", "do", "does", "did", "will", "would",
+        "could", "should", "may", "might", "shall", "can", "need",
+        "it", "he", "she", "we", "they", "you", "i", "me", "us",
+        "this", "that", "these", "those", "which", "who", "whom",
+        "what", "where", "when", "how", "why", "all", "each", "every",
+        "any", "some", "no", "not", "only", "own", "same", "so",
+        "than", "too", "very", "just", "also", "then", "there",
+        "here", "such", "more", "most", "other", "into", "over",
+        "after", "before", "between", "through", "during", "without",
+        "about", "against", "with", "from", "upon", "within",
+        "and", "but", "or", "nor", "for", "yet", "so",
+        "if", "as", "of", "at", "by", "to", "in", "on",
+        "xxx", "etc", "eg", "ie", "vs", "aka",
+    })
+
+    _MAX_CACHED_GRAPHS = 20
+    _MAX_PATTERN_ENTITIES = 50
+
     def initialize(self):
-        self._graphs: Dict[str, Dict] = {}
+        self._graphs: OrderedDict[str, Dict] = OrderedDict()
+        self._graphs_lock = threading.RLock()
         self._persist_dir = "data/knowledge_graphs"
         os.makedirs(self._persist_dir, exist_ok=True)
 
@@ -127,8 +151,10 @@ class KnowledgeGraph(SingletonService):
         1. 将多个短文档合并为批次，减少LLM调用次数
         2. 批量提取实体和关系（LLM驱动+规则兜底）
         3. 合并相同实体，建立实体-关系-实体的三元组
-        4. 构建邻接表用于快速检索
-        5. 持久化到Neo4j（可用时）或JSON文件
+        4. 全局关系补充：用全部实体对全文提取关系（解决批次隔离问题）
+        5. 共现关系：同一文档中出现的实体建立关联
+        6. 构建邻接表用于快速检索
+        7. 持久化到Neo4j（可用时）或JSON文件
 
         Args:
             knowledge_base_id: 知识库ID
@@ -174,6 +200,16 @@ class KnowledgeGraph(SingletonService):
 
             relations.extend(batch_relations)
 
+        all_entity_list = list(entities.values())
+        full_text = "\n".join(doc.get("content", "") for doc in documents)
+
+        if all_entity_list and full_text:
+            global_relations = self._extract_relations_enhanced(full_text, all_entity_list)
+            relations.extend(global_relations)
+
+        co_occurrence_relations = self._extract_co_occurrence_relations(entities, text=full_text)
+        relations.extend(co_occurrence_relations)
+
         deduped_relations = self._deduplicate_relations(relations)
 
         for relation in deduped_relations:
@@ -194,7 +230,10 @@ class KnowledgeGraph(SingletonService):
             "doc_metadatas": {doc.get("id", ""): doc.get("metadata", {}) for doc in documents},
         }
 
-        self._graphs[knowledge_base_id] = graph
+        with self._graphs_lock:
+            self._graphs[knowledge_base_id] = graph
+            self._graphs.move_to_end(knowledge_base_id)
+            self._evict_if_needed()
         self._persist_graph(knowledge_base_id, graph)
 
         if self._use_neo4j and self._neo4j_store and self._neo4j_store.is_available:
@@ -364,7 +403,10 @@ class KnowledgeGraph(SingletonService):
         graph["adjacency"] = adjacency
         graph["doc_contents"] = doc_contents
         graph["doc_metadatas"] = doc_metadatas
-        self._graphs[knowledge_base_id] = graph
+        with self._graphs_lock:
+            self._graphs[knowledge_base_id] = graph
+            self._graphs.move_to_end(knowledge_base_id)
+            self._evict_if_needed()
 
         self._persist_graph(knowledge_base_id, graph)
 
@@ -579,6 +621,8 @@ class KnowledgeGraph(SingletonService):
         Returns:
             实体列表
         """
+        self._ensure_graph_loaded(knowledge_base_id)
+
         if self._use_neo4j and self._neo4j_store and self._neo4j_store.is_available:
             return self._neo4j_store.query_entities(
                 knowledge_base_id, entity_type, name_prefix, limit
@@ -621,6 +665,8 @@ class KnowledgeGraph(SingletonService):
         Returns:
             关系列表
         """
+        self._ensure_graph_loaded(knowledge_base_id)
+
         if self._use_neo4j and self._neo4j_store and self._neo4j_store.is_available:
             return self._neo4j_store.query_relations(
                 knowledge_base_id, source_name, target_name, rel_type, limit
@@ -661,17 +707,24 @@ class KnowledgeGraph(SingletonService):
         Returns:
             包含nodes和edges的字典
         """
+        self._ensure_graph_loaded(knowledge_base_id)
+
         if self._use_neo4j and self._neo4j_store and self._neo4j_store.is_available:
             return self._neo4j_store.get_graph_data(
                 knowledge_base_id, entity_limit, relation_limit
             )
 
-        graph = self._graphs.get(knowledge_base_id)
+        with self._graphs_lock:
+            graph = self._graphs.get(knowledge_base_id)
         if graph is None:
             return {"nodes": [], "edges": []}
 
         entities_data = graph.get("entities", {})
         relations = graph.get("relations", [])
+
+        if (not relations or len(relations) < len(entities_data) * 0.3) and entities_data:
+            self._rebuild_relations_from_docs(knowledge_base_id, graph)
+            relations = graph.get("relations", [])
 
         nodes = []
         for key, entity in list(entities_data.items())[:entity_limit]:
@@ -703,12 +756,14 @@ class KnowledgeGraph(SingletonService):
             knowledge_base_id: 知识库ID
 
         Returns:
-            统计信息字典
         """
+        self._ensure_graph_loaded(knowledge_base_id)
+
         if self._use_neo4j and self._neo4j_store and self._neo4j_store.is_available:
             return self._neo4j_store.get_stats(knowledge_base_id)
 
-        graph = self._graphs.get(knowledge_base_id)
+        with self._graphs_lock:
+            graph = self._graphs.get(knowledge_base_id)
         if graph is None:
             return {"entity_count": 0, "relation_count": 0, "type_distribution": {}}
 
@@ -807,7 +862,6 @@ class KnowledgeGraph(SingletonService):
 
     @staticmethod
     def _extract_entities(text: str) -> List[Dict]:
-        import re
         entities = []
         patterns = [
             (r"[\u4e00-\u9fff]{2,8}(?:公司|集团|机构|部门|系统|平台)", "organization"),
@@ -826,27 +880,318 @@ class KnowledgeGraph(SingletonService):
 
     @staticmethod
     def _extract_relations(text: str, entities: List[Dict]) -> List[Dict]:
-        import re
         relations = []
-        entity_names = [e["name"] for e in entities]
+        entity_names = [e["name"] for e in entities if len(e["name"]) >= 2 and e["name"].lower() not in KnowledgeGraph._STOP_WORDS]
+        if not entity_names or not text:
+            return relations
 
-        relation_patterns = [
-            (r"(.{2,8})(?:使用|采用|基于|通过)(.{2,8})", "uses"),
-            (r"(.{2,8})(?:包含|包括|由.*组成)(.{2,8})", "contains"),
-            (r"(.{2,8})(?:解决|处理|应对)(.{2,8})", "solves"),
+        name_positions = {}
+        for name in entity_names:
+            positions = []
+            start = 0
+            while True:
+                pos = text.find(name, start)
+                if pos == -1:
+                    break
+                positions.append(pos)
+                start = pos + len(name)
+            if positions:
+                name_positions[name] = positions
+
+        relation_keywords = [
+            (["使用", "采用", "基于", "通过", "利用", "借助", "依靠", "运用"], "uses"),
+            (["包含", "包括", "组成", "构成", "涵盖", "涉及"], "contains"),
+            (["解决", "处理", "应对", "克服", "消除", "缓解"], "solves"),
+            (["属于", "归属", "隶属"], "belongs_to"),
+            (["依赖", "需要", "要求"], "depends_on"),
+            (["实现", "完成", "达成"], "implements"),
+            (["支持", "提供", "保障"], "supports"),
+            (["连接", "关联", "对接", "集成"], "connects"),
         ]
 
-        for pattern, rel_type in relation_patterns:
-            matches = re.findall(pattern, text)
-            for src, tgt in matches:
-                if src in entity_names and tgt in entity_names:
-                    relations.append({
-                        "source": src,
-                        "target": tgt,
-                        "type": rel_type,
-                    })
+        context_window = 60
+
+        for name_a, positions_a in name_positions.items():
+            for name_b, positions_b in name_positions.items():
+                if name_a == name_b:
+                    continue
+                if len(name_a) < 2 or len(name_b) < 2:
+                    continue
+
+                for pos_a in positions_a:
+                    for pos_b in positions_b:
+                        distance = abs(pos_a - pos_b)
+                        max_dist = len(name_a) + len(name_b) + context_window
+                        if distance > max_dist:
+                            continue
+
+                        left = min(pos_a, pos_b)
+                        right = max(pos_a, pos_b) + len(
+                            name_b if pos_b > pos_a else name_a
+                        )
+                        context = text[left:right]
+
+                        for keywords, rel_type in relation_keywords:
+                            if any(kw in context for kw in keywords):
+                                if pos_a < pos_b:
+                                    relations.append({
+                                        "source": name_a,
+                                        "target": name_b,
+                                        "type": rel_type,
+                                    })
+                                else:
+                                    relations.append({
+                                        "source": name_b,
+                                        "target": name_a,
+                                        "type": rel_type,
+                                    })
+                                break
+
+        sentence_pattern_relations = KnowledgeGraph._extract_relations_by_patterns(text, entity_names)
+        relations.extend(sentence_pattern_relations)
 
         return relations
+
+    @staticmethod
+    def _extract_relations_by_patterns(text: str, entity_names: List[str]) -> List[Dict]:
+        """基于句子级正则模式提取关系"""
+        relations = []
+        valid_names = [n for n in entity_names if len(n) >= 2 and n.lower() not in KnowledgeGraph._STOP_WORDS]
+        if not valid_names:
+            return relations
+
+        if len(valid_names) > KnowledgeGraph._MAX_PATTERN_ENTITIES:
+            valid_names = sorted(valid_names, key=len, reverse=True)[:KnowledgeGraph._MAX_PATTERN_ENTITIES]
+
+        name_pattern = "|".join(re.escape(n) for n in sorted(valid_names, key=len, reverse=True))
+
+        patterns = [
+            (rf"({name_pattern})\s*(?:使用|采用|基于|利用|借助|依靠|运用)\s*(?:了|着|的)?\s*({name_pattern})", "uses"),
+            (rf"({name_pattern})\s*(?:包含|包括|由|涵盖|涉及)\s*(?:了|着|的)?\s*({name_pattern})", "contains"),
+            (rf"({name_pattern})\s*(?:解决|处理|应对|克服|消除|缓解)\s*(?:了|着|的)?\s*({name_pattern})", "solves"),
+            (rf"({name_pattern})\s*(?:属于|归属|隶属)\s*(?:了|着|的)?\s*(?:于|在)?\s*({name_pattern})", "belongs_to"),
+            (rf"({name_pattern})\s*(?:依赖|需要|要求)\s*(?:了|着|的)?\s*({name_pattern})", "depends_on"),
+            (rf"({name_pattern})\s*(?:实现|完成|达成)\s*(?:了|着|的)?\s*({name_pattern})", "implements"),
+            (rf"({name_pattern})\s*(?:支持|提供|保障)\s*(?:了|着|的)?\s*({name_pattern})", "supports"),
+            (rf"({name_pattern})\s*(?:连接|关联|对接|集成)\s*(?:了|着|的)?\s*({name_pattern})", "connects"),
+            (rf"({name_pattern})\s*(?:的|之)\s*({name_pattern})", "belongs_to"),
+            (rf"({name_pattern})\s*->\s*({name_pattern})", "connects"),
+            (rf"({name_pattern})\s*→\s*({name_pattern})", "connects"),
+        ]
+
+        for pattern, rel_type in patterns:
+            try:
+                matches = re.findall(pattern, text)
+                for match in matches:
+                    src, tgt = match[0], match[1]
+                    if src != tgt and len(src) >= 2 and len(tgt) >= 2:
+                        relations.append({
+                            "source": src,
+                            "target": tgt,
+                            "type": rel_type,
+                        })
+            except re.error:
+                continue
+
+        return relations
+
+    @staticmethod
+    def _extract_co_occurrence_relations(
+        entities: Dict[str, Dict], text: str = "", max_distance: int = 150
+    ) -> List[Dict]:
+        """
+        基于文本共现距离提取关系
+
+        当两个实体在文本中距离小于 max_distance 时，建立共现关系。
+        如果没有文本，则降级为基于共享文档ID（限制每文档最多关联数）。
+        """
+        from collections import defaultdict
+
+        relations = []
+        entity_list = list(entities.values())
+        if len(entity_list) < 2:
+            return relations
+
+        valid_entities = [
+            e for e in entity_list
+            if len(e.get("name", "")) >= 2
+            and e.get("name", "").lower() not in KnowledgeGraph._STOP_WORDS
+        ]
+        if len(valid_entities) < 2:
+            return relations
+
+        if text:
+            name_positions = {}
+            for entity in valid_entities:
+                name = entity["name"]
+                positions = []
+                start = 0
+                while True:
+                    pos = text.find(name, start)
+                    if pos == -1:
+                        break
+                    positions.append(pos)
+                    start = pos + len(name)
+                if positions:
+                    name_positions[name] = positions
+
+            seen_pairs = set()
+            names = list(name_positions.keys())
+            for i, name_a in enumerate(names):
+                for name_b in names[i + 1:]:
+                    min_dist = float("inf")
+                    for pa in name_positions[name_a]:
+                        for pb in name_positions[name_b]:
+                            d = abs(pa - pb)
+                            if d < min_dist:
+                                min_dist = d
+                    if min_dist <= max_distance:
+                        pair_key = tuple(sorted([name_a, name_b]))
+                        if pair_key not in seen_pairs:
+                            seen_pairs.add(pair_key)
+                            relations.append({
+                                "source": name_a,
+                                "target": name_b,
+                                "type": "co_occurs",
+                                "description": "文本共现",
+                                "confidence": round(max(0.3, 1.0 - min_dist / max_distance), 2),
+                            })
+        else:
+            doc_entity_map = defaultdict(list)
+            for entity in valid_entities:
+                name = entity.get("name", "")
+                for doc_id in entity.get("doc_ids", []):
+                    doc_entity_map[doc_id].append(name)
+
+            seen_pairs = set()
+            for doc_id, names in doc_entity_map.items():
+                unique_names = list(dict.fromkeys(names))
+                if len(unique_names) > 10:
+                    continue
+                for i in range(len(unique_names)):
+                    for j in range(i + 1, len(unique_names)):
+                        pair_key = tuple(sorted([unique_names[i], unique_names[j]]))
+                        if pair_key not in seen_pairs:
+                            seen_pairs.add(pair_key)
+                            relations.append({
+                                "source": unique_names[i],
+                                "target": unique_names[j],
+                                "type": "co_occurs",
+                                "description": "共现于同一文档",
+                                "confidence": 0.5,
+                            })
+
+        return relations
+
+    def _rebuild_relations_from_docs(
+        self, knowledge_base_id: str, graph: Dict
+    ) -> None:
+        """当关系为空时，从文档内容中重新提取关系"""
+        doc_contents = graph.get("doc_contents", {})
+        entities_data = graph.get("entities", {})
+        entity_list = list(entities_data.values())
+
+        if not entity_list:
+            return
+
+        text_parts = []
+        if doc_contents:
+            text_parts = list(doc_contents.values())
+        else:
+            try:
+                from app.core.vector_store import VectorStore
+                vs = VectorStore.get_instance()
+                all_doc_ids = set()
+                for entity in entity_list:
+                    for did in entity.get("doc_ids", []):
+                        all_doc_ids.add(did)
+                if all_doc_ids:
+                    docs = vs.get_documents_by_ids(knowledge_base_id, list(all_doc_ids))
+                    text_parts = [d.get("content", "") for d in docs if d.get("content")]
+            except Exception as e:
+                logger.warning("Failed to load doc contents from vector store: %s", str(e))
+
+        if not text_parts:
+            co_occurrence_relations = self._extract_co_occurrence_relations(entities_data)
+            if co_occurrence_relations:
+                deduped = self._deduplicate_relations(co_occurrence_relations)
+                if deduped:
+                    graph["relations"] = deduped
+                    adjacency = graph.get("adjacency", {})
+                    for relation in deduped:
+                        src = relation["source"]
+                        tgt = relation["target"]
+                        if src not in adjacency:
+                            adjacency[src] = []
+                        if tgt not in adjacency[src]:
+                            adjacency[src].append(tgt)
+                        if tgt not in adjacency:
+                            adjacency[tgt] = []
+                        if src not in adjacency[tgt]:
+                            adjacency[tgt].append(src)
+                    graph["adjacency"] = adjacency
+                    self._persist_graph(knowledge_base_id, graph)
+                    logger.info(
+                        "Rebuilt %d co-occurrence relations for kb_%s (no text available)",
+                        len(deduped), knowledge_base_id,
+                    )
+            return
+
+        full_text = "\n".join(text_parts)
+        new_relations = self._extract_relations(full_text, entity_list)
+
+        pattern_relations = self._extract_relations_by_patterns(full_text, [e.get("name", "") for e in entity_list])
+        if pattern_relations:
+            new_relations.extend(pattern_relations)
+
+        co_occurrence_relations = self._extract_co_occurrence_relations(entities_data, text=full_text)
+        if co_occurrence_relations:
+            new_relations.extend(co_occurrence_relations)
+
+        if self._use_llm and self._re_engine:
+            try:
+                from flask import current_app
+                app = current_app._get_current_object()
+            except Exception:
+                app = None
+
+            if app:
+                with app.app_context():
+                    try:
+                        llm_relations = self._re_engine.extract_relations(
+                            full_text, entity_list, use_llm=True
+                        )
+                        if llm_relations:
+                            new_relations.extend(llm_relations)
+                    except Exception as e:
+                        logger.warning("LLM RE failed during rebuild: %s", str(e))
+            else:
+                logger.warning(
+                    "Skipped LLM relation extraction for kb_%s: no Flask app context available",
+                    knowledge_base_id,
+                )
+
+        deduped = self._deduplicate_relations(new_relations)
+        if deduped:
+            graph["relations"] = deduped
+            adjacency = graph.get("adjacency", {})
+            for relation in deduped:
+                src = relation["source"]
+                tgt = relation["target"]
+                if src not in adjacency:
+                    adjacency[src] = []
+                if tgt not in adjacency[src]:
+                    adjacency[src].append(tgt)
+                if tgt not in adjacency:
+                    adjacency[tgt] = []
+                if src not in adjacency[tgt]:
+                    adjacency[tgt].append(src)
+            graph["adjacency"] = adjacency
+            self._persist_graph(knowledge_base_id, graph)
+            logger.info(
+                "Rebuilt %d relations for kb_%s from doc contents",
+                len(deduped), knowledge_base_id,
+            )
 
     @staticmethod
     def _deduplicate_relations(relations: List[Dict]) -> List[Dict]:
@@ -876,40 +1221,51 @@ class KnowledgeGraph(SingletonService):
 
     def _ensure_graph_loaded(self, knowledge_base_id: str) -> None:
         """确保图谱已从磁盘加载到内存"""
-        if knowledge_base_id in self._graphs:
-            return
+        with self._graphs_lock:
+            if knowledge_base_id in self._graphs:
+                self._graphs.move_to_end(knowledge_base_id)
+                return
 
-        file_path = os.path.join(self._persist_dir, f"kg_{knowledge_base_id}.json")
-        if not os.path.exists(file_path):
-            return
+            file_path = os.path.join(self._persist_dir, f"kg_{knowledge_base_id}.json")
+            if not os.path.exists(file_path):
+                return
 
-        try:
-            with open(file_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
+            try:
+                with open(file_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
 
-            self._graphs[knowledge_base_id] = {
-                "entities": data.get("entities", {}),
-                "relations": data.get("relations", []),
-                "adjacency": {},
-                "doc_contents": data.get("doc_contents", {}),
-                "doc_metadatas": data.get("doc_metadatas", {}),
-            }
+                self._graphs[knowledge_base_id] = {
+                    "entities": data.get("entities", {}),
+                    "relations": data.get("relations", []),
+                    "adjacency": {},
+                    "doc_contents": data.get("doc_contents", {}),
+                    "doc_metadatas": data.get("doc_metadatas", {}),
+                }
 
-            for relation in data.get("relations", []):
-                src = relation.get("source", "")
-                tgt = relation.get("target", "")
-                if src and tgt:
-                    adj = self._graphs[knowledge_base_id]["adjacency"]
-                    if src not in adj:
-                        adj[src] = []
-                    adj[src].append(tgt)
-                    if tgt not in adj:
-                        adj[tgt] = []
-                    adj[tgt].append(src)
+                for relation in data.get("relations", []):
+                    src = relation.get("source", "")
+                    tgt = relation.get("target", "")
+                    if src and tgt:
+                        adj = self._graphs[knowledge_base_id]["adjacency"]
+                        if src not in adj:
+                            adj[src] = []
+                        if tgt not in adj[src]:
+                            adj[src].append(tgt)
+                        if tgt not in adj:
+                            adj[tgt] = []
+                        if src not in adj[tgt]:
+                            adj[tgt].append(src)
 
-            logger.info("Loaded knowledge graph for kb_%s from disk", knowledge_base_id)
-        except Exception as e:
-            logger.error("Failed to load graph for kb_%s: %s", knowledge_base_id, str(e))
+                self._evict_if_needed()
+                logger.info("Loaded knowledge graph for kb_%s from disk", knowledge_base_id)
+            except Exception as e:
+                logger.error("Failed to load graph for kb_%s: %s", knowledge_base_id, str(e))
+
+    def _evict_if_needed(self) -> None:
+        """当缓存图谱数量超过上限时，淘汰最久未访问的图谱"""
+        while len(self._graphs) > self._MAX_CACHED_GRAPHS:
+            evicted_key, _ = self._graphs.popitem(last=False)
+            logger.info("Evicted cached graph for kb_%s (LRU)", evicted_key)
 
     def _persist_to_neo4j(
         self,

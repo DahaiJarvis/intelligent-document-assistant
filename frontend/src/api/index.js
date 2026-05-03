@@ -210,6 +210,10 @@ export const monitoringApi = {
   feedbackList: (params) => api.get('/monitoring/feedback-list', { params }),
   qualityRecords: (params) => api.get('/monitoring/quality-records', { params }),
   qualityReevaluate: (data) => api.post('/monitoring/quality-reevaluate', data),
+  alertRules: () => api.get('/monitoring/alerts/rules'),
+  activeAlerts: () => api.get('/monitoring/alerts/active'),
+  alertHistory: (limit = 50) => api.get('/monitoring/alerts/history', { params: { limit } }),
+  evaluateAlerts: () => api.post('/monitoring/alerts/evaluate'),
 }
 
 export const workflowApi = {
@@ -254,6 +258,26 @@ export const multimodalApi = {
     timeout: 120000,
   }),
   supportedFormats: () => api.get('/multimodal/supported-formats'),
+}
+
+export const promptsApi = {
+  list: () => api.get('/prompts'),
+  get: (promptId, version = 'latest') => api.get(`/prompts/${promptId}`, { params: { version } }),
+  render: (promptId, variables) => api.post(`/prompts/${promptId}/render`, { variables }),
+  update: (promptId, template, changelog = '') => api.put(`/prompts/${promptId}`, { template, changelog }),
+  rollback: (promptId, targetVersion) => api.post(`/prompts/${promptId}/rollback`, { target_version: targetVersion }),
+  reload: () => api.post('/prompts/reload'),
+}
+
+export const dataManagementApi = {
+  requestDeletion: (userId, scope = 'all') => api.post('/admin/data-deletion/request', { user_id: userId, scope }),
+  getDeletionStatus: (requestId) => api.get(`/admin/data-deletion/${requestId}/status`),
+  cancelDeletion: (requestId) => api.post(`/admin/data-deletion/${requestId}/cancel`),
+  executeDeletion: (requestId) => api.post(`/admin/data-deletion/${requestId}/execute`),
+  exportUserData: (userId) => api.get(`/admin/data-deletion/${userId}/export`),
+  listPendingDeletions: (userId) => api.get(`/admin/data-deletion/${userId}/pending`),
+  enforceRetention: () => api.post('/admin/data-retention/enforce'),
+  previewRetention: () => api.get('/admin/data-retention/preview'),
 }
 
 export default api

@@ -1,0 +1,27 @@
+prompt_id: agent_intent_analysis
+name: "Agent意图分析"
+description: "分析用户查询的意图和路由策略"
+version: "1.0.0"
+template: |
+  请分析以下用户查询的意图。
+
+  用户查询：{{query}}
+
+  请从以下意图类型中选择最匹配的一个：
+  - simple_qa: 简单事实性问答
+  - complex_analysis: 复杂分析型问题
+  - comparison: 比较型问题
+  - procedural: 流程步骤型问题
+  - creative: 创意生成型问题
+
+  同时评估查询的复杂度（1-5）和是否需要多步推理。
+
+  请用JSON格式回复：
+  {"intent": "意图类型", "complexity": 复杂度, "needs_multi_step": true/false, "reason": "分析理由"}
+variables:
+  - name: query
+    description: "用户查询"
+    required: true
+tags:
+  - agent
+  - intent_analysis

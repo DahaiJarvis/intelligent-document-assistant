@@ -198,6 +198,82 @@ def list_audit_logs():
     return jsonify({"code": 200, "data": result})
 
 
+@monitoring_bp.route("/alerts/rules", methods=["GET"])
+@admin_required
+def alert_rules():
+    """
+    获取所有告警规则
+
+    返回已配置的告警规则列表，包括规则名称、严重级别、阈值等。
+    """
+    from app.core.alert_manager import AlertManager
+
+    manager = AlertManager()
+    rules = manager.get_rules()
+    return jsonify({"code": 200, "data": {"rules": rules, "total": len(rules)}})
+
+
+@monitoring_bp.route("/alerts/active", methods=["GET"])
+@admin_required
+def active_alerts():
+    """
+    获取当前活跃的告警
+
+    返回当前处于pending或firing状态的告警列表。
+    """
+    from app.core.alert_manager import AlertManager
+
+    manager = AlertManager()
+    alerts = manager.get_active_alerts()
+    return jsonify({"code": 200, "data": {"alerts": alerts, "total": len(alerts)}})
+
+
+@monitoring_bp.route("/alerts/history", methods=["GET"])
+@admin_required
+def alert_history():
+    """
+    获取告警历史
+
+    支持limit参数控制返回数量。
+    """
+    from app.core.alert_manager import AlertManager
+
+    limit = request.args.get("limit", 50, type=int)
+    manager = AlertManager()
+    history = manager.get_alert_history(limit=limit)
+    return jsonify({"code": 200, "data": {"history": history, "total": len(history)}})
+
+
+@monitoring_bp.route("/alerts/evaluate", methods=["POST"])
+@admin_required
+def evaluate_alerts():
+    """
+    手动触发告警规则评估
+
+    立即评估所有告警规则，返回本次触发的告警列表。
+    """
+    from app.core.alert_manager import AlertManager
+
+    manager = AlertManager()
+    fired = manager.evaluate_all()
+    return jsonify({
+        "code": 200,
+        "data": {
+            "fired_alerts": [
+                {
+                    "name": a.name,
+                    "severity": a.severity.value,
+                    "description": a.description,
+                    "value": a.value,
+                    "threshold": a.threshold,
+                }
+                for a in fired
+            ],
+            "fired_count": len(fired),
+        },
+    })
+
+
 @monitoring_bp.route("/quality-stats", methods=["GET"])
 @admin_required
 def quality_stats():

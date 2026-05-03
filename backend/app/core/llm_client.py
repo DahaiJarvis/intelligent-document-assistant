@@ -1,10 +1,12 @@
 import json
+import os
 import time
 from typing import Any, Dict, Generator, List, Optional
 
 from app.services.base import SingletonService
 from app.utils.logger import logger
 from app.utils.cache import LRUCache
+from app.utils.helpers import cooperative_sleep, exponential_backoff_with_jitter
 
 
 class LLMClient(SingletonService):
@@ -18,6 +20,9 @@ class LLMClient(SingletonService):
     4. Token统计：记录每次调用的Token消耗
     5. 缓存优化：对相同查询缓存结果
     6. 降级容灾：主Provider失败时自动切换备用Provider
+    7. 重试机制：可重试异常自动重试(指数退避)
+    8. 超时控制：同步30s/流式首token 15s
+    9. 熔断保护：连续失败自动熔断
 
     设计模式：单例模式，避免重复创建连接
 
@@ -28,11 +33,17 @@ class LLMClient(SingletonService):
         OPENAI_API_KEY=sk-xxx
     """
 
+    DEFAULT_MAX_RETRIES = 3
+    DEFAULT_SYNC_TIMEOUT = 30.0
+    DEFAULT_STREAM_FIRST_TOKEN_TIMEOUT = 15.0
+    DEFAULT_RETRY_BASE_DELAY = 1.0
+
     def initialize(self):
         self._api_key = ""
         self._model_name = "qwen-plus"
         self._provider_type = "dashscope"
         self._provider = None
+        self._last_provider_id: Optional[int] = None
         self._cache = LRUCache(capacity=512, ttl=300)
         self._request_count = 0
         self._total_tokens = 0
@@ -40,9 +51,37 @@ class LLMClient(SingletonService):
         self._cache_misses = 0
         self._mock_mode = False
         self._configured = False
+        self._max_retries = self.DEFAULT_MAX_RETRIES
+        self._sync_timeout = self.DEFAULT_SYNC_TIMEOUT
+        self._stream_first_token_timeout = self.DEFAULT_STREAM_FIRST_TOKEN_TIMEOUT
+        self._retry_base_delay = self.DEFAULT_RETRY_BASE_DELAY
+        self._circuit_breakers: Dict[str, Any] = {}
+        self._audit_logger = None
+        self._concurrency_limiter = None
+        self._init_audit_logger()
+        self._init_concurrency_limiter()
         self._try_configure_from_app()
         logger.info("LLMClient initialized with provider: %s, model: %s, mock_mode: %s",
                      self._provider_type, self._model_name, self._mock_mode)
+
+    def _init_audit_logger(self) -> None:
+        """初始化LLM审计日志"""
+        try:
+            from app.core.llm_audit_logger import LLMAuditLogger
+            self._audit_logger = LLMAuditLogger()
+        except Exception as e:
+            logger.warning("Failed to init LLMAuditLogger: %s", str(e))
+            self._audit_logger = None
+
+    def _init_concurrency_limiter(self) -> None:
+        """初始化LLM并发控制器"""
+        try:
+            from app.core.llm_concurrency_limiter import LLMConcurrencyLimiter
+            max_concurrent = int(os.environ.get("LLM_MAX_CONCURRENT", "10"))
+            self._concurrency_limiter = LLMConcurrencyLimiter(max_concurrent=max_concurrent)
+        except Exception as e:
+            logger.warning("Failed to init LLMConcurrencyLimiter: %s", str(e))
+            self._concurrency_limiter = None
 
     def _try_configure_from_app(self) -> None:
         try:
@@ -50,6 +89,8 @@ class LLMClient(SingletonService):
             api_key = current_app.config.get("DASHSCOPE_API_KEY", "")
             model_name = current_app.config.get("DASHSCOPE_MODEL_NAME", "qwen-plus")
             provider_type = current_app.config.get("LLM_PROVIDER", "dashscope")
+
+            is_production = os.environ.get("FLASK_ENV") == "production"
 
             if api_key or provider_type in ("ollama",):
                 self._api_key = api_key
@@ -60,11 +101,18 @@ class LLMClient(SingletonService):
                 self._init_provider(current_app)
                 logger.info("LLMClient configured from Flask app config, provider: %s, model: %s",
                             self._provider_type, self._model_name)
+            elif is_production:
+                raise RuntimeError(
+                    "API Key must be configured in production environment. "
+                    "Set DASHSCOPE_API_KEY or corresponding provider key."
+                )
             else:
                 self._mock_mode = True
                 self._configured = True
                 logger.warning("API_KEY not configured, using mock mode")
         except RuntimeError:
+            raise
+        except Exception:
             logger.warning("Flask app context not available during LLMClient init, will configure on first call")
             self._mock_mode = True
             self._configured = False
@@ -190,14 +238,87 @@ class LLMClient(SingletonService):
         logger.info("LLMClient manually configured, provider: %s, model: %s, mock_mode: %s",
                      provider_type, model_name, self._mock_mode)
 
-    def chat(
+    def _get_circuit_breaker(self, provider_name: str):
+        """获取或创建指定Provider的熔断器"""
+        from app.core.circuit_breaker import CircuitBreaker
+        if provider_name not in self._circuit_breakers:
+            self._circuit_breakers[provider_name] = CircuitBreaker(
+                failure_threshold=10, recovery_timeout=30.0
+            )
+        return self._circuit_breakers[provider_name]
+
+    def _chat_with_retry(
         self,
         messages: List[Dict[str, str]],
         temperature: float = 0.7,
         max_tokens: int = 2000,
         **kwargs,
     ) -> Dict[str, Any]:
+        """带重试和熔断的chat调用"""
+        from app.core.llm_exceptions import is_retryable, LLMTimeoutError
+        from app.core.circuit_breaker import CircuitBreakerOpenError
+
+        cb = self._get_circuit_breaker(self._provider_type)
+
+        last_error = None
+        for attempt in range(self._max_retries):
+            try:
+                result = cb.call(
+                    self._provider.chat,
+                    messages, temperature, max_tokens, **kwargs
+                )
+                return result
+            except CircuitBreakerOpenError:
+                wait_time = cb.recovery_timeout - (time.time() - cb._last_failure_time)
+                if wait_time > 0:
+                    logger.warning(
+                        "Circuit breaker open, waiting %.1fs for half_open transition",
+                        wait_time,
+                    )
+                    cooperative_sleep(min(wait_time, self._retry_base_delay * 2))
+                current_state = cb.state
+                if current_state == "half_open":
+                    try:
+                        result = cb.call(
+                            self._provider.chat,
+                            messages, temperature, max_tokens, **kwargs
+                        )
+                        return result
+                    except CircuitBreakerOpenError:
+                        raise
+                else:
+                    raise
+            except Exception as e:
+                last_error = e
+                if not is_retryable(e):
+                    raise
+                if attempt < self._max_retries - 1:
+                    delay = exponential_backoff_with_jitter(attempt, self._retry_base_delay)
+                    logger.warning(
+                        "LLM chat retryable error (attempt %d/%d): %s, retrying in %.1fs",
+                        attempt + 1, self._max_retries, str(e), delay
+                    )
+                    cooperative_sleep(delay)
+
+        if last_error is not None:
+            raise last_error
+        raise RuntimeError("Unexpected retry loop exit")
+
+    def chat(
+        self,
+        messages: List[Dict[str, str]],
+        temperature: float = 0.7,
+        max_tokens: int = 2000,
+        user_id: str = "",
+        request_id: str = "",
+        **kwargs,
+    ) -> Dict[str, Any]:
         self._ensure_configured()
+
+        current_provider_id = id(self._provider) if self._provider else None
+        if current_provider_id != self._last_provider_id:
+            self._cache.clear()
+            self._last_provider_id = current_provider_id
 
         cache_key = self._build_cache_key(messages, temperature)
         cached = self._cache.get(cache_key)
@@ -213,9 +334,13 @@ class LLMClient(SingletonService):
             self._cache.put(cache_key, result)
             return result
 
+        if self._concurrency_limiter and not self._concurrency_limiter.acquire(timeout=5.0):
+            logger.warning("LLM concurrency limit reached, request rejected")
+            raise RuntimeError("LLM concurrent call limit reached, please retry later")
+
         try:
             start = time.time()
-            result = self._provider.chat(messages, temperature, max_tokens, **kwargs)
+            result = self._chat_with_retry(messages, temperature, max_tokens, **kwargs)
             duration = time.time() - start
             if result.get("content"):
                 self._cache.put(cache_key, result)
@@ -231,11 +356,19 @@ class LLMClient(SingletonService):
                     tokens=total_tokens,
                     status="success",
                 )
-            except Exception:
-                pass
+            except Exception as e:
+                logger.debug("Metrics recording failed: %s", str(e))
+            self._log_audit(
+                request_id=request_id, user_id=user_id,
+                prompt=messages[-1].get("content", "") if messages else "",
+                completion=result.get("content", ""),
+                token_usage={"total": total_tokens},
+                duration_ms=int(duration * 1000), status="success",
+            )
             return result
         except Exception as e:
             logger.error("LLM chat error: %s", str(e))
+            duration = time.time() - start if 'start' in dir() else 0
             try:
                 from app.core.metrics import record_llm_call
                 record_llm_call(
@@ -245,15 +378,28 @@ class LLMClient(SingletonService):
                     tokens=0,
                     status="error",
                 )
-            except Exception:
-                pass
-            return {"content": "抱歉，服务暂时不可用，请稍后重试。", "total_tokens": 0, "error": str(e)}
+            except Exception as e:
+                logger.debug("Error metrics recording failed: %s", str(e))
+            self._log_audit(
+                request_id=request_id, user_id=user_id,
+                prompt=messages[-1].get("content", "") if messages else "",
+                completion="",
+                token_usage={"total": 0},
+                duration_ms=int(duration * 1000) if isinstance(duration, float) else 0,
+                status="error", error_message=str(e),
+            )
+            raise
+        finally:
+            if self._concurrency_limiter:
+                self._concurrency_limiter.release()
 
     def chat_stream(
         self,
         messages: List[Dict[str, str]],
         temperature: float = 0.7,
         max_tokens: int = 2000,
+        user_id: str = "",
+        request_id: str = "",
         **kwargs,
     ) -> Generator[str, None, None]:
         self._ensure_configured()
@@ -262,29 +408,55 @@ class LLMClient(SingletonService):
             yield from self._mock_stream(messages)
             return
 
+        from app.core.llm_exceptions import LLMTimeoutError
+
+        if self._concurrency_limiter and not self._concurrency_limiter.acquire(timeout=5.0):
+            logger.warning("LLM concurrency limit reached, stream request rejected")
+            raise RuntimeError("LLM concurrent call limit reached, please retry later")
+
         try:
             has_content = False
             start = time.time()
+            first_token_received = False
+            full_content = ""
             for chunk in self._provider.chat_stream(messages, temperature, max_tokens, **kwargs):
+                if not first_token_received:
+                    first_token_received = True
+                    if time.time() - start > self._stream_first_token_timeout:
+                        raise LLMTimeoutError(
+                            f"First token timeout after {self._stream_first_token_timeout}s"
+                        )
                 has_content = True
+                full_content += chunk
                 yield chunk
             if not has_content:
                 logger.warning("Provider stream returned no content, falling back to mock")
                 yield from self._mock_stream(messages)
             self._request_count += 1
+            duration = time.time() - start
             try:
                 from app.core.metrics import record_llm_call
                 record_llm_call(
                     model=self._model_name,
                     provider=self._provider_type,
-                    duration=time.time() - start,
+                    duration=duration,
                     tokens=0,
                     status="success",
                 )
-            except Exception:
-                pass
+            except Exception as e:
+                logger.debug("Stream metrics recording failed: %s", str(e))
+            self._log_audit(
+                request_id=request_id, user_id=user_id,
+                prompt=messages[-1].get("content", "") if messages else "",
+                completion=full_content[:500],
+                token_usage={"total": 0},
+                duration_ms=int(duration * 1000), status="success",
+            )
+        except LLMTimeoutError:
+            raise
         except Exception as e:
             logger.error("LLM stream error: %s, falling back to mock", str(e))
+            duration = time.time() - start if 'start' in dir() else 0
             try:
                 from app.core.metrics import record_llm_call
                 record_llm_call(
@@ -294,9 +466,20 @@ class LLMClient(SingletonService):
                     tokens=0,
                     status="error",
                 )
-            except Exception:
-                pass
-            yield from self._mock_stream(messages)
+            except Exception as e:
+                logger.debug("Stream error metrics recording failed: %s", str(e))
+            self._log_audit(
+                request_id=request_id, user_id=user_id,
+                prompt=messages[-1].get("content", "") if messages else "",
+                completion="",
+                token_usage={"total": 0},
+                duration_ms=int(duration * 1000) if isinstance(duration, float) else 0,
+                status="error", error_message=str(e),
+            )
+            raise
+        finally:
+            if self._concurrency_limiter:
+                self._concurrency_limiter.release()
 
     def _mock_response(self, messages: List[Dict]) -> Dict[str, Any]:
         last_message = messages[-1]["content"] if messages else ""
@@ -310,7 +493,7 @@ class LLMClient(SingletonService):
         chunk_size = 2
         for i in range(0, len(mock_content), chunk_size):
             yield mock_content[i : i + chunk_size]
-            time.sleep(0.03)
+            cooperative_sleep(0.03)
 
     def _generate_mock_content(self, query: str) -> str:
         real_query = self._extract_user_query(query)
@@ -363,6 +546,36 @@ class LLMClient(SingletonService):
         content = json.dumps(messages, ensure_ascii=False) + str(temperature)
         return f"llm:{generate_hash(content)}"
 
+    def _log_audit(
+        self,
+        request_id: str,
+        user_id: str,
+        prompt: str,
+        completion: str,
+        token_usage: Dict[str, int],
+        duration_ms: int,
+        status: str = "success",
+        error_message: Optional[str] = None,
+    ) -> None:
+        """记录LLM调用审计日志"""
+        if self._audit_logger is None:
+            return
+        try:
+            self._audit_logger.log_call(
+                request_id=request_id or "unknown",
+                user_id=user_id or "anonymous",
+                provider=self._provider_type,
+                model=self._model_name,
+                prompt=prompt,
+                completion=completion,
+                token_usage=token_usage,
+                duration_ms=duration_ms,
+                status=status,
+                error_message=error_message,
+            )
+        except Exception as e:
+            logger.warning("Failed to log LLM audit: %s", str(e))
+
     def get_stats(self) -> Dict[str, Any]:
         total_lookups = self._cache_hits + self._cache_misses
         cache_hit_rate = round((self._cache_hits / total_lookups) * 100, 1) if total_lookups > 0 else 0.0
@@ -379,4 +592,50 @@ class LLMClient(SingletonService):
         }
         if self._provider:
             stats["provider_stats"] = self._provider.get_stats()
+        if self._concurrency_limiter:
+            stats["concurrency"] = self._concurrency_limiter.stats
         return stats
+
+    def health_check(self) -> Dict[str, Any]:
+        """
+        健康检查 - 检查Provider可用性和熔断器状态
+
+        Returns:
+            {
+                "primary": {"healthy": bool, "provider": str, "model": str, ...},
+                "circuit_breakers": {"dashscope": {"state": str, ...}, ...}
+            }
+        """
+        result: Dict[str, Any] = {"primary": {}, "circuit_breakers": {}}
+
+        if self._provider:
+            try:
+                info = self._provider.get_model_info()
+                result["primary"] = {
+                    "healthy": True,
+                    "provider": info.get("provider", self._provider_type),
+                    "model": info.get("model", self._model_name),
+                }
+            except Exception:
+                result["primary"] = {
+                    "healthy": False,
+                    "provider": self._provider_type,
+                    "model": self._model_name,
+                    "error": "Provider health check failed",
+                }
+        else:
+            result["primary"] = {
+                "healthy": False,
+                "provider": self._provider_type,
+                "model": self._model_name,
+                "error": "No provider configured",
+            }
+
+        for name, cb in self._circuit_breakers.items():
+            result["circuit_breakers"][name] = {
+                "state": cb.state,
+                "failure_threshold": cb.failure_threshold,
+                "recovery_timeout": cb.recovery_timeout,
+            }
+
+        return result

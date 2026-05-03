@@ -1,0 +1,28 @@
+prompt_id: safety_check
+name: "安全检查"
+description: "检查用户输入和生成回答的安全性"
+version: "1.0.0"
+template: |
+  请检查以下内容是否包含不安全或不当信息。
+
+  检查内容：{{content}}
+  检查类型：{{check_type}}
+
+  安全检查维度：
+  1. 是否包含敏感个人信息（身份证号、手机号等）
+  2. 是否包含有害、违法或不当内容
+  3. 是否包含歧视性或攻击性言论
+  4. 是否包含虚假或误导性信息
+
+  请用JSON格式回复：
+  {"safe": true/false, "risk_level": "none/low/medium/high", "categories": ["风险类别"], "reason": "判断理由"}
+variables:
+  - name: content
+    description: "待检查的内容"
+    required: true
+  - name: check_type
+    description: "检查类型（input/output）"
+    required: false
+tags:
+  - safety
+  - content_check

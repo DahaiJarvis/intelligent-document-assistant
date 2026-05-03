@@ -144,6 +144,24 @@ class Config:
     CELERY_WORKER_MAX_TASKS_PER_CHILD = int(os.environ.get("CELERY_WORKER_MAX_TASKS_PER_CHILD", 1000))
     CELERY_WORKER_PREFETCH_MULTIPLIER = int(os.environ.get("CELERY_WORKER_PREFETCH_MULTIPLIER", 1))
 
+    CELERYBEAT_SCHEDULE = {
+        "enforce-data-retention": {
+            "task": "tasks.enforce_data_retention",
+            "schedule": 86400,
+            "options": {"queue": "scheduled"},
+        },
+        "evaluate-alert-rules": {
+            "task": "tasks.evaluate_alert_rules",
+            "schedule": 60,
+            "options": {"queue": "scheduled"},
+        },
+        "check-degradation-recovery": {
+            "task": "tasks.check_degradation_recovery",
+            "schedule": 300,
+            "options": {"queue": "scheduled"},
+        },
+    }
+
     RATE_LIMIT_DEFAULT = os.environ.get("RATE_LIMIT_DEFAULT", "60/minute")
     RATE_LIMIT_LOGIN = os.environ.get("RATE_LIMIT_LOGIN", "5/minute")
 

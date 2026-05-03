@@ -66,6 +66,12 @@ const routes = [
         name: 'Profile',
         component: () => import('../views/ProfileView.vue'),
       },
+      {
+        path: 'prompts',
+        name: 'Prompts',
+        component: () => import('../views/PromptsView.vue'),
+        meta: { requiresAdmin: true },
+      },
     ],
   },
   {

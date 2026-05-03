@@ -310,3 +310,27 @@ class EmbeddingManager(SingletonService):
             "model_name": self._model_name,
             "local_model_available": self._local_model is not None,
         }
+
+    def embed_batch(self, texts: List[str], max_batch_size: int = 25) -> List[List[float]]:
+        """
+        批量Embedding接口 - 遵守最大批次大小
+
+        当文本数量超过max_batch_size时，自动分批调用底层接口。
+
+        Args:
+            texts: 待向量化的文本列表
+            max_batch_size: 每批最大文本数量
+
+        Returns:
+            向量列表
+        """
+        if not texts:
+            return []
+
+        all_embeddings = []
+        for i in range(0, len(texts), max_batch_size):
+            batch = texts[i:i + max_batch_size]
+            batch_result = self._embedding_service.embed_batch(batch)
+            all_embeddings.extend(batch_result)
+
+        return all_embeddings

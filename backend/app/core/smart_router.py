@@ -40,6 +40,33 @@ class SmartRouter:
         self._tool_registry = tool_registry
         self._agent_graph = AgentGraph(llm, tool_registry, max_iterations)
         IntentDetector.set_llm_client(llm)
+        self._behavior_analyzer = None
+        self._init_behavior_analyzer()
+
+    def _init_behavior_analyzer(self) -> None:
+        """初始化用户行为分析器"""
+        try:
+            from app.core.user_behavior_analyzer import UserBehaviorAnalyzer
+            self._behavior_analyzer = UserBehaviorAnalyzer()
+        except Exception as e:
+            logger.warning("Failed to init UserBehaviorAnalyzer: %s", str(e))
+            self._behavior_analyzer = None
+
+    def _record_behavior(self, user_id: str, query: str, intent: str, kb_id: str = "", result_count: int = 0, duration_ms: int = 0) -> None:
+        """记录用户查询行为"""
+        if self._behavior_analyzer is None:
+            return
+        try:
+            self._behavior_analyzer.record_query(
+                user_id=user_id or "anonymous",
+                query=query,
+                intent=intent,
+                kb_id=kb_id,
+                result_count=result_count,
+                duration_ms=duration_ms,
+            )
+        except Exception as e:
+            logger.warning("Failed to record user behavior: %s", str(e))
 
     def route(
         self,
@@ -58,6 +85,11 @@ class SmartRouter:
             effective_query = rewritten_query or query
             intent, intent_info = IntentDetector.detect(effective_query, has_files=has_files)
             logger.info("SmartRouter: query='%s' rewritten='%s' → intent=%s, info=%s", query[:50], effective_query[:50] if rewritten_query else "N/A", intent.value, intent_info)
+
+            self._record_behavior(
+                user_id=user_id or "", query=effective_query,
+                intent=intent.value, kb_id=knowledge_base_id or "",
+            )
 
             if intent == IntentType.KNOWLEDGE_QA:
                 return self._handle_rag_query(effective_query, knowledge_base_id, user_id, session_id, document_ids=document_ids, has_files=has_files, file_contexts=file_contexts, intent_info=intent_info)
@@ -83,6 +115,11 @@ class SmartRouter:
             effective_query = rewritten_query or query
             intent, intent_info = IntentDetector.detect(effective_query, has_files=has_files)
             logger.info("SmartRouter stream: query='%s' rewritten='%s' → intent=%s, info=%s", query[:50], effective_query[:50] if rewritten_query else "N/A", intent.value, intent_info)
+
+            self._record_behavior(
+                user_id=user_id or "", query=effective_query,
+                intent=intent.value, kb_id=knowledge_base_id or "",
+            )
 
             yield {"type": "route", "data": {"intent": intent.value, "info": intent_info}}
 

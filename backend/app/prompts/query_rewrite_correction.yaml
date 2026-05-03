@@ -1,0 +1,23 @@
+prompt_id: query_rewrite_correction
+name: "查询改写 - 纠错优化"
+description: "纠正用户查询中的拼写错误和语法问题"
+version: "1.0.0"
+template: |
+  请纠正以下查询中的错误并优化表达。
+
+  原始查询：{{query}}
+
+  纠错要求：
+  1. 修正拼写错误和语法问题
+  2. 补全不完整的表述
+  3. 保持原始查询的意图不变
+  4. 如果查询没有错误，直接返回原始查询
+
+  纠错结果：
+variables:
+  - name: query
+    description: "用户原始查询（可能包含错误）"
+    required: true
+tags:
+  - query_rewrite
+  - correction

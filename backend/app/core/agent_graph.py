@@ -141,7 +141,10 @@ class PlanNode:
 
         intent_context = ""
         if intent_info:
-            intent_context = f"意图信息：{json.dumps(intent_info, ensure_ascii=False)}\n"
+            try:
+                intent_context = f"意图信息：{json.dumps(intent_info, ensure_ascii=False, default=str)}\n"
+            except (TypeError, ValueError):
+                intent_context = f"意图信息：{intent_info}\n"
 
         from datetime import datetime
         now = datetime.now()
@@ -154,7 +157,7 @@ class PlanNode:
             f"用户问题：{query}\n"
             f"分析结果：{thought.get('analysis', '')}\n"
             f"{intent_context}"
-            f"可用工具：{json.dumps(tool_details, ensure_ascii=False)}\n\n"
+            f"可用工具：{json.dumps(tool_details, ensure_ascii=False, default=str)}\n\n"
             f"请制定执行计划，用JSON格式回复：\n"
             f'{{"steps": [{{"id": "step_1", "tool": "工具名", "params": {{}}, "purpose": "目的"}}]}}\n\n'
             f"注意：params中的参数必须与工具的parameters_schema匹配。如果用户问题涉及相对日期（今天/明天/昨天等），请在搜索参数中使用绝对日期。"
@@ -217,7 +220,8 @@ class FastPlanNode:
         "前天": -2,
     }
 
-    def __init__(self, tool_registry: AgentToolRegistry):
+    def __init__(self, llm: LLMClient = None, tool_registry: AgentToolRegistry = None):
+        self._llm = llm
         self._tool_registry = tool_registry
 
     def _resolve_relative_dates(self, query: str) -> str:
@@ -273,7 +277,8 @@ class FastPlanNode:
 
 
 class ActNode:
-    def __init__(self, tool_registry: AgentToolRegistry):
+    def __init__(self, llm: LLMClient = None, tool_registry: AgentToolRegistry = None):
+        self._llm = llm
         self._tool_registry = tool_registry
 
     def execute(self, state: AgentState) -> Dict:
@@ -507,6 +512,17 @@ class AgentGraph:
         self._act_node = ActNode(tool_registry)
         self._observe_node = ObserveNode(llm)
         self._respond_node = RespondNode(llm)
+        self._trace_logger = None
+        self._init_trace_logger()
+
+    def _init_trace_logger(self) -> None:
+        """初始化Agent推理过程日志"""
+        try:
+            from app.core.agent_trace_logger import AgentTraceLogger
+            self._trace_logger = AgentTraceLogger()
+        except Exception as e:
+            logger.warning("Failed to init AgentTraceLogger: %s", str(e))
+            self._trace_logger = None
 
     def _is_fast_path(self, intent_info: Optional[Dict]) -> bool:
         if not intent_info:
@@ -520,6 +536,17 @@ class AgentGraph:
         return False
 
     def run(self, query: str, user_id: Optional[str] = None, session_id: Optional[str] = None, knowledge_base_id: Optional[str] = None, intent_info: Optional[Dict] = None) -> Dict[str, Any]:
+        trace_id = None
+        if self._trace_logger:
+            try:
+                trace_id = self._trace_logger.start_trace(
+                    request_id=session_id or str(uuid.uuid4()),
+                    user_id=user_id or "anonymous",
+                    query=query,
+                )
+            except Exception:
+                trace_id = None
+
         state: AgentState = {
             "query": query,
             "user_id": user_id,
@@ -586,10 +613,31 @@ class AgentGraph:
             respond_result = self._respond_node.execute(state)
             state.update(respond_result)
 
+            if trace_id and self._trace_logger:
+                try:
+                    self._trace_logger.log_response(trace_id, {
+                        "response": state.get("final_response", "")[:200],
+                        "completed_tools": len(state.get("completed_tool_calls", [])),
+                        "failed_tools": len(state.get("failed_tool_calls", [])),
+                    })
+                except Exception:
+                    pass
+
         except Exception as e:
             logger.error("Agent execution failed: %s", str(e), exc_info=True)
             state["error_message"] = str(e)
             state["final_response"] = "抱歉，处理过程中出现错误，请稍后重试。"
+
+        if trace_id and self._trace_logger:
+            try:
+                self._trace_logger.end_trace(trace_id, {
+                    "iterations": state.get("current_iteration", 0),
+                    "completed_tools": len(state.get("completed_tool_calls", [])),
+                    "failed_tools": len(state.get("failed_tool_calls", [])),
+                    "error": state.get("error_message"),
+                })
+            except Exception:
+                pass
 
         return self._format_result(state)
 
