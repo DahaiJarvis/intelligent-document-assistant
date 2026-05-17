@@ -1,3 +1,19 @@
+"""
+管理后台API模块
+
+本模块提供系统管理相关的HTTP接口，需管理员权限。
+
+接口列表：
+- GET /departments: 获取部门列表
+- POST /departments: 创建部门
+- PUT /departments/<id>: 更新部门
+- DELETE /departments/<id>: 删除部门
+- GET /audit-logs: 获取审计日志
+- GET /stats: 获取系统统计信息
+
+权限要求：@admin_required 或 @super_admin_required
+"""
+
 from flask import Blueprint, request, jsonify
 
 from app.security.auth import login_required, admin_required, super_admin_required

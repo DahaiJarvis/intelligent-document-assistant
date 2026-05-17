@@ -1,3 +1,18 @@
+"""
+通用工具函数模块
+
+本模块提供项目通用的工具函数，包括哈希生成、文件名清洗、文本截断等。
+
+函数列表：
+- safe_get_env: 安全获取环境变量
+- generate_hash: 生成SHA256哈希，用于内容去重和增量更新检测
+- sanitize_filename: 清洗文件名，防止路径遍历攻击
+- truncate_text: 截断文本到指定长度
+- extract_file_extension: 提取文件扩展名
+- is_allowed_file: 检查文件扩展名是否在允许列表中
+- safe_int: 安全转换为整数
+"""
+
 import hashlib
 import os
 import random

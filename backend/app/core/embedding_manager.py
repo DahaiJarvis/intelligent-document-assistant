@@ -1,3 +1,23 @@
+"""
+向量化管理器模块
+
+本模块负责文本Embedding向量的生成与缓存，是向量检索的基础组件。
+
+支持双模式嵌入引擎：
+1. BGE-M3本地模式：使用FlagEmbedding库本地推理，支持Dense+Sparse+ColBERT多粒度
+2. DashScope API模式：使用阿里云DashScope API远程调用
+
+模型优先级：
+- BGE-M3本地部署优先（延迟低、无API成本、支持多粒度检索）
+- DashScope API作为远程备选（无需GPU、按量计费）
+
+核心特性：
+- 单例模式：Embedding模型加载耗时，全局只初始化一次
+- LRU缓存：对相同文本的向量结果缓存，避免重复计算
+- 批量处理：支持批量文本向量化，提升吞吐量
+- 自动降级：本地模型不可用时自动切换到API模式
+"""
+
 import hashlib
 from typing import Any, Dict, List, Optional
 
@@ -291,17 +311,21 @@ class EmbeddingManager(SingletonService):
 
     @staticmethod
     def _text_hash(text: str) -> str:
+        """计算文本的SHA256哈希，用作缓存Key的前缀"""
         return f"emb:{hashlib.sha256(text.encode('utf-8')).hexdigest()}"
 
     @property
     def dimension(self) -> int:
+        """当前向量维度"""
         return self._dimension
 
     @property
     def mode(self) -> str:
+        """当前嵌入模式（auto/local/api）"""
         return self._mode
 
     def get_stats(self) -> Dict[str, Any]:
+        """获取EmbeddingManager运行统计信息"""
         return {
             "embedding_count": self._embedding_count,
             "cache_size": self._cache.size(),

@@ -1,3 +1,27 @@
+"""
+问答服务模块
+
+本模块是智能问答的核心业务层，负责协调各组件完成问答流程。
+
+核心职责：
+1. 问答处理：接收用户问题，通过SmartRouter路由到对应处理路径（RAG/Agent/Chitchat）
+2. 会话管理：创建、查询、删除对话会话
+3. 安全防护：对用户输入进行提示词注入检测和XSS清洗
+4. Token统计：记录每次LLM调用的Token消耗
+5. 流式输出：支持SSE协议的流式问答
+
+工具注册：
+- KnowledgeSearchTool: 知识库检索工具
+- CRMTool: CRM系统查询工具
+- OAAttendanceTool: OA考勤查询工具
+- WebSearchTool: 联网搜索工具
+- CalculatorTool: 计算器工具
+- DocumentSummaryTool: 文档摘要工具
+- DocumentCompareTool: 文档对比工具
+- ReportGeneratorTool: 报告生成工具
+- PythonInterpreterTool: Python解释器工具
+"""
+
 import json
 import uuid
 import threading

@@ -1,3 +1,23 @@
+"""
+系统监控API模块
+
+本模块提供系统监控和健康检查相关的HTTP接口。
+
+接口列表：
+- GET /health: 健康检查（无需认证）
+- GET /metrics: Prometheus指标数据（管理员）
+- GET /system-info: 系统信息（管理员）
+- GET /llm-stats: LLM调用统计（管理员）
+- GET /embedding-stats: Embedding统计（管理员）
+- GET /token-usage: Token用量统计（管理员）
+
+监控指标：
+- HTTP请求：总数、延迟、错误率
+- LLM调用：Token消耗、调用延迟、模型分布
+- 文档处理：解析耗时、分块数量、索引构建耗时
+- 系统资源：CPU、内存、磁盘使用
+"""
+
 import json
 import os
 import platform

@@ -1,3 +1,21 @@
+"""
+缓存工具模块
+
+本模块提供线程安全的LRU缓存实现，支持TTL过期策略。
+
+核心组件：
+- LRUCache: 基于有序字典的LRU缓存
+  - 线程安全：使用RLock保护并发访问
+  - TTL过期：支持缓存条目生存时间设置
+  - 自动淘汰：容量达到上限时淘汰最久未访问的条目
+  - 前缀失效：支持按前缀批量失效缓存
+
+使用场景：
+- Embedding向量缓存
+- 检索结果缓存
+- BM25索引缓存
+"""
+
 import threading
 import time
 from collections import OrderedDict

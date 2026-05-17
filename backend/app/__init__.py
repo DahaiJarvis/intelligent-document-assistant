@@ -1,3 +1,21 @@
+"""
+Flask应用工厂模块
+
+本模块负责创建和初始化Flask应用实例，是整个后端服务的入口点。
+
+主要职责：
+1. 创建Flask应用并加载环境配置
+2. 初始化扩展（数据库、迁移、限流、Celery）
+3. 注册中间件和API蓝图
+4. 执行数据库迁移和初始化
+5. 确保超级管理员账号存在
+6. 初始化事件总线、链路追踪、Swagger文档
+
+使用方式：
+    app = create_app("development")
+    app.run()
+"""
+
 import os
 import secrets
 
@@ -78,6 +96,7 @@ def _init_database(app):
 
 
 def _migrate_email_nullable():
+    """数据库迁移：将users表中空字符串email转为NULL，确保email字段可为空"""
     from app.utils.logger import logger
     try:
         with db.engine.connect() as conn:
@@ -88,6 +107,7 @@ def _migrate_email_nullable():
 
 
 def _migrate_folder_path():
+    """数据库迁移：为documents表添加folder_path列，用于支持文件夹组织文档"""
     from app.utils.logger import logger
     try:
         with db.engine.connect() as conn:
@@ -309,6 +329,14 @@ def _migrate_user_must_change_password():
 
 
 def _ensure_super_admin():
+    """确保超级管理员账号存在，首次启动时自动创建admin用户
+
+    密码来源优先级：
+    1. ADMIN_INITIAL_PASSWORD环境变量
+    2. 自动生成随机密码并打印到日志
+
+    首次登录后需修改密码（must_change_password=True）
+    """
     from app.models.user import User
     import bcrypt
     from app.utils.logger import logger

@@ -1,3 +1,20 @@
+"""
+用户管理API模块
+
+本模块提供用户管理相关的HTTP接口。
+
+接口列表：
+- GET /: 获取用户列表（管理员）
+- POST /: 创建用户（管理员）
+- GET /me: 获取当前用户信息
+- PUT /me: 更新当前用户信息
+- PUT /me/password: 修改密码
+- GET /<user_id>: 获取指定用户信息（管理员）
+- PUT /<user_id>: 更新指定用户信息（管理员）
+- PUT /<user_id>/toggle-active: 启停用户账户（超级管理员）
+- PUT /<user_id>/reset-password: 重置用户密码（超级管理员）
+"""
+
 from flask import Blueprint, request, jsonify
 
 from app.security.auth import login_required, admin_required, super_admin_required

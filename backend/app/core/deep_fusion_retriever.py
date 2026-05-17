@@ -1,3 +1,25 @@
+"""
+深度融合检索模块
+
+本模块实现了多路检索融合策略，是RAG检索的核心组件。
+
+创新点：
+1. 四路检索：向量检索 + BM25检索 + 知识图谱检索 + GraphRAG社区检索
+2. RRF融合排序：基于排名的融合策略，无需归一化
+3. 动态权重：根据查询类型自动调整各路检索的权重
+4. 多级缓存：L1本地内存 + L2 Redis，热点查询<200ms
+5. 长文档支持：千页级文档的全局索引检索
+6. Self-RAG纠正：检索结果相关性不足时自动纠正和重检索
+
+RRF核心公式: RRF_score(d) = sum(w_i / (k + rank_i(d)))
+k=60是经验值，防止排名靠前的结果权重过大
+
+为什么选择RRF而不是加权融合：
+1. 无需归一化：不同检索系统的分数范围不同
+2. 鲁棒性：对异常值不敏感
+3. 简单高效：只需排名信息
+"""
+
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Dict, List, Optional, Tuple
@@ -40,37 +62,65 @@ class DeepFusionRetriever(SingletonService):
     """
 
     def initialize(self):
+        """初始化深度融合检索器
+
+        初始化各核心组件和可选增强组件：
+        - 核心组件：向量存储、BM25索引、知识图谱、嵌入管理器、查询改写器、结果重排序器
+        - 可选增强：GraphRAG社区检索、多级缓存、长文档处理、自适应权重、降级管理、加密服务
+        """
+        # === 核心检索组件 ===
+        # _vector_store: 向量存储，用于语义检索
         self._vector_store = VectorStore.get_instance()
+        # _bm25_index: BM25倒排索引，用于关键词检索
         self._bm25_index = BM25Index.get_instance()
+        # _knowledge_graph: 知识图谱，用于实体关系检索
         self._knowledge_graph = KnowledgeGraph.get_instance()
+        # _embedding_manager: 嵌入管理器，用于文本向量化
         self._embedding_manager = EmbeddingManager.get_instance()
+        # _query_rewriter: 查询改写器，用于查询扩展和HyDE
         self._query_rewriter = QueryRewriter.get_instance()
+        # _result_reranker: 结果重排序器，用于精排
         self._result_reranker = ResultReranker.get_instance()
+
+        # === L1本地缓存 ===
+        # 容量1024条，TTL 180秒
         self._cache = LRUCache(capacity=1024, ttl=180)
+
+        # === RRF融合参数 ===
+        # k=60是经验值，来自论文，防止排名靠前的结果权重过大
         self._rrf_k = 60
-        self._enable_rewrite = True
-        self._enable_rerank = True
 
-        self._enable_self_rag = True
-        self._relevance_threshold = 0.5
-        self._max_correction_rounds = 2
-        self._self_rag_max_llm_calls = 2
+        # === 功能开关 ===
+        self._enable_rewrite = True  # 是否启用查询改写
+        self._enable_rerank = True   # 是否启用结果重排序
 
-        self._use_adaptive_weights = True
-        self._adaptive_learner = None
+        # === Self-RAG自评估参数 ===
+        self._enable_self_rag = True          # 是否启用Self-RAG自评估
+        self._relevance_threshold = 0.5       # 相关性阈值，低于此值触发纠正
+        self._max_correction_rounds = 2       # 最大纠正轮数
+        self._self_rag_max_llm_calls = 2      # Self-RAG最大LLM调用次数（控制成本）
 
-        self._graphrag_engine = None
-        self._retrieval_cache = None
-        self._long_doc_processor = None
-        self._use_graphrag = True
-        self._use_multilevel_cache = True
-        self._use_long_doc = True
-        self._degradation_manager = None
-        self._encryption_service = None
+        # === 自适应权重 ===
+        self._use_adaptive_weights = True     # 是否启用自适应权重
+        self._adaptive_learner = None         # 自适应权重学习器实例
 
+        # === 可选增强组件（初始化为None，由各_init方法设置） ===
+        self._graphrag_engine = None          # GraphRAG社区检索引擎
+        self._retrieval_cache = None          # 多级检索缓存（L1本地 + L2 Redis）
+        self._long_doc_processor = None       # 长文档处理器
+        self._use_graphrag = True             # 是否启用GraphRAG
+        self._use_multilevel_cache = True     # 是否启用多级缓存
+        self._use_long_doc = True             # 是否启用长文档处理
+        self._degradation_manager = None      # 降级管理器
+        self._encryption_service = None       # 文档加密服务
+
+        # === 并行检索线程池 ===
+        # max_workers=4：对应四路检索（向量、BM25、KG、GraphRAG）
         self._parallel_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="retriever")
+        # 每路检索的超时时间（秒）
         self._retrieval_timeout_seconds = 5.0
 
+        # === 初始化可选增强组件 ===
         self._init_graphrag()
         self._init_retrieval_cache()
         self._init_long_doc_processor()
@@ -85,22 +135,36 @@ class DeepFusionRetriever(SingletonService):
         )
 
     def _init_graphrag(self) -> None:
-        """初始化GraphRAG引擎"""
+        """初始化GraphRAG引擎
+
+        GraphRAG基于社区检测和摘要生成，补足向量检索的全局性不足。
+        适用于全局性问题（如"整体趋势"、"核心主题"等）。
+        初始化失败时自动降级，不影响其他检索路径。
+        """
         try:
             from app.core.graphrag_engine import GraphRAGEngine
             self._graphrag_engine = GraphRAGEngine.get_instance()
             self._use_graphrag = True
         except Exception as e:
+            # 初始化失败，关闭GraphRAG检索，其他三路检索仍可正常工作
             logger.warning("GraphRAG engine init failed: %s", str(e))
             self._use_graphrag = False
             self._graphrag_engine = None
 
     def _init_retrieval_cache(self) -> None:
-        """初始化多级检索缓存"""
+        """初始化多级检索缓存
+
+        缓存层级：
+        - L1: 本地LRU内存缓存（始终可用）
+        - L2: Redis远程缓存（可选，需要Redis服务）
+
+        Redis配置从环境变量读取，初始化失败时降级为仅L1缓存。
+        """
         try:
             from app.core.retrieval_cache import RetrievalCache
             self._retrieval_cache = RetrievalCache()
 
+            # 从环境变量读取Redis连接配置
             import os
             redis_host = os.environ.get("REDIS_HOST", "localhost")
             redis_port = int(os.environ.get("REDIS_PORT", "6379"))
@@ -113,12 +177,17 @@ class DeepFusionRetriever(SingletonService):
             )
             self._use_multilevel_cache = True
         except Exception as e:
+            # Redis初始化失败，降级为仅L1本地缓存
             logger.warning("Retrieval cache init failed: %s, using LRU only", str(e))
             self._use_multilevel_cache = False
             self._retrieval_cache = None
 
     def _init_long_doc_processor(self) -> None:
-        """初始化长文档处理器"""
+        """初始化长文档处理器
+
+        长文档处理器用于处理千页级文档，基于全局索引实现快速定位。
+        初始化失败时自动降级，不影响常规文档检索。
+        """
         try:
             from app.core.long_doc_processor import LongDocumentProcessor
             self._long_doc_processor = LongDocumentProcessor.get_instance()
@@ -129,7 +198,11 @@ class DeepFusionRetriever(SingletonService):
             self._long_doc_processor = None
 
     def _init_adaptive_learner(self) -> None:
-        """初始化自适应权重学习器"""
+        """初始化自适应权重学习器
+
+        自适应权重学习器根据历史检索效果动态调整各路检索的权重，
+        替代静态的规则权重。初始化失败时降级为规则权重。
+        """
         try:
             from app.core.adaptive_weight_learner import AdaptiveWeightLearner
             self._adaptive_learner = AdaptiveWeightLearner.get_instance()
@@ -140,7 +213,14 @@ class DeepFusionRetriever(SingletonService):
             self._adaptive_learner = None
 
     def _init_degradation_manager(self) -> None:
-        """初始化降级管理器，注册各检索依赖的降级策略"""
+        """初始化降级管理器，注册各检索依赖的降级策略
+
+        降级策略用于在某个依赖服务故障时自动降级：
+        - MilvusDegradationStrategy: 向量存储故障时的降级策略
+        - Neo4jDegradationStrategy: 知识图谱故障时的降级策略
+        - RedisDegradationStrategy: 缓存服务故障时的降级策略
+        - EmbeddingDegradationStrategy: 嵌入服务故障时的降级策略
+        """
         try:
             from app.core.degradation_manager import DegradationManager
             from app.core.degradation_strategies import (
@@ -150,6 +230,7 @@ class DeepFusionRetriever(SingletonService):
                 EmbeddingDegradationStrategy,
             )
             self._degradation_manager = DegradationManager()
+            # 注册各依赖服务的降级策略
             self._degradation_manager.register_dependency("vector", MilvusDegradationStrategy())
             self._degradation_manager.register_dependency("kg", Neo4jDegradationStrategy())
             self._degradation_manager.register_dependency("cache", RedisDegradationStrategy())
@@ -159,11 +240,17 @@ class DeepFusionRetriever(SingletonService):
             self._degradation_manager = None
 
     def _init_encryption_service(self) -> None:
-        """初始化文档加密服务"""
+        """初始化文档加密服务
+
+        用于对存储在向量库和索引中的文档内容进行加密/解密，
+        保护敏感数据。默认关闭，需通过环境变量ENCRYPTION_ENABLED=true开启。
+        """
         try:
             from app.core.encryption_service import EncryptionService
             import os
+            # 主密钥，生产环境必须更换
             master_key = os.environ.get("ENCRYPTION_MASTER_KEY", "default-dev-key-change-in-prod")
+            # 是否启用加密，默认关闭
             enabled = os.environ.get("ENCRYPTION_ENABLED", "false").lower() == "true"
             self._encryption_service = EncryptionService(master_key=master_key, enabled=enabled)
         except Exception as e:
@@ -171,7 +258,14 @@ class DeepFusionRetriever(SingletonService):
             self._encryption_service = None
 
     def _register_strategies(self) -> None:
-        """注册检索策略到策略注册表"""
+        """注册检索策略到策略注册表
+
+        将四路检索策略注册到全局策略注册表，供并行检索时使用：
+        - VectorRetrievalStrategy: 向量语义检索
+        - BM25RetrievalStrategy: BM25关键词检索
+        - KGRetrievalStrategy: 知识图谱实体关系检索
+        - GraphRAGRetrievalStrategy: GraphRAG社区摘要检索
+        """
         from app.core.retrieval_strategies import (
             StrategyRegistry,
             VectorRetrievalStrategy,
@@ -180,18 +274,23 @@ class DeepFusionRetriever(SingletonService):
             GraphRAGRetrievalStrategy,
         )
 
+        # 清除旧注册，避免重复注册
         StrategyRegistry.clear()
 
+        # 注册向量检索策略
         StrategyRegistry.register(VectorRetrievalStrategy(
             vector_store=self._vector_store,
             embedding_manager=self._embedding_manager,
         ))
+        # 注册BM25检索策略
         StrategyRegistry.register(BM25RetrievalStrategy(
             bm25_index=self._bm25_index,
         ))
+        # 注册知识图谱检索策略
         StrategyRegistry.register(KGRetrievalStrategy(
             knowledge_graph=self._knowledge_graph,
         ))
+        # 注册GraphRAG社区检索策略
         StrategyRegistry.register(GraphRAGRetrievalStrategy(
             graphrag_engine=self._graphrag_engine,
         ))
@@ -200,6 +299,11 @@ class DeepFusionRetriever(SingletonService):
         logger.info("Registered retrieval strategies: %s", available)
 
     def configure(self, rrf_k: int = 60) -> None:
+        """配置RRF融合参数
+
+        Args:
+            rrf_k: RRF平滑常数，默认60。k越小排名靠前的结果权重越大，k越大排名差异影响被稀释。
+        """
         self._rrf_k = rrf_k
 
     def invalidate_cache(self, knowledge_base_id: str) -> None:
@@ -266,28 +370,55 @@ class DeepFusionRetriever(SingletonService):
         use_graphrag: bool = True,
         filter_metadata: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
-        """retrieve的实际实现"""
+        """retrieve的实际实现
+
+        完整检索流程：
+        1. 缓存查询（L1本地 -> L2 Redis）
+        2. 权重计算（自适应权重 或 动态规则权重）
+        3. 查询改写（HyDE/查询扩展/查询分解）
+        4. 并行多路检索（向量 + BM25 + KG + GraphRAG）
+        5. 扩展查询补充检索
+        6. 伪文档检索（HyDE，短查询时触发）
+        7. RRF融合排序
+        8. 文档ID过滤
+        9. 结果重排序
+        10. Self-RAG自评估与纠正
+        11. 缓存写入
+        12. 自适应权重记录
+        13. 结果解密
+        """
+        # 记录总耗时起始时间
         _total_start = time.monotonic()
 
+        # 生成缓存键：包含知识库ID、查询、top_k、功能开关和过滤条件
         cache_key = self._generate_cache_key(
             knowledge_base_id, query, top_k, use_knowledge_graph, use_graphrag,
         ) + f":filter:{str(filter_metadata)}"
 
+        # === 步骤1：缓存查询 ===
+        # 先查L2 Redis缓存
         if self._use_multilevel_cache and self._retrieval_cache:
             cached = self._retrieval_cache.get(cache_key)
             if cached is not None:
                 return cached
 
+        # 再查L1本地缓存
         cached = self._cache.get(cache_key)
         if cached is not None:
             return cached
 
+        # === 步骤2：权重计算 ===
         if weights is None:
             if self._use_adaptive_weights and self._adaptive_learner:
+                # 优先使用自适应权重（基于历史检索效果学习）
                 weights = self._adaptive_learner.get_weights(query, use_graphrag)
             else:
+                # 降级为动态规则权重（基于查询特征判断）
                 weights = self._get_dynamic_weights(query, use_graphrag)
 
+        # === 步骤3：查询改写 ===
+        # search_query: 改写后的查询（可能和原查询相同）
+        # expanded_queries: 扩展查询列表（同义查询）
         search_query = query
         expanded_queries = []
 
@@ -302,10 +433,12 @@ class DeepFusionRetriever(SingletonService):
                 query[:50], search_query[:50], rewrite_result.get("strategy"), _rewrite_ms,
             )
 
+        # === 步骤4：并行多路检索 ===
         result_lists = []
 
         from app.core.retrieval_strategies import StrategyRegistry
 
+        # 获取当前可用的检索策略（某些策略可能因初始化失败而不可用）
         available_strategies = StrategyRegistry.get_available()
 
         _parallel_start = time.monotonic()
@@ -316,6 +449,9 @@ class DeepFusionRetriever(SingletonService):
         _parallel_ms = (time.monotonic() - _parallel_start) * 1000
         logger.debug("Parallel retrieval completed in %.1fms, %d result lists", _parallel_ms, len(result_lists))
 
+        # === 步骤5：扩展查询补充检索 ===
+        # 对每个扩展查询，分别执行向量检索和BM25检索
+        # 权重乘以0.5，因为扩展查询的可信度低于原始查询
         for eq in expanded_queries[:3]:
             if "vector" in available_strategies:
                 eq_vector = available_strategies["vector"].retrieve(
@@ -329,6 +465,9 @@ class DeepFusionRetriever(SingletonService):
                 if eq_bm25:
                     result_lists.append(("bm25_expanded", eq_bm25, weights.get("bm25", 0.25) * 0.5))
 
+        # === 步骤6：伪文档检索（HyDE策略） ===
+        # 当原始查询较短（<10字符）时，生成伪文档进行向量检索
+        # 伪文档是LLM生成的"假设性回答"，用于提升短查询的检索效果
         if enable_rewrite and self._enable_rewrite and len(query) < 10:
             pseudo_doc = self._query_rewriter.expand_query(query, include_pseudo_doc=True).get("pseudo_document")
             if pseudo_doc and "vector" in available_strategies:
@@ -337,24 +476,33 @@ class DeepFusionRetriever(SingletonService):
                     filter_metadata=filter_metadata,
                 )
                 if pseudo_vector:
+                    # 伪文档权重更低（*0.3），因为其内容是假设性的
                     result_lists.append(("vector_pseudo", pseudo_vector, weights.get("vector", 0.4) * 0.3))
 
+        # 所有检索路径都没有结果，直接返回空列表
         if not result_lists:
             return []
 
+        # === 步骤7：RRF融合排序 ===
         _fuse_start = time.monotonic()
+        # 融合时取top_k*2，为后续重排序留出余量
         fused_results = self._reciprocal_rank_fusion(result_lists, top_k * 2)
         _fuse_ms = (time.monotonic() - _fuse_start) * 1000
         logger.debug("RRF fusion completed in %.1fms", _fuse_ms)
 
+        # === 步骤8：文档ID过滤 ===
+        # 支持按document_id精确过滤和$in批量过滤
         if filter_metadata and "document_id" in filter_metadata:
             doc_id_filter = filter_metadata["document_id"]
             if isinstance(doc_id_filter, dict) and "$in" in doc_id_filter:
+                # $in操作符：只保留指定文档ID列表中的结果
                 allowed_ids = set(doc_id_filter["$in"])
                 fused_results = [r for r in fused_results if r.get("metadata", {}).get("document_id") in allowed_ids]
             elif isinstance(doc_id_filter, str):
+                # 精确匹配：只保留指定文档ID的结果
                 fused_results = [r for r in fused_results if r.get("metadata", {}).get("document_id") == doc_id_filter]
 
+        # === 步骤9：结果重排序 ===
         if self._enable_rerank and fused_results:
             _rerank_start = time.monotonic()
             fused_results = self._result_reranker.rerank(
@@ -366,6 +514,7 @@ class DeepFusionRetriever(SingletonService):
             _rerank_ms = (time.monotonic() - _rerank_start) * 1000
             logger.debug("Rerank completed in %.1fms", _rerank_ms)
 
+        # === 步骤10：Self-RAG自评估与纠正 ===
         if self._enable_self_rag and fused_results:
             _self_rag_start = time.monotonic()
             fused_results = self._self_rag_loop(
@@ -376,11 +525,15 @@ class DeepFusionRetriever(SingletonService):
             _self_rag_ms = (time.monotonic() - _self_rag_start) * 1000
             logger.debug("Self-RAG completed in %.1fms", _self_rag_ms)
 
+        # === 步骤11：缓存写入 ===
+        # 写入L2 Redis缓存
         if self._use_multilevel_cache and self._retrieval_cache:
             self._retrieval_cache.put(cache_key, fused_results)
-
+        # 写入L1本地缓存
         self._cache.put(cache_key, fused_results)
 
+        # === 步骤12：自适应权重记录 ===
+        # 记录本次检索的来源和结果，供自适应学习器优化权重
         if self._use_adaptive_weights and self._adaptive_learner:
             source_list = [r.get("source", "unknown") for r in fused_results[:top_k]]
             result_ids = [r.get("id", "") for r in fused_results[:top_k]]
@@ -391,8 +544,11 @@ class DeepFusionRetriever(SingletonService):
                 result_ids=result_ids,
             )
 
+        # === 步骤13：结果解密 ===
+        # 如果启用了加密，需要解密后返回
         fused_results = self._decrypt_results(fused_results, knowledge_base_id)
 
+        # 记录总耗时
         _total_ms = (time.monotonic() - _total_start) * 1000
         logger.info(
             "Retrieval completed: kb=%s, query='%s', total=%.1fms, parallel=%.1fms, fuse=%.1fms, results=%d",
@@ -434,6 +590,7 @@ class DeepFusionRetriever(SingletonService):
         """
         futures = {}
 
+        # 提交向量检索任务
         if "vector" in available_strategies:
             vector_strategy = available_strategies["vector"]
             future = self._parallel_executor.submit(
@@ -443,6 +600,7 @@ class DeepFusionRetriever(SingletonService):
             )
             futures[future] = "vector"
 
+        # 提交BM25检索任务
         if "bm25" in available_strategies:
             bm25_strategy = available_strategies["bm25"]
             future = self._parallel_executor.submit(
@@ -452,8 +610,10 @@ class DeepFusionRetriever(SingletonService):
             )
             futures[future] = "bm25"
 
+        # 提交知识图谱检索任务（需检查降级状态）
         if use_knowledge_graph and "kg" in available_strategies:
             if self._degradation_manager and self._degradation_manager.is_degraded("kg"):
+                # 知识图谱已降级，跳过
                 logger.info("KG retrieval skipped due to degradation")
             else:
                 kg_strategy = available_strategies["kg"]
@@ -464,6 +624,7 @@ class DeepFusionRetriever(SingletonService):
                 )
                 futures[future] = "kg"
 
+        # 提交GraphRAG社区检索任务
         if use_graphrag and self._use_graphrag and "graphrag" in available_strategies:
             graphrag_strategy = available_strategies["graphrag"]
             future = self._parallel_executor.submit(
@@ -473,9 +634,12 @@ class DeepFusionRetriever(SingletonService):
             )
             futures[future] = "graphrag"
 
+        # 收集各路检索结果
         result_lists = []
+        # 每路检索的超时时间 = 总超时 / 检索路数
         per_path_timeout = self._retrieval_timeout_seconds / max(len(futures), 1)
 
+        # 等待所有检索任务完成，超时的自动跳过
         for future in as_completed(futures, timeout=self._retrieval_timeout_seconds):
             source_name = futures[future]
             try:
@@ -496,17 +660,27 @@ class DeepFusionRetriever(SingletonService):
         weights: Dict[str, float],
         filter_metadata: Optional[Dict[str, Any]],
     ) -> Optional[Tuple[str, List[Dict[str, Any]], float]]:
-        """向量检索的安全包装，捕获异常并处理降级"""
+        """向量检索的安全包装，捕获异常并处理降级
+
+        向量检索失败时，通过降级管理器记录故障，可能触发降级。
+        检索成功时，尝试恢复已降级的向量服务。
+
+        Returns:
+            (source_name, results, weight) 元组，失败返回None
+        """
         try:
+            # 请求top_k*2个结果，为后续融合和重排序留出余量
             vector_results = vector_strategy.retrieve(
                 knowledge_base_id, search_query, top_k * 2,
                 filter_metadata=filter_metadata,
             )
             if vector_results:
+                # 检索成功，尝试恢复已降级的向量服务
                 if self._degradation_manager and self._degradation_manager.is_degraded("vector"):
                     self._degradation_manager.try_recover("vector")
                 return ("vector", vector_results, weights.get("vector", 0.4))
         except Exception as e:
+            # 检索失败，通知降级管理器检查是否需要降级
             logger.warning("Vector retrieval failed: %s", str(e))
             if self._degradation_manager:
                 self._degradation_manager.check_and_degrade("vector", e)
@@ -521,7 +695,14 @@ class DeepFusionRetriever(SingletonService):
         weights: Dict[str, float],
         filter_metadata: Optional[Dict[str, Any]],
     ) -> Optional[Tuple[str, List[Dict[str, Any]], float]]:
-        """BM25检索的安全包装"""
+        """BM25检索的安全包装
+
+        BM25是基于词频的稀疏检索，对精确关键词匹配效果好。
+        失败时不触发降级（BM25不是核心依赖）。
+
+        Returns:
+            (source_name, results, weight) 元组，失败返回None
+        """
         try:
             bm25_results = bm25_strategy.retrieve(
                 knowledge_base_id, search_query, top_k * 2,
@@ -542,7 +723,14 @@ class DeepFusionRetriever(SingletonService):
         weights: Dict[str, float],
         filter_metadata: Optional[Dict[str, Any]],
     ) -> Optional[Tuple[str, List[Dict[str, Any]], float]]:
-        """知识图谱检索的安全包装"""
+        """知识图谱检索的安全包装
+
+        知识图谱检索基于实体关系匹配，适合结构化知识查询。
+        失败时通知降级管理器，可能触发Neo4j降级。
+
+        Returns:
+            (source_name, results, weight) 元组，失败返回None
+        """
         try:
             kg_results = kg_strategy.retrieve(
                 knowledge_base_id, search_query, top_k * 2,
@@ -565,7 +753,14 @@ class DeepFusionRetriever(SingletonService):
         weights: Dict[str, float],
         filter_metadata: Optional[Dict[str, Any]],
     ) -> Optional[Tuple[str, List[Dict[str, Any]], float]]:
-        """GraphRAG检索的安全包装"""
+        """GraphRAG社区检索的安全包装
+
+        GraphRAG基于社区摘要的语义匹配，补足向量检索的全局性不足。
+        适用于全局性问题（如"整体趋势"、"核心主题"等）。
+
+        Returns:
+            (source_name, results, weight) 元组，失败返回None
+        """
         try:
             graphrag_results = graphrag_strategy.retrieve(
                 knowledge_base_id, search_query, top_k,
@@ -578,7 +773,18 @@ class DeepFusionRetriever(SingletonService):
         return None
 
     def _encrypt_content(self, content: str, kb_id: str) -> str:
-        """加密文档内容"""
+        """加密文档内容
+
+        使用加密服务对文档内容进行加密，确保存储在向量库和索引中的数据安全。
+        加密失败时返回原始内容，不影响正常流程。
+
+        Args:
+            content: 原始文档内容
+            kb_id: 知识库ID，用作加密密钥的派生参数
+
+        Returns:
+            加密后的内容，或加密失败时的原始内容
+        """
         if not self._encryption_service or not content:
             return content
         try:
@@ -588,7 +794,18 @@ class DeepFusionRetriever(SingletonService):
             return content
 
     def _decrypt_results(self, results: List[Dict[str, Any]], kb_id: str) -> List[Dict[str, Any]]:
-        """解密检索结果中的内容"""
+        """解密检索结果中的内容
+
+        对检索结果中的加密内容进行解密，返回明文内容供LLM使用。
+        解密失败时保留加密内容，不影响结果返回。
+
+        Args:
+            results: 检索结果列表
+            kb_id: 知识库ID，用作解密密钥的派生参数
+
+        Returns:
+            解密后的检索结果列表
+        """
         if not self._encryption_service or not results:
             return results
         decrypted = []
@@ -607,6 +824,11 @@ class DeepFusionRetriever(SingletonService):
         self, knowledge_base_id: str, query: str, top_k: int,
         filter_metadata: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
+        """向量语义检索
+
+        将查询文本向量化后，在向量存储中搜索最相似的文档。
+        用于纠正策略中的补充检索。
+        """
         from app.core.tracing import Span
         with Span("retriever.vector_search", attributes={"kb_id": knowledge_base_id}):
             try:
@@ -623,6 +845,11 @@ class DeepFusionRetriever(SingletonService):
         self, knowledge_base_id: str, query: str, top_k: int,
         filter_metadata: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
+        """BM25关键词检索
+
+        基于词频和逆文档频率的稀疏检索，适合精确关键词匹配。
+        用于纠正策略中的补充检索。
+        """
         from app.core.tracing import Span
         with Span("retriever.bm25_search", attributes={"kb_id": knowledge_base_id}):
             try:
@@ -635,6 +862,11 @@ class DeepFusionRetriever(SingletonService):
         self, knowledge_base_id: str, query: str, top_k: int,
         filter_metadata: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
+        """知识图谱实体关系检索
+
+        基于实体关系匹配的检索，适合结构化知识查询。
+        用于纠正策略中的补充检索。
+        """
         from app.core.tracing import Span
         with Span("retriever.kg_search", attributes={"kb_id": knowledge_base_id}):
             try:
@@ -674,7 +906,21 @@ class DeepFusionRetriever(SingletonService):
         use_knowledge_graph: bool,
         use_graphrag: bool,
     ) -> str:
-        """生成缓存键"""
+        """生成缓存键
+
+        优先使用多级缓存的键生成方法（包含更丰富的哈希信息），
+        降级时使用简单的字符串拼接。
+
+        Args:
+            knowledge_base_id: 知识库ID
+            query: 查询文本
+            top_k: 返回结果数量
+            use_knowledge_graph: 是否启用知识图谱
+            use_graphrag: 是否启用GraphRAG
+
+        Returns:
+            缓存键字符串
+        """
         if getattr(self, "_use_multilevel_cache", False) and getattr(self, "_retrieval_cache", None):
             return self._retrieval_cache.generate_key(
                 knowledge_base_id, query, top_k,
@@ -710,9 +956,11 @@ class DeepFusionRetriever(SingletonService):
         """
         doc_scores: Dict[str, Dict] = {}
 
+        # 遍历每路检索结果，计算RRF分数
         for source_name, results, weight in result_lists:
             for rank, doc in enumerate(results, start=1):
                 doc_id = doc["id"]
+                # RRF公式：score = weight / (k + rank)
                 rrf_score = weight / (self._rrf_k + rank)
 
                 if doc_id not in doc_scores:
@@ -723,13 +971,18 @@ class DeepFusionRetriever(SingletonService):
                         "score": 0.0,
                         "sources": [],
                     }
+                # 累加RRF分数（同一文档被多路检索命中时分数更高）
                 doc_scores[doc_id]["score"] += rrf_score
+                # 记录命中该文档的检索来源
                 doc_scores[doc_id]["sources"].append(source_name)
 
+        # 按RRF分数降序排列
         sorted_results = sorted(
             doc_scores.values(), key=lambda x: x["score"], reverse=True
         )
 
+        # 使用P90百分位归一化分数到[0, 1]范围
+        # 相比最大值归一化，P90归一化不受极端值影响
         if sorted_results:
             scores = [r["score"] for r in sorted_results]
             p90_score = self._percentile(scores, 90)
@@ -776,30 +1029,43 @@ class DeepFusionRetriever(SingletonService):
         语义查询（概念、方法、描述）：提高向量权重
         全局查询（趋势、整体、总结）：提高GraphRAG权重
         混合查询：使用默认平衡参数
+
+        权重分配逻辑：
+        - 全局查询：graphrag=0.5（社区摘要擅长全局信息），vector=0.2，bm25=0.15，kg=0.15
+        - 精确查询：bm25=0.45（关键词匹配最有效），vector=0.25，kg=0.2，graphrag=0.1
+        - 长查询(>20字符)：vector=0.5（语义理解更重要），bm25=0.15，kg=0.15，graphrag=0.2
+        - 默认：vector=0.4，bm25=0.25，kg=0.15，graphrag=0.2
         """
         import re
 
+        # 精确查询模式：日期格式、编号格式、ID/代码关键词
         precise_patterns = [
-            r"\d{4}[-/]\d{2}[-/]\d{2}",
-            r"[A-Z]{2,}-\d+",
-            r"编号|序号|ID|代码",
+            r"\d{4}[-/]\d{2}[-/]\d{2}",  # 日期格式：2024-01-15
+            r"[A-Z]{2,}-\d+",              # 编号格式：PRJ-123
+            r"编号|序号|ID|代码",            # 中文精确查询关键词
         ]
 
+        # 全局查询模式：涉及整体趋势、总结概括的问题
         global_patterns = [
             r"整体|全局|总体|趋势|总结|概括|概述|核心主题",
             r"主要.*有哪些|关键.*是什么|整体.*如何",
         ]
 
+        # 判断查询类型
         is_precise = any(re.search(p, query) for p in precise_patterns)
         is_global = any(re.search(p, query) for p in global_patterns)
 
         if is_global and use_graphrag:
+            # 全局查询：GraphRAG社区摘要最擅长回答全局性问题
             return {"vector": 0.2, "bm25": 0.15, "kg": 0.15, "graphrag": 0.5}
         elif is_precise:
+            # 精确查询：BM25关键词匹配最有效
             return {"vector": 0.25, "bm25": 0.45, "kg": 0.2, "graphrag": 0.1}
         elif len(query) > 20:
+            # 长查询：语义理解更重要，向量检索权重最高
             return {"vector": 0.5, "bm25": 0.15, "kg": 0.15, "graphrag": 0.2}
         else:
+            # 默认：平衡各路检索
             return {"vector": 0.4, "bm25": 0.25, "kg": 0.15, "graphrag": 0.2}
 
     def _self_rag_loop(
@@ -826,6 +1092,11 @@ class DeepFusionRetriever(SingletonService):
         4. 重新评估纠正后的结果
         5. 重复直到相关性达标或达到最大纠正轮数
 
+        LLM调用次数控制：
+        - 每轮评估消耗1次LLM调用
+        - 纠正后再次评估消耗1次LLM调用
+        - 总LLM调用次数不超过 _self_rag_max_llm_calls（默认2次）
+
         Args:
             knowledge_base_id: 知识库ID
             query: 用户查询
@@ -839,10 +1110,13 @@ class DeepFusionRetriever(SingletonService):
         Returns:
             纠正后的检索结果列表
         """
+        # current_results: 当前检索结果（每轮纠正后更新）
         current_results = results
+        # llm_call_count: LLM调用计数，用于控制成本
         llm_call_count = 0
 
         for round_num in range(self._max_correction_rounds):
+            # 检查LLM调用次数是否达到上限
             if llm_call_count >= self._self_rag_max_llm_calls:
                 logger.info(
                     "Self-RAG stopped: LLM call limit reached (%d calls), returning current results",
@@ -850,6 +1124,7 @@ class DeepFusionRetriever(SingletonService):
                 )
                 return current_results
 
+            # 评估当前检索结果的相关性
             relevance_score, reason = self._evaluate_relevance(query, current_results)
             llm_call_count += 1
 
@@ -858,6 +1133,7 @@ class DeepFusionRetriever(SingletonService):
                 round_num + 1, relevance_score, self._relevance_threshold, reason, llm_call_count,
             )
 
+            # 相关性达标，直接返回
             if relevance_score >= self._relevance_threshold:
                 logger.info(
                     "Self-RAG passed at round %d: score=%.2f",
@@ -865,6 +1141,7 @@ class DeepFusionRetriever(SingletonService):
                 )
                 return current_results
 
+            # 相关性不足，触发纠正检索
             current_results = self._corrective_retrieve(
                 knowledge_base_id=knowledge_base_id,
                 query=query,
@@ -878,6 +1155,7 @@ class DeepFusionRetriever(SingletonService):
                 filter_metadata=filter_metadata,
             )
 
+            # 纠正后再次评估（如果LLM调用次数未达上限）
             if llm_call_count < self._self_rag_max_llm_calls:
                 final_score, final_reason = self._evaluate_relevance(query, current_results)
                 llm_call_count += 1
@@ -921,23 +1199,30 @@ class DeepFusionRetriever(SingletonService):
         if not results:
             return 0.0, "no_results"
 
+        # 提取前5个检索结果的内容，截取前300字符
         top_contents = []
         for i, r in enumerate(results[:5]):
             content = r.get("content", "")
             if content:
                 top_contents.append(f"[文档{i+1}]: {content[:300]}")
 
+        # 如果所有结果都没有内容，返回0分
         if not top_contents:
             return 0.0, "empty_content"
 
+        # 拼接文档内容文本
         docs_text = "\n".join(top_contents)
 
+        # 获取LLM客户端
         llm = self._get_llm_client()
         if llm is None:
+            # LLM不可用，降级为基于规则的评估：
+            # 计算前5个结果的平均分数，归一化到[0,1]范围
             avg_score = sum(r.get("score", 0) for r in results[:5]) / min(len(results), 5)
             normalized = min(avg_score / 2.0, 1.0)
             return normalized, "rule_based"
 
+        # 构建LLM评估提示词，要求从三个维度评估并输出结构化结果
         prompt = (
             "请评估以下检索结果与用户查询的相关性。\n\n"
             "用户查询：{query}\n\n"
@@ -955,14 +1240,16 @@ class DeepFusionRetriever(SingletonService):
         ).format(query=query, docs=docs_text)
 
         try:
+            # 调用LLM进行相关性评估
             response = llm.chat(
                 messages=[{"role": "user", "content": prompt}],
-                temperature=0.0,
-                max_tokens=150,
+                temperature=0.0,  # 温度为0，确保评估结果稳定
+                max_tokens=150,   # 限制输出长度，降低成本
             )
             content = response.get("content", "").strip()
             return self._parse_relevance_score(content)
         except Exception as e:
+            # LLM调用失败，降级为基于规则的评估
             logger.error("Self-RAG relevance evaluation failed: %s", str(e))
             avg_score = sum(r.get("score", 0) for r in results[:5]) / min(len(results), 5)
             normalized = min(avg_score / 2.0, 1.0)
@@ -972,6 +1259,12 @@ class DeepFusionRetriever(SingletonService):
     def _parse_relevance_score(content: str) -> Tuple[float, str]:
         """
         解析LLM返回的相关性评分
+
+        解析逻辑：
+        1. 优先解析"综合"分数
+        2. 如果没有"综合"分数，取"相关性"、"充分性"、"可信度"三个维度的平均值
+        3. 分数限制在[0, 1]范围
+        4. 解析"原因"字段
 
         Args:
             content: LLM返回的评分文本
@@ -984,10 +1277,12 @@ class DeepFusionRetriever(SingletonService):
         score = 0.0
         reason = "parsed"
 
+        # 优先解析"综合"分数
         overall_match = re.search(r"综合\s*[:：]\s*([0-1]?\.\d+)", content)
         if overall_match:
             score = float(overall_match.group(1))
         else:
+            # 没有"综合"分数，取三个维度的平均值
             scores = []
             for dim in ["相关性", "充分性", "可信度"]:
                 dim_match = re.search(rf"{dim}\s*[:：]\s*([0-1]?\.\d+)", content)
@@ -996,11 +1291,13 @@ class DeepFusionRetriever(SingletonService):
             if scores:
                 score = sum(scores) / len(scores)
 
+        # 限制分数在[0, 1]范围
         score = max(0.0, min(1.0, score))
 
+        # 解析原因
         reason_match = re.search(r"原因\s*[:：]\s*(.+)", content)
         if reason_match:
-            reason = reason_match.group(1).strip()[:100]
+            reason = reason_match.group(1).strip()[:100]  # 截取前100字符
 
         return score, reason
 
@@ -1022,10 +1319,13 @@ class DeepFusionRetriever(SingletonService):
 
         当检索结果相关性不足时，触发纠正策略重新检索。
 
-        纠正策略：
-        - 策略A：Query Expansion - 生成2-3个同义查询重新检索，合并结果
-        - 策略B：切换检索模式 - 向量检索不足则补充BM25关键词检索
-        - 策略C：降级回答 - 明确告知用户"未找到相关信息"，避免幻觉
+        纠正策略选择逻辑：
+        - score >= 0.3（部分相关）：先尝试策略A（查询扩展），再尝试策略B（切换检索模式）
+        - score < 0.3（几乎不相关）：直接使用策略C（降级回答）
+
+        策略A：Query Expansion - 生成2-3个同义查询重新检索，合并结果
+        策略B：切换检索模式 - 向量检索不足则补充BM25关键词检索
+        策略C：降级回答 - 明确告知用户"未找到相关信息"，避免幻觉
 
         Args:
             knowledge_base_id: 知识库ID
@@ -1042,6 +1342,7 @@ class DeepFusionRetriever(SingletonService):
         Returns:
             纠正后的检索结果列表
         """
+        # 相关性已达标，无需纠正
         if relevance_score >= self._relevance_threshold:
             return original_results
 
@@ -1053,25 +1354,30 @@ class DeepFusionRetriever(SingletonService):
         corrected_results = list(original_results)
 
         if relevance_score >= 0.3:
+            # 部分相关：先尝试查询扩展
             corrected_results = self._strategy_query_expansion(
                 knowledge_base_id, query, corrected_results, top_k,
                 use_knowledge_graph, use_graphrag, weights,
                 filter_metadata=filter_metadata,
             )
 
+            # 查询扩展后重新评估
             if self._evaluate_relevance(query, corrected_results)[0] >= self._relevance_threshold:
                 logger.info("Self-RAG correction succeeded via query expansion")
                 return corrected_results
 
+            # 查询扩展不够，再尝试切换检索模式
             corrected_results = self._strategy_switch_retrieval(
                 knowledge_base_id, query, corrected_results, top_k, weights,
                 filter_metadata=filter_metadata,
             )
 
+            # 切换检索模式后重新评估
             if self._evaluate_relevance(query, corrected_results)[0] >= self._relevance_threshold:
                 logger.info("Self-RAG correction succeeded via retrieval switch")
                 return corrected_results
 
+        # 几乎不相关或所有策略都失败：降级回答
         corrected_results = self._strategy_degradation(query, corrected_results)
         logger.info("Self-RAG applied degradation strategy")
         return corrected_results
@@ -1091,7 +1397,15 @@ class DeepFusionRetriever(SingletonService):
         纠正策略A：查询扩展
 
         生成2-3个同义查询重新检索，合并结果去重。
+        适用于原始查询表述不够精确或过于简短的情况。
+
+        流程：
+        1. 使用查询改写器生成同义查询
+        2. 对每个同义查询执行向量检索和BM25检索
+        3. 对每个同义查询执行知识图谱检索（可选）
+        4. 合并所有结果，按分数排序
         """
+        # 生成同义查询
         expanded_queries = self._query_rewriter.corrective_expand(query)
 
         if not expanded_queries:
@@ -1099,9 +1413,11 @@ class DeepFusionRetriever(SingletonService):
 
         logger.info("Query expansion: generated %d alternative queries", len(expanded_queries))
 
+        # existing_ids: 已有结果的文档ID集合，用于去重
         existing_ids = {r["id"] for r in current_results if "id" in r}
         new_results = []
 
+        # 对每个扩展查询执行向量检索和BM25检索
         for eq in expanded_queries[:3]:
             eq_results = self._vector_search(knowledge_base_id, eq, top_k, filter_metadata=filter_metadata)
             for r in eq_results:
@@ -1115,6 +1431,7 @@ class DeepFusionRetriever(SingletonService):
                     new_results.append(r)
                     existing_ids.add(r.get("id"))
 
+        # 对前2个扩展查询执行知识图谱检索
         if use_knowledge_graph:
             for eq in expanded_queries[:2]:
                 eq_kg = self._kg_search(knowledge_base_id, eq, top_k, filter_metadata=filter_metadata)
@@ -1123,6 +1440,7 @@ class DeepFusionRetriever(SingletonService):
                         new_results.append(r)
                         existing_ids.add(r.get("id"))
 
+        # 合并原始结果和新结果，按分数排序
         merged = list(current_results) + new_results
         merged.sort(key=lambda x: x.get("score", 0), reverse=True)
         return merged[:top_k * 2]
@@ -1141,10 +1459,16 @@ class DeepFusionRetriever(SingletonService):
 
         向量检索不足时补充BM25关键词检索，反之亦然。
         同时尝试GraphRAG社区检索补足全局信息。
+
+        切换逻辑：
+        - 当前结果中向量来源少 -> 补充向量检索
+        - 当前结果中BM25来源少 -> 补充BM25检索
+        - 同时尝试GraphRAG社区检索（如果可用）
         """
         existing_ids = {r["id"] for r in current_results if "id" in r}
         new_results = []
 
+        # 统计当前结果中各检索来源的数量
         vector_ids_in_current = sum(
             1 for r in current_results
             if "vector" in r.get("sources", [])
@@ -1154,6 +1478,7 @@ class DeepFusionRetriever(SingletonService):
             if "bm25" in r.get("sources", [])
         )
 
+        # 向量来源少，补充向量检索
         if vector_ids_in_current < bm25_ids_in_current:
             extra_vector = self._vector_search(knowledge_base_id, query, top_k * 2, filter_metadata=filter_metadata)
             for r in extra_vector:
@@ -1161,12 +1486,14 @@ class DeepFusionRetriever(SingletonService):
                     new_results.append(r)
                     existing_ids.add(r.get("id"))
         else:
+            # BM25来源少，补充BM25检索
             extra_bm25 = self._bm25_search(knowledge_base_id, query, top_k * 2, filter_metadata=filter_metadata)
             for r in extra_bm25:
                 if r.get("id") not in existing_ids:
                     new_results.append(r)
                     existing_ids.add(r.get("id"))
 
+        # 尝试GraphRAG社区检索补足全局信息
         if self._use_graphrag and self._graphrag_engine:
             extra_graphrag = self._graphrag_search(knowledge_base_id, query, top_k, filter_metadata=filter_metadata)
             for r in extra_graphrag:
@@ -1174,6 +1501,7 @@ class DeepFusionRetriever(SingletonService):
                     new_results.append(r)
                     existing_ids.add(r.get("id"))
 
+        # 合并结果，按分数排序
         merged = list(current_results) + new_results
         merged.sort(key=lambda x: x.get("score", 0), reverse=True)
         return merged[:top_k * 2]
@@ -1186,8 +1514,13 @@ class DeepFusionRetriever(SingletonService):
         """
         纠正策略C：降级回答
 
-        在检索结果中标记相关性不足，提示LLM避免幻觉。
+        在检索结果中添加降级标记，提示LLM避免幻觉。
+        当所有纠正策略都无法提升相关性时使用。
+
+        降级标记是一个特殊的文档条目，内容为系统提示，
+        告知LLM当前检索结果相关性较低，应明确告知用户。
         """
+        # 创建降级标记文档
         degradation_marker = {
             "id": "degradation_marker",
             "content": (
@@ -1200,10 +1533,15 @@ class DeepFusionRetriever(SingletonService):
             "sources": ["degradation"],
         }
 
+        # 将降级标记追加到结果列表末尾
         return list(current_results) + [degradation_marker]
 
     def _get_llm_client(self):
-        """获取LLM客户端实例用于自评估"""
+        """获取LLM客户端实例用于自评估
+
+        从LLMClient单例获取实例，如果处于mock模式则返回None。
+        用于Self-RAG的相关性评估。
+        """
         try:
             from app.core.llm_client import LLMClient
             llm = LLMClient.get_instance()
@@ -1234,17 +1572,21 @@ class DeepFusionRetriever(SingletonService):
         """
         stats = {}
 
+        # 提取所有文档内容，批量生成向量嵌入
         chunk_contents = [doc.get("content", "") for doc in documents]
         embeddings = self._embedding_manager.get_embeddings(chunk_contents)
 
+        # 对文档内容进行加密，并构建向量存储所需的文档格式
         encrypted_documents = []
         vector_docs = []
         for i, doc in enumerate(documents):
             content = doc.get("content", "")
+            # 加密内容，确保存储安全
             encrypted_content = self._encrypt_content(content, knowledge_base_id)
             encrypted_doc = dict(doc)
             encrypted_doc["content"] = encrypted_content
             encrypted_documents.append(encrypted_doc)
+            # 构建向量文档：包含嵌入向量、加密内容、元数据
             vector_docs.append({
                 "id": doc["id"],
                 "embedding": embeddings[i] if i < len(embeddings) else [],
@@ -1252,12 +1594,15 @@ class DeepFusionRetriever(SingletonService):
                 "metadata": doc.get("metadata", {}),
             })
 
+        # 同步构建向量索引
         added = self._vector_store.add_documents(knowledge_base_id, vector_docs)
         stats["vector_docs"] = added
 
+        # 同步构建BM25索引
         self._bm25_index.build_index(knowledge_base_id, encrypted_documents)
         stats["bm25_docs"] = len(documents)
 
+        # 清除该知识库的缓存（索引更新后旧缓存失效）
         if self._use_multilevel_cache and self._retrieval_cache:
             self._retrieval_cache.invalidate_knowledge_base(knowledge_base_id)
         else:
@@ -1275,10 +1620,15 @@ class DeepFusionRetriever(SingletonService):
         documents: List[Dict[str, Any]],
         stats: Dict[str, Any],
     ) -> None:
-        """异步构建知识图谱、GraphRAG社区、长文档索引"""
+        """异步构建知识图谱、GraphRAG社区、长文档索引
+
+        通过Celery任务队列异步执行，不阻塞主流程。
+        如果Celery不可用，降级为同步执行。
+        """
         try:
             from app.extensions import celery
 
+            # 序列化文档数据，仅保留必要字段
             doc_data = [
                 {
                     "id": doc.get("id", ""),
@@ -1288,12 +1638,14 @@ class DeepFusionRetriever(SingletonService):
                 for doc in documents
             ]
 
+            # 发送异步任务到Celery
             celery.send_task(
                 "tasks.build_index_async",
                 args=[knowledge_base_id, doc_data],
             )
             logger.info("Async index build dispatched for kb_%s", knowledge_base_id)
         except Exception as e:
+            # Celery不可用，降级为同步执行
             logger.warning("Failed to dispatch async index build, running synchronously: %s", str(e))
             self._build_index_sync_fallback(knowledge_base_id, documents, stats)
 
@@ -1303,13 +1655,21 @@ class DeepFusionRetriever(SingletonService):
         documents: List[Dict[str, Any]],
         stats: Dict[str, Any],
     ) -> None:
-        """异步调度失败时的同步降级方案"""
+        """异步调度失败时的同步降级方案
+
+        依次构建知识图谱、GraphRAG社区、长文档索引。
+        每个步骤独立try-catch，单个步骤失败不影响其他步骤。
+        """
+        # 构建知识图谱
         kg_stats = self._knowledge_graph.build_graph(knowledge_base_id, documents)
         stats["knowledge_graph"] = kg_stats
 
+        # 构建GraphRAG社区（如果启用）
         if self._use_graphrag and self._graphrag_engine:
             try:
+                # 先检测社区结构
                 community_stats = self._graphrag_engine.detect_communities(knowledge_base_id)
+                # 再为每个社区生成LLM摘要
                 summary_stats = self._graphrag_engine.generate_summaries(knowledge_base_id)
                 stats["graphrag_communities"] = community_stats.get("community_count", 0)
                 stats["graphrag_summaries"] = summary_stats.get("summary_count", 0)
@@ -1317,10 +1677,12 @@ class DeepFusionRetriever(SingletonService):
                 logger.warning("GraphRAG build failed: %s", str(e))
                 stats["graphrag_communities"] = 0
 
+        # 处理长文档（如果启用）
         if self._use_long_doc and self._long_doc_processor:
             long_doc_count = 0
             for doc in documents:
                 content = doc.get("content", "")
+                # 判断是否为长文档
                 if self._long_doc_processor.is_long_document(content):
                     try:
                         self._long_doc_processor.process_long_document(
@@ -1342,17 +1704,22 @@ class DeepFusionRetriever(SingletonService):
         与 _reciprocal_rank_fusion 不同，此方法接受简单的结果列表，
         每个列表中的文档通过 content 字段去重。
 
+        RRF公式：score(d) = sum(1 / (k + rank_i))，其中k为平滑常数
+
         Args:
             result_lists: 多路检索结果列表
 
         Returns:
             融合排序后的结果列表
         """
+        # doc_scores: 文档ID -> {content, score, source} 的映射
         doc_scores: Dict[str, Dict] = {}
 
         for results in result_lists:
             for rank, doc in enumerate(results, start=1):
+                # 使用content字段作为文档唯一标识
                 doc_id = doc.get("content", doc.get("id", str(rank)))
+                # 计算RRF分数：1/(k+rank)
                 rrf_score = 1.0 / (self._rrf_k + rank)
 
                 if doc_id not in doc_scores:
@@ -1361,15 +1728,21 @@ class DeepFusionRetriever(SingletonService):
                         "score": 0.0,
                         "source": doc.get("source", "unknown"),
                     }
+                # 累加RRF分数
                 doc_scores[doc_id]["score"] += rrf_score
 
+        # 按RRF分数降序排列
         sorted_results = sorted(
             doc_scores.values(), key=lambda x: x["score"], reverse=True
         )
         return sorted_results
 
     def _check_cache(self, query: str, knowledge_base_id: str) -> Optional[List[Dict[str, Any]]]:
-        """检查缓存是否命中"""
+        """检查缓存是否命中
+
+        根据知识库ID和查询生成缓存键，查找L1/L2缓存。
+        命中时直接返回缓存的检索结果，避免重复检索。
+        """
         cache_key = self._generate_cache_key(
             knowledge_base_id, query, 10, False, False
         )
@@ -1377,7 +1750,11 @@ class DeepFusionRetriever(SingletonService):
         return cached
 
     def _get_retrieval_weights(self, query: str) -> Dict[str, float]:
-        """获取检索权重（支持自适应）"""
+        """获取检索权重（支持自适应）
+
+        优先使用自适应学习器根据历史反馈调整权重，
+        如果自适应学习器不可用，则使用动态权重规则。
+        """
         if self._use_adaptive_weights and self._adaptive_learner:
             try:
                 return self._adaptive_learner.update_weights(query)
@@ -1386,7 +1763,11 @@ class DeepFusionRetriever(SingletonService):
         return self._get_dynamic_weights(query, use_graphrag=self._use_graphrag)
 
     def get_cache_stats(self) -> Dict[str, Any]:
-        """获取缓存统计信息"""
+        """获取缓存统计信息
+
+        返回L1/L2缓存的命中率、条目数等统计信息，
+        用于监控缓存效果和容量规划。
+        """
         if self._use_multilevel_cache and self._retrieval_cache:
             return self._retrieval_cache.stats()
         return {"l1": self._cache.size(), "mode": "lru_only"}

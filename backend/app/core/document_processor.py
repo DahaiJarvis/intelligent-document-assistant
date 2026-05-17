@@ -1,3 +1,30 @@
+"""
+文档处理器模块
+
+本模块负责文档的解析、分块和索引管理，是文档入库的核心组件。
+
+核心职责：
+1. 多格式解析：支持PDF、Word、Excel、Markdown、TXT等格式
+2. 语义分块：基于语义边界的智能分块，保持内容完整性
+3. 增量索引：通过内容哈希检测文档变化，只更新变化部分
+4. 元数据管理：为每个分块附加文档元数据
+
+分块策略：
+- by_semantic: 语义分块，适合长文档、知识类内容
+- by_title: 按标题分块，适合结构化文档
+- by_paragraph: 按段落分块，适合短文档
+- by_sentence: 按句子分块，适合对话类内容
+- by_hierarchical: 层级化分块，章节-段落-句子三级结构
+
+支持的文档格式：
+- PDF: pdfplumber/pdfminer提取文本
+- Word: python-docx提取文本和表格
+- Excel: openpyxl提取表格数据
+- Markdown: 正则解析标题和段落
+- TXT: 纯文本直接读取
+- CSV: pandas读取表格数据
+"""
+
 import hashlib
 import json
 import os

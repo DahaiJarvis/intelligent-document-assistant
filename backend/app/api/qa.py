@@ -1,3 +1,29 @@
+"""
+问答API模块
+
+本模块提供智能问答相关的HTTP接口，是前端与后端问答系统的交互入口。
+
+接口列表：
+- POST /parse-files: 文件解析（支持pdf/docx/txt/md/csv/xlsx等格式）
+- POST /ask: 同步智能问答（返回完整回答）
+- POST /ask/stream: 流式智能问答（SSE事件流，打字机效果）
+- GET /sessions: 获取用户会话列表
+- POST /sessions: 创建新会话
+- GET /sessions/<id>: 获取会话详情
+- GET /sessions/<id>/messages: 获取会话消息列表
+- DELETE /sessions/<id>: 删除会话
+- POST /analyze-image: 图片分析（多模态问答）
+- POST /feedback: 提交用户反馈（positive/negative）
+- POST /conversation-rating: 提交对话评分（1-5分）
+- GET /adaptive-weights: 获取自适应权重统计（管理员）
+- POST /adaptive-weights/reset: 重置自适应权重（管理员）
+
+安全措施：
+- 所有接口需登录（@login_required）
+- 管理员接口需管理员权限（@admin_required）
+- 限流保护（@limiter.limit）
+"""
+
 import json
 import os
 import atexit

@@ -1,3 +1,21 @@
+"""
+用户服务模块
+
+本模块处理用户注册、登录、权限管理等业务逻辑。
+
+核心职责：
+1. 用户注册：验证用户名/邮箱唯一性、密码强度、bcrypt加密
+2. 用户登录：密码验证、失败次数限制、账户锁定、JWT Token生成
+3. Token管理：Access Token和Refresh Token的生成与刷新
+4. 用户管理：查询用户信息、修改密码、管理员创建用户
+
+安全设计：
+- 密码使用bcrypt加密存储，不存储明文
+- 登录失败次数限制，超过阈值锁定账户
+- JWT Token认证，Access Token短有效期
+- XSS防护：用户输入清洗
+"""
+
 import bcrypt
 import secrets
 from datetime import datetime, timedelta, timezone
@@ -197,13 +215,21 @@ class UserService:
 
         user = User(
             username=username,
+            email=f"{username}@platform.local",
             password_hash=password_hash,
             role=mapped_role,
             platform_uid=platform_uid,
             is_active=True,
         )
-        db.session.add(user)
-        db.session.commit()
+        try:
+            db.session.add(user)
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            user = User.query.filter_by(platform_uid=platform_uid).first()
+            if user:
+                return user
+            raise
         logger.info("自动创建平台关联用户: username=%s, platform_uid=%s, role=%s", username, platform_uid, mapped_role)
         return user
 

@@ -1,3 +1,23 @@
+"""
+服务基类模块
+
+本模块提供服务基础设施，包括单例模式、服务容器和服务定位器。
+
+核心组件：
+1. SingletonService: 线程安全的单例服务基类
+   - 使用RLock实现双重检查锁定模式
+   - 防止多线程环境下重复创建实例
+   - 防止同一线程因递归调用导致死锁
+
+2. ServiceContainer: 服务容器（工厂模式 + 单例管理）
+   - 支持服务注册、延迟加载和单例管理
+   - 服务通过名称注册，首次获取时按需创建
+
+3. ServiceLocator: 服务定位器（全局服务访问点）
+   - 提供全局静态方法访问服务容器
+   - 所有模块通过ServiceLocator获取所需服务
+"""
+
 import threading
 from typing import Any, Callable, Dict, Optional, Type
 

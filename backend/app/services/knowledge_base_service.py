@@ -1,3 +1,24 @@
+"""
+知识库服务模块
+
+本模块管理知识库和文档的核心业务逻辑，是文档管理的中枢。
+
+核心职责：
+1. 知识库CRUD：创建、查询、更新、删除知识库
+2. 文档管理：上传、解析、分块、索引文档
+3. 增量更新：检测文档变化，只更新变化部分
+4. 索引构建：构建向量索引、BM25索引和知识图谱
+5. 权限感知：根据用户角色和权限返回可访问的知识库
+
+文档处理流程：
+1. 文件上传 -> 保存到磁盘
+2. 文档解析 -> DocumentProcessor提取文本
+3. 文本分块 -> 按策略（语义/固定/标题）切分
+4. 向量化 -> EmbeddingManager生成向量
+5. 索引构建 -> VectorStore + BM25Index + KnowledgeGraph
+6. 事件发布 -> EventBus通知索引构建完成
+"""
+
 import os
 import uuid
 from datetime import datetime, timezone

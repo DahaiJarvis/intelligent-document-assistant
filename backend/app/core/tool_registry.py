@@ -1,3 +1,24 @@
+"""
+Agent工具注册表模块
+
+本模块管理Agent可调用的所有工具，提供统一的注册、发现、权限校验和格式转换接口。
+
+核心组件：
+- ToolMetadata: 工具元数据，描述工具的属性、参数和权限
+- ToolAdapter: 工具适配器，桥接现有BaseTool和LangChain Tool接口
+- AgentToolRegistry: 工具注册表，管理工具的注册、查询和权限校验
+
+设计模式：
+- 适配器模式：ToolAdapter将BaseTool适配为LangChain Tool格式
+- 注册表模式：AgentToolRegistry集中管理所有工具
+
+工具分类：
+- rag: RAG检索类工具（知识库搜索等）
+- enterprise: 企业系统类工具（CRM、OA等）
+- utility: 通用工具类（联网搜索等）
+- data: 数据处理类工具
+"""
+
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 

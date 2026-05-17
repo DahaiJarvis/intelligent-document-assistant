@@ -1,3 +1,17 @@
+"""
+网络搜索工具模块
+
+本模块实现Agent可调用的网络搜索工具，通过Tavily API搜索互联网获取实时信息。
+
+使用场景：
+- 用户询问实时信息（天气、新闻、股价等）
+- 知识库无法回答的问题需要联网搜索
+
+降级策略：
+- 未配置TAVILY_API_KEY时自动降级为mock模式
+- API调用失败时降级为mock模式
+"""
+
 import ast
 import os
 from typing import Any, Dict, List

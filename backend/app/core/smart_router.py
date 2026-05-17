@@ -1,3 +1,27 @@
+"""
+智能路由模块
+
+本模块是用户查询的核心调度器，根据意图识别结果自动路由到不同的处理路径。
+
+路由策略：
+1. KNOWLEDGE_QA -> RAG问答路径：知识库检索 + LLM流式生成
+2. TOOL_CALL -> Agent工具路径：快速路径/ReAct推理 + 工具调用
+3. CHITCHAT -> 直接回复路径：LLM流式生成闲聊回复
+4. UNKNOWN -> RAG问答路径（默认）
+
+统一SSE事件格式：
+- route: 路由决策信息
+- sources: 检索到的来源
+- content: 流式文本片段（打字机效果）
+- thought/plan/act/observe/tool_result/respond: Agent推理过程
+- done: 生成完成（含完整response和route_type）
+- error: 错误信息
+
+额外功能：
+- 上下文感知查询改写：利用对话历史重写查询
+- 用户行为记录：记录查询意图和路由选择，用于后续分析
+"""
+
 from typing import Any, Dict, Generator, List, Optional, Tuple
 
 from app.core.intent_detector import IntentDetector, IntentType
@@ -78,6 +102,26 @@ class SmartRouter:
         has_files: bool = False,
         file_contexts: Optional[List[Dict]] = None,
     ) -> Dict[str, Any]:
+        """同步路由入口 - 根据意图识别结果路由到不同处理路径
+
+        处理流程：
+        1. 上下文感知查询改写（利用对话历史）
+        2. 意图识别（IntentDetector）
+        3. 根据意图路由到RAG/Agent/Chitchat路径
+        4. 记录用户行为
+
+        Args:
+            query: 用户查询
+            knowledge_base_id: 知识库ID
+            document_ids: 指定文档ID列表
+            user_id: 用户ID
+            session_id: 会话ID
+            has_files: 是否包含文件上下文
+            file_contexts: 文件上下文列表
+
+        Returns:
+            包含response、sources、route_type等信息的字典
+        """
         from app.core.tracing import Span
 
         with Span("smart_router.route", attributes={"query_length": len(query), "has_kb": knowledge_base_id is not None}):
@@ -110,6 +154,17 @@ class SmartRouter:
         has_files: bool = False,
         file_contexts: Optional[List[Dict]] = None,
     ) -> Generator[Dict[str, Any], None, None]:
+        """流式路由入口 - 根据意图识别结果路由到不同处理路径，以SSE事件流返回
+
+        与route()的区别：通过Generator逐步推送处理过程事件，
+        前端可实时展示路由决策、检索结果、流式回答等。
+
+        Args:
+            同route()方法
+
+        Yields:
+            SSE事件字典，包含type和data字段
+        """
         try:
             rewritten_query = self._rewrite_query_with_context(query, session_id)
             effective_query = rewritten_query or query

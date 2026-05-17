@@ -1,3 +1,36 @@
+"""
+意图识别模块
+
+本模块负责分析用户查询的意图类型，为SmartRouter智能路由提供决策依据。
+
+意图类型：
+- KNOWLEDGE_QA: 知识库问答，使用RAG检索回答
+- TOOL_CALL: 工具调用，使用Agent执行工具（联网搜索、企业系统等）
+- CHITCHAT: 闲聊，直接使用LLM生成回复
+- UNKNOWN: 未知意图，默认走RAG路径
+
+识别策略（按优先级执行）：
+1. 空查询检测
+2. 拼写纠错预处理
+3. 知识库元数据模式匹配（如"有几个文档"）
+4. 文档上下文模式匹配（如"文件说了什么"）
+5. 文件上下文标记（has_files=True时直接走RAG）
+6. 追问模式匹配（如"总结一下"、"详细说"）
+7. 否定工具模式（如"什么是天气"是知识查询而非工具调用）
+8. 闲聊否定工具模式（如"不用搜索"）
+9. 知识查询模式（如"什么是"、"为什么"）
+10. 闲聊模式（如打招呼、感谢）
+11. 实时关键词匹配（天气、股票等）
+12. 操作性关键词匹配（"帮我查"、"搜索"）
+13. 工具意图模式匹配（正则模式）
+14. 多步骤指示器匹配（"然后"、"接着"）
+15. 企业业务关键词匹配
+16. 短文本非疑问句检测
+17. LLM语义理解（兜底，仅对上述规则均未命中的查询调用）
+
+优化目标：将LLM调用率从~40%降至~10%，提升响应速度并降低成本
+"""
+
 import json
 import re
 import time
@@ -8,10 +41,11 @@ from app.utils.logger import logger
 
 
 class IntentType(Enum):
-    KNOWLEDGE_QA = "knowledge_qa"
-    TOOL_CALL = "tool_call"
-    CHITCHAT = "chitchat"
-    UNKNOWN = "unknown"
+    """意图类型枚举"""
+    KNOWLEDGE_QA = "knowledge_qa"  # 知识库问答，走RAG路径
+    TOOL_CALL = "tool_call"        # 工具调用，走Agent路径
+    CHITCHAT = "chitchat"          # 闲聊，走LLM直接回复路径
+    UNKNOWN = "unknown"            # 未知意图，默认走RAG路径
 
 
 class IntentMetrics:
@@ -475,6 +509,19 @@ class IntentDetector:
 
     @classmethod
     def detect(cls, query: str, has_files: bool = False) -> Tuple[IntentType, Dict]:
+        """意图识别主入口 - 分析用户查询意图
+
+        按优先级依次执行多种识别策略，首次匹配即返回。
+        仅当所有规则策略均未命中时，才调用LLM进行语义理解。
+
+        Args:
+            query: 用户查询文本
+            has_files: 是否包含文件上下文
+
+        Returns:
+            (意图类型, 元信息字典) 元组
+            元信息包含：reason(识别原因)、confidence(置信度)、tool_name(推荐工具名)等
+        """
         _detect_start = time.monotonic()
         used_llm = False
 

@@ -1,3 +1,19 @@
+"""
+知识图谱API模块
+
+本模块提供知识图谱可视化相关的HTTP接口。
+
+接口列表：
+- GET /<kb_id>: 获取知识图谱数据（ECharts格式）
+- GET /<kb_id>/search: 搜索图谱中的实体
+- GET /<kb_id>/entity/<entity_name>: 获取实体详情和关联关系
+
+返回格式兼容ECharts graph图表：
+- nodes: 节点列表 [{name, category, value}]
+- links: 边列表 [{source, target, value}]
+- categories: 分类列表 [{name}]
+"""
+
 from flask import Blueprint, jsonify, request
 
 from app.security.auth import login_required

@@ -1,3 +1,26 @@
+"""
+LLM客户端模块
+
+本模块统一封装大语言模型调用接口，支持多供应商和降级容灾。
+
+核心职责：
+1. 多供应商支持：DashScope/OpenAI/Claude/Ollama
+2. 流式输出：支持SSE协议的流式内容生成
+3. 错误处理：自动重试和降级策略
+4. Token统计：记录每次调用的Token消耗
+5. 缓存优化：对相同查询缓存结果
+6. 降级容灾：主Provider失败时自动切换备用Provider
+7. 重试机制：可重试异常自动重试（指数退避）
+8. 超时控制：同步30s/流式首token 15s
+9. 熔断保护：连续失败自动熔断
+
+配置示例（环境变量）：
+    LLM_PROVIDER=dashscope          # 主供应商
+    LLM_MODEL=qwen-plus             # 模型名称
+    LLM_API_KEY=sk-xxx              # API Key
+    LLM_FALLBACK_PROVIDER=openai    # 备用供应商
+"""
+
 import json
 import os
 import time

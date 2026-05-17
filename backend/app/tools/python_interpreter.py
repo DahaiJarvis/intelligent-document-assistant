@@ -1,3 +1,24 @@
+"""
+Python解释器工具模块
+
+本模块实现Agent可调用的Python代码执行工具，提供安全的沙箱执行环境。
+
+安全措施：
+1. AST级安全检查：解析代码为AST，禁止危险节点和模块
+   - 禁止导入os/sys/subprocess等系统模块
+   - 禁止使用exec/eval/compile等危险内置函数
+   - 禁止访问__class__/__bases__等反射属性
+
+2. 沙箱执行：使用subprocess隔离，限制执行时间
+3. 资源限制：设置最大执行时间和内存限制
+4. 输出截断：防止大量输出导致内存溢出
+
+使用场景：
+- 用户需要进行数学计算
+- 用户需要数据处理和分析
+- 用户需要生成图表
+"""
+
 import ast
 import subprocess
 import sys

@@ -1,3 +1,24 @@
+"""
+XSS防护模块
+
+本模块实现跨站脚本攻击(XSS)防护，是前后端双重防护中的后端防线。
+
+防护策略：
+1. 输入过滤：检测并清洗用户输入中的危险HTML/JS代码
+2. 输出转义：对输出内容进行HTML实体转义
+3. 内容安全策略：通过HTTP响应头限制资源加载
+
+检测的XSS向量：
+- script标签
+- javascript协议
+- 事件处理器属性（onclick等）
+- iframe/object/embed标签
+- eval函数调用
+- document/window对象访问
+
+注意：前端也需做对应的转义处理，形成双重防护
+"""
+
 import re
 import html
 from typing import List, Tuple

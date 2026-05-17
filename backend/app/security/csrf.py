@@ -1,3 +1,20 @@
+"""
+CSRF防护模块
+
+本模块实现跨站请求伪造(CSRF)防护，采用双重提交Cookie模式。
+
+防护策略：
+1. 双重提交Cookie模式：生成CSRF Token存入Cookie，
+   前端在请求头中携带同一Token，后端验证两者匹配
+2. SameSite Cookie属性：限制跨站Cookie发送
+3. Origin/Referer校验：验证请求来源合法性
+
+工作流程：
+1. 登录时生成CSRF Token，存入非HttpOnly Cookie（前端可读）
+2. 前端从Cookie读取Token，放入请求头X-CSRF-Token
+3. 后端验证请求头中的Token与Cookie中的Token签名是否匹配
+"""
+
 import hashlib
 import hmac
 import secrets

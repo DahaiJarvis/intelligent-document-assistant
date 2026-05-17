@@ -1,3 +1,22 @@
+"""
+CRM/OA企业工具模块
+
+本模块实现Agent可调用的企业系统查询工具，包括CRM和OA考勤。
+
+工具列表：
+- CRMTool: CRM系统查询工具
+  - 订单查询：根据订单ID查询订单状态和详情
+  - 客户查询：根据客户名称查询客户信息
+  - 销售汇总：查询销售数据汇总
+
+- OAAttendanceTool: OA考勤查询工具
+  - 考勤记录：查询员工考勤数据
+  - 请假信息：查询员工请假记录
+  - 加班数据：查询员工加班统计
+
+注意：当前为模拟数据，生产环境应替换为真实API调用
+"""
+
 import random
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict

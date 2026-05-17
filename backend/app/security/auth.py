@@ -1,3 +1,33 @@
+"""
+认证与授权模块
+
+本模块实现JWT认证、平台OIDC集成和API权限控制。
+
+核心组件：
+1. JWTManager: JWT令牌管理（生成、验证、刷新）
+   - 双Token机制：Access Token（短期）+ Refresh Token（长期）
+   - RS256非对称签名：私钥签发，公钥验证
+
+2. JWKSManager: JWKS公钥管理器
+   - 从主平台JWKS Endpoint动态获取公钥
+   - 缓存公钥避免频繁请求
+
+3. 平台OIDC集成：
+   - 支持主平台（如飞书）签发的JWT Token直接鉴权
+   - 自动映射平台角色到本地角色
+   - 首次登录自动创建本地用户
+
+4. 权限装饰器：
+   - @login_required: 要求登录
+   - @admin_required: 要求管理员权限
+   - @super_admin_required: 要求超级管理员权限
+
+安全措施：
+- HttpOnly Cookie存储Token，防止XSS窃取
+- CSRF Token双重提交验证
+- 登录失败次数限制和账户锁定
+"""
+
 import os
 import time
 import jwt

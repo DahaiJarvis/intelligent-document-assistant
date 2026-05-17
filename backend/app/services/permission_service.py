@@ -1,3 +1,26 @@
+"""
+权限服务模块
+
+本模块管理知识库的多级权限控制，实现细粒度的访问控制。
+
+权限层级：
+1. 公司级知识库 (company): 组织内所有授权员工均可访问
+2. 部门级知识库 (department): 仅限于特定部门的成员和授权人员使用
+3. 个人知识库 (personal): 仅限个人所有者访问，系统管理员除外
+
+权限类型：
+- viewer: 只读权限，可查看和检索
+- editor: 编辑权限，可上传/删除文档
+- admin: 管理权限，可管理设置和成员
+
+权限判断优先级：
+1. super_admin 拥有所有权限
+2. 知识库 owner 拥有所有权限
+3. 公司级知识库：所有活跃用户至少有 viewer 权限
+4. 部门级知识库：部门成员至少有 viewer 权限
+5. 显式授权：检查 kb_permissions 表
+"""
+
 import uuid
 from datetime import datetime, timezone
 from typing import Dict, List, Optional

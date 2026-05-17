@@ -1,3 +1,33 @@
+"""
+认证API模块
+
+本模块提供用户认证相关的HTTP接口，包括注册、登录、Token刷新、登出等。
+
+接口列表：
+- POST /register: 注册新用户（需超级管理员权限）
+- POST /login: 用户登录（限流5次/分钟）
+- POST /refresh: 刷新Access Token
+- POST /logout: 用户登出
+- GET /me: 获取当前登录用户信息
+
+安全机制：
+1. JWT双Token认证：
+   - Access Token: 短期令牌（默认1小时），用于API请求鉴权
+   - Refresh Token: 长期令牌（默认7天），用于刷新Access Token
+
+2. HttpOnly Cookie存储：
+   - JWT令牌存储在HttpOnly Cookie中，防止XSS攻击窃取Token
+   - Secure标志：生产环境仅通过HTTPS传输
+   - SameSite=Lax：防止CSRF攻击
+
+3. CSRF防护：
+   - CSRF Token通过非HttpOnly Cookie下发，前端读取后放入请求头
+   - CSRF Token签名验证确保Token未被篡改
+
+4. 限流保护：
+   - 登录接口限流5次/分钟，防止暴力破解
+"""
+
 from flask import Blueprint, request, jsonify, current_app
 
 from app.services.user_service import UserService

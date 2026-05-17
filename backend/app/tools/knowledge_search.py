@@ -1,3 +1,19 @@
+"""
+知识库检索工具模块
+
+本模块实现Agent可调用的知识库检索工具，使用深度融合检索策略。
+
+检索策略：
+- 向量检索：语义相似性匹配
+- BM25检索：关键词精确匹配
+- 知识图谱检索：结构化关联信息
+- GraphRAG社区检索：全局性信息
+
+使用场景：
+- Agent推理过程中需要从知识库获取相关信息
+- 用户问题需要基于知识库内容回答
+"""
+
 from typing import Any, Dict, List, Optional
 
 from app.tools.base_tool import BaseTool

@@ -1,3 +1,23 @@
+"""
+文档处理工具模块
+
+本模块实现Agent可调用的文档处理工具，包括摘要、对比和报告生成。
+
+工具列表：
+- DocumentSummaryTool: 文档摘要工具
+  - brief: 简要摘要（100字以内）
+  - detailed: 详细摘要（300字以内）
+  - key_points: 关键要点提取
+
+- DocumentCompareTool: 文档对比工具
+  - 对比两份文档的异同点
+  - 生成结构化对比报告
+
+- ReportGeneratorTool: 报告生成工具
+  - 基于文档内容生成分析报告
+  - 支持自定义报告模板
+"""
+
 from typing import Any, Dict, List, Optional
 
 from app.tools.base_tool import BaseTool

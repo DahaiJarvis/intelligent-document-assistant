@@ -1,3 +1,27 @@
+"""
+API蓝图注册模块
+
+本模块负责注册所有API蓝图到Flask应用，并提供旧版API路径的301重定向。
+
+注册的蓝图：
+- qa: 问答接口（智能问答、流式问答、会话管理、反馈）
+- knowledge_base: 知识库接口（CRUD、文档上传、索引重建）
+- user: 用户接口（用户管理、个人设置）
+- auth: 认证接口（登录、注册、Token刷新、登出）
+- monitoring: 监控接口（健康检查、性能指标）
+- graph: 知识图谱接口（图谱可视化、实体查询）
+- admin: 管理接口（系统配置、用户管理）
+- workflow: 工作流接口（工作流编排、执行）
+- multimodal: 多模态接口（图片分析）
+- quality_review: 质量审核接口
+- evaluation: 评估接口
+- prompts: Prompt管理接口
+
+API版本化：
+- 当前版本：/api/v1/xxx
+- 旧版路径 /api/xxx 自动307重定向到 /api/v1/xxx
+"""
+
 from flask import Blueprint, redirect, url_for, request
 
 from app.api.qa import qa_bp

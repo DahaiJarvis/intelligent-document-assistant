@@ -99,6 +99,35 @@ class InjectionDefensePipeline:
         safe, _ = self.check(text)
         return safe
 
+    def filter_output(self, text: str) -> Tuple[str, Dict[str, bool]]:
+        """过滤输出文本，检测并清洗潜在的注入内容
+
+        对模型输出进行安全检测，移除可能被注入的恶意内容。
+
+        Args:
+            text: 待过滤的输出文本
+
+        Returns:
+            (filtered_text, filter_stats) 元组
+            - filtered_text: 清洗后的文本
+            - filter_stats: 过滤统计，如 {"rule_filtered": bool, "semantic_filtered": bool}
+        """
+        filter_stats = {"rule_filtered": False, "semantic_filtered": False}
+        filtered_text = text
+
+        from app.security.prompt_injection import PromptInjectionDetector
+
+        detected, _ = PromptInjectionDetector.detect(text)
+        if detected:
+            filtered_text = PromptInjectionDetector.sanitize(text)
+            filter_stats["rule_filtered"] = True
+
+        is_injection, score, _ = self._semantic_detector.detect(text)
+        if is_injection:
+            filter_stats["semantic_filtered"] = True
+
+        return filtered_text, filter_stats
+
 
 class SemanticInjectionDetector:
     """语义级注入检测器"""

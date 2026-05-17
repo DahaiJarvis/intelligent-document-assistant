@@ -1,3 +1,20 @@
+"""
+日志工具模块
+
+本模块提供统一的日志配置，支持控制台和文件双输出。
+
+特性：
+- 控制台输出：实时查看日志
+- 文件输出：RotatingFileHandler，单文件最大10MB，保留5个备份
+- 敏感信息过滤：自动过滤密码、Token等敏感信息
+- 统一格式：[时间] 级别 模块: 消息
+
+使用方式：
+    from app.utils.logger import logger
+    logger.info("操作成功")
+    logger.error("操作失败: %s", str(e))
+"""
+
 import logging
 import os
 import sys

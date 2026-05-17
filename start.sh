@@ -87,6 +87,11 @@ start_backend() {
     log_step "启动后端服务 (端口: ${BACKEND_PORT})..."
     kill_port "${BACKEND_PORT}"
 
+    local run_mode="${1:-all}"
+    if [ "${run_mode}" = "all" ]; then
+        kill_port "${MCP_PORT}"
+    fi
+
     cd "${BACKEND_DIR}"
 
     local python_cmd="python3"
@@ -96,8 +101,6 @@ start_backend() {
         python_cmd=".venv/bin/python"
     fi
 
-    local run_mode="${2:-api}"
-
     nohup ${python_cmd} run.py "${run_mode}" > "${SCRIPT_DIR}/backend.log" 2>&1 &
     local pid=$!
     echo "$pid" > "${BACKEND_PID_FILE}"
@@ -106,6 +109,18 @@ start_backend() {
     while [ $retries -gt 0 ]; do
         if curl -s "http://localhost:${BACKEND_PORT}/api/monitoring/health" >/dev/null 2>&1; then
             log_info "后端服务启动成功 (PID: ${pid}, 端口: ${BACKEND_PORT}, 模式: ${run_mode})"
+            if [ "${run_mode}" = "all" ]; then
+                local mcp_retries=10
+                while [ $mcp_retries -gt 0 ]; do
+                    if lsof -ti :"${MCP_PORT}" >/dev/null 2>&1; then
+                        log_info "MCP Server启动成功 (端口: ${MCP_PORT})"
+                        return 0
+                    fi
+                    mcp_retries=$((mcp_retries - 1))
+                    sleep 1
+                done
+                log_warn "MCP Server启动超时，请查看 ${SCRIPT_DIR}/backend.log"
+            fi
             return 0
         fi
         retries=$((retries - 1))
@@ -316,7 +331,6 @@ start_all() {
     check_dependencies
     start_backend "$@"
     start_celery
-    start_mcp
     start_frontend
 
     echo ""

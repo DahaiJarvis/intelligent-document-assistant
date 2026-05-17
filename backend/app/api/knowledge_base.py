@@ -1,3 +1,34 @@
+"""
+知识库API模块
+
+本模块提供知识库管理相关的HTTP接口，包括知识库CRUD、文档管理、权限管理等。
+
+接口列表：
+- GET /: 获取知识库列表
+- POST /: 创建知识库
+- GET /<kb_id>: 获取知识库详情
+- PUT /<kb_id>: 更新知识库
+- DELETE /<kb_id>: 删除知识库
+- GET /<kb_id>/documents: 获取文档列表
+- GET /<kb_id>/documents/tree: 获取文档树形结构
+- POST /<kb_id>/documents: 上传文档
+- POST /<kb_id>/documents/batch: 批量上传文档
+- DELETE /<kb_id>/documents/<doc_id>: 删除文档
+- POST /<kb_id>/documents/batch-delete: 批量删除文档
+- POST /<kb_id>/rebuild-index: 重建索引
+- GET /<kb_id>/documents/<doc_id>/chunks: 获取文档分块列表
+- POST /<kb_id>/documents/<doc_id>/reprocess: 重新处理文档
+- GET /<kb_id>/documents/<doc_id>: 获取文档详情
+- GET /all-documents: 获取所有文档列表
+- GET /<kb_id>/permissions: 获取知识库权限列表
+- POST /<kb_id>/permissions: 授权知识库权限
+
+权限控制：
+- viewer: 可查看知识库和文档
+- editor: 可上传和删除文档
+- admin: 可管理知识库设置和权限
+"""
+
 import os
 
 from flask import Blueprint, request, jsonify
