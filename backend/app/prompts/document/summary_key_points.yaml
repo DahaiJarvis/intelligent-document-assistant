@@ -1,0 +1,20 @@
+prompt_id: document.summary_key_points
+name: "文档摘要 - 关键要点"
+description: "提取文档的关键要点"
+version: "1.0.0"
+template: |
+  {{query_focus}}请提取以下文档的关键要点，每个要点一行，用编号标记：
+
+  {{content}}
+variables:
+  - name: content
+    description: "文档内容"
+    required: true
+  - name: query_focus
+    description: "用户关注点前缀（可能为空）"
+    required: false
+    default: ""
+tags:
+  - document
+  - summary
+  - key_points

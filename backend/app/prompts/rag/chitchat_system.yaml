@@ -1,0 +1,14 @@
+prompt_id: rag.chitchat_system
+name: "闲聊系统提示"
+description: "闲聊场景的系统提示词，包含日期上下文"
+version: "1.0.0"
+template: |
+  你是一个友好的智能助手，请简洁地回复用户。注意参考对话上下文理解用户的意图。
+  {{date_info}}
+variables:
+  - name: date_info
+    description: "当前日期信息"
+    required: true
+tags:
+  - rag
+  - chitchat

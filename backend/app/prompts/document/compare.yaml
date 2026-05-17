@@ -1,0 +1,31 @@
+prompt_id: document.compare
+name: "文档对比"
+description: "对比两份文档的异同"
+version: "1.0.0"
+template: |
+  请对比以下两份文档的异同，从核心观点、数据事实、方法论、结论等维度分析：{{focus_text}}
+
+  【文档A】
+  {{content_a}}
+
+  【文档B】
+  {{content_b}}
+
+  请按以下格式输出：
+  1. 相同点
+  2. 不同点
+  3. 总结
+variables:
+  - name: focus_text
+    description: "对比关注点文本（可能为空）"
+    required: false
+    default: ""
+  - name: content_a
+    description: "文档A内容"
+    required: true
+  - name: content_b
+    description: "文档B内容"
+    required: true
+tags:
+  - document
+  - compare

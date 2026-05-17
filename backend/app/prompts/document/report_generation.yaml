@@ -1,0 +1,51 @@
+prompt_id: document.report_generation
+name: "报告生成"
+description: "基于文档内容生成结构化报告，支持3种类型变体"
+version: "1.0.0"
+default_variant: "research"
+template: |
+  请基于以下参考内容，生成一份关于「{{topic}}」的研究报告。
+
+  报告结构：
+  ## 一、研究背景
+  ## 二、研究方法
+  ## 三、主要发现
+  ## 四、结论与建议
+
+  {{content_section}}
+variables:
+  - name: topic
+    description: "报告主题"
+    required: true
+  - name: content_section
+    description: "参考内容段落（可能为空）"
+    required: false
+    default: ""
+tags:
+  - document
+  - report
+variants:
+  analysis:
+    description: "分析报告"
+    template: |
+      请基于以下参考内容，生成一份关于「{{topic}}」的分析报告。
+
+      报告结构：
+      ## 一、现状概述
+      ## 二、问题分析
+      ## 三、解决方案
+      ## 四、实施建议
+
+      {{content_section}}
+  summary:
+    description: "综述报告"
+    template: |
+      请基于以下参考内容，生成一份关于「{{topic}}」的综述报告。
+
+      报告结构：
+      ## 一、概述
+      ## 二、分类梳理
+      ## 三、发展趋势
+      ## 四、总结
+
+      {{content_section}}

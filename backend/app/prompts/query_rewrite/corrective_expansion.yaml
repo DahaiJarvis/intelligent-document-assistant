@@ -1,0 +1,21 @@
+prompt_id: query_rewrite.corrective_expansion
+name: "查询改写 - 纠正性扩展"
+description: "检索结果相关性不足时，从不同角度重新表述查询"
+version: "1.0.0"
+template: |
+  当前检索结果与用户查询的相关性不足，请从不同角度重新表述查询，帮助检索到更相关的文档。
+
+  要求：
+  1. 生成2-3个不同角度的查询
+  2. 可以换用同义词、更具体或更宽泛的表述
+  3. 可以提取关键词重新组合
+  4. 每行一个查询，不要编号
+
+  原始查询：{{query}}
+variables:
+  - name: query
+    description: "用户原始查询"
+    required: true
+tags:
+  - query_rewrite
+  - corrective_expansion

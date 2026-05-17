@@ -1223,21 +1223,33 @@ class DeepFusionRetriever(SingletonService):
             return normalized, "rule_based"
 
         # 构建LLM评估提示词，要求从三个维度评估并输出结构化结果
-        prompt = (
-            "请评估以下检索结果与用户查询的相关性。\n\n"
-            "用户查询：{query}\n\n"
-            "检索结果：\n{docs}\n\n"
-            "请从以下维度评估：\n"
-            "1. 语义相关性：检索文档是否与查询主题相关(0-1分)\n"
-            "2. 信息充分性：检索文档是否包含足够信息回答问题(0-1分)\n"
-            "3. 内容可信度：检索文档内容是否自洽(0-1分)\n\n"
-            "请按以下格式输出(不要输出其他内容)：\n"
-            "相关性:0.X\n"
-            "充分性:0.X\n"
-            "可信度:0.X\n"
-            "综合:0.X\n"
-            "原因:一句话说明"
-        ).format(query=query, docs=docs_text)
+        prompt = None
+        try:
+            from app.core.prompt_manager import PromptManager
+            pm = PromptManager.get_instance()
+            if pm:
+                prompt = pm.render(
+                    "rag.self_rag_relevance",
+                    {"query": query, "docs": docs_text},
+                )
+        except Exception as e:
+            logger.warning("PromptManager render failed for self_rag_relevance: %s", str(e))
+        if not prompt:
+            prompt = (
+                "请评估以下检索结果与用户查询的相关性。\n\n"
+                "用户查询：{query}\n\n"
+                "检索结果：\n{docs}\n\n"
+                "请从以下维度评估：\n"
+                "1. 语义相关性：检索文档是否与查询主题相关(0-1分)\n"
+                "2. 信息充分性：检索文档是否包含足够信息回答问题(0-1分)\n"
+                "3. 内容可信度：检索文档内容是否自洽(0-1分)\n\n"
+                "请按以下格式输出(不要输出其他内容)：\n"
+                "相关性:0.X\n"
+                "充分性:0.X\n"
+                "可信度:0.X\n"
+                "综合:0.X\n"
+                "原因:一句话说明"
+            ).format(query=query, docs=docs_text)
 
         try:
             # 调用LLM进行相关性评估

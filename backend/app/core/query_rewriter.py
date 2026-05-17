@@ -68,14 +68,16 @@ class QueryRewriter(SingletonService):
         logger.info("QueryRewriter initialized")
 
     def _init_prompt_manager(self) -> None:
-        """初始化Prompt管理器"""
+        """初始化Prompt管理器（使用单例）"""
         try:
-            import os
-            prompts_dir = os.path.join(os.path.dirname(__file__), "..", "prompts")
-            prompts_dir = os.path.normpath(prompts_dir)
-            if os.path.exists(prompts_dir):
-                from app.core.prompt_manager import PromptManager
-                self._prompt_manager = PromptManager(prompts_dir=prompts_dir)
+            from app.core.prompt_manager import PromptManager
+            pm = PromptManager.get_instance()
+            if pm is None:
+                import os
+                prompts_dir = os.path.join(os.path.dirname(__file__), "..", "prompts")
+                prompts_dir = os.path.normpath(prompts_dir)
+                pm = PromptManager(prompts_dir=prompts_dir)
+            self._prompt_manager = pm
         except Exception as e:
             logger.warning("PromptManager init failed for QueryRewriter: %s", str(e))
             self._prompt_manager = None
@@ -255,7 +257,7 @@ class QueryRewriter(SingletonService):
                 history_text += f"助手: {content}\n"
 
         prompt = self._render_prompt(
-            "query_rewriter.coreference_resolution",
+            "query_rewrite.coreference",
             {"history_text": history_text, "query": query},
             (
                 "根据以下对话历史，将用户最新问题中的代词和指代词替换为具体实体。\n"
@@ -345,7 +347,7 @@ class QueryRewriter(SingletonService):
             return None
 
         prompt = self._render_prompt(
-            "query_rewriter.hyde",
+            "query_rewrite.hyde",
             {"query": query},
             (
                 "请根据以下问题，写一段详细的、专业的回答。"
@@ -394,7 +396,7 @@ class QueryRewriter(SingletonService):
             return []
 
         prompt = self._render_prompt(
-            "query_rewriter.expansion",
+            "query_rewrite.expansion",
             {"query": query},
             (
                 "请为以下查询生成3个不同角度的同义查询，用于信息检索。\n"
@@ -457,7 +459,7 @@ class QueryRewriter(SingletonService):
             return self._rule_decompose(query)
 
         prompt = self._render_prompt(
-            "query_rewriter.decomposition",
+            "query_rewrite.decomposition",
             {"query": query},
             (
                 "请将以下复杂查询分解为2-3个独立的子问题，每个子问题只包含一个核心问题。\n"
@@ -541,15 +543,19 @@ class QueryRewriter(SingletonService):
         if self._llm is None:
             return []
 
-        prompt = (
-            "当前检索结果与用户查询的相关性不足，请从不同角度重新表述查询，"
-            "帮助检索到更相关的文档。\n\n"
-            "要求：\n"
-            "1. 生成2-3个不同角度的查询\n"
-            "2. 可以换用同义词、更具体或更宽泛的表述\n"
-            "3. 可以提取关键词重新组合\n"
-            "4. 每行一个查询，不要编号\n\n"
-            f"原始查询：{query}"
+        prompt = self._render_prompt(
+            "query_rewrite.corrective_expansion",
+            {"query": query},
+            (
+                "当前检索结果与用户查询的相关性不足，请从不同角度重新表述查询，"
+                "帮助检索到更相关的文档。\n\n"
+                "要求：\n"
+                "1. 生成2-3个不同角度的查询\n"
+                "2. 可以换用同义词、更具体或更宽泛的表述\n"
+                "3. 可以提取关键词重新组合\n"
+                "4. 每行一个查询，不要编号\n\n"
+                f"原始查询：{query}"
+            ),
         )
 
         try:

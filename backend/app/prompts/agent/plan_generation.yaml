@@ -1,0 +1,36 @@
+prompt_id: agent.plan_generation
+name: "Agent执行规划"
+description: "基于思考结果制定多步骤工具调用计划"
+version: "1.0.0"
+template: |
+  基于以下分析，制定工具调用计划：
+
+  {{date_info}}
+  用户问题：{{query}}
+  分析结果：{{analysis}}
+  {{intent_context}}可用工具：{{tool_details}}
+
+  请制定执行计划，用JSON格式回复：
+  {"steps": [{"id": "step_1", "tool": "工具名", "params": {}, "purpose": "目的"}]}
+
+  注意：params中的参数必须与工具的parameters_schema匹配。如果用户问题涉及相对日期（今天/明天/昨天等），请在搜索参数中使用绝对日期。
+variables:
+  - name: date_info
+    description: "当前日期信息"
+    required: true
+  - name: query
+    description: "用户问题"
+    required: true
+  - name: analysis
+    description: "思考节点的分析结果"
+    required: true
+  - name: intent_context
+    description: "意图信息上下文（可能为空字符串）"
+    required: false
+    default: ""
+  - name: tool_details
+    description: "可用工具的详细信息JSON"
+    required: true
+tags:
+  - agent
+  - plan

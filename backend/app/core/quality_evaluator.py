@@ -21,6 +21,24 @@ from app.core.embedding_manager import EmbeddingManager
 from app.core.llm_client import LLMClient
 
 
+def _get_prompt_manager():
+    """获取PromptManager单例"""
+    try:
+        from app.core.prompt_manager import PromptManager
+        pm = PromptManager.get_instance()
+        if pm is None:
+            import os
+            prompts_dir = os.path.join(
+                os.path.dirname(os.path.dirname(__file__)), "prompts"
+            )
+            prompts_dir = os.path.normpath(prompts_dir)
+            pm = PromptManager(prompts_dir=prompts_dir)
+        return pm
+    except Exception as e:
+        logger.warning("Failed to get PromptManager: %s", str(e))
+        return None
+
+
 class QualityScorer:
     """
     质量评分计算器 - 五维度加权评分与质量等级判定
@@ -560,9 +578,20 @@ AI回答：{answer}
         Returns:
             四维度评分字典，或包含error的字典
         """
-        prompt = self.EVALUATION_PROMPT_TEMPLATE.format(
-            query=query, context=context, answer=answer
-        )
+        prompt = None
+        pm = _get_prompt_manager()
+        if pm:
+            try:
+                prompt = pm.render(
+                    "evaluation.quality_judge",
+                    {"query": query, "context": context, "answer": answer},
+                )
+            except Exception as e:
+                logger.warning("PromptManager render failed for quality_judge: %s", str(e))
+        if not prompt:
+            prompt = self.EVALUATION_PROMPT_TEMPLATE.format(
+                query=query, context=context, answer=answer
+            )
 
         try:
             messages = [{"role": "user", "content": prompt}]

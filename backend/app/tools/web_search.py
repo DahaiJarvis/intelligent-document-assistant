@@ -10,11 +10,13 @@
 降级策略：
 - 未配置TAVILY_API_KEY时自动降级为mock模式
 - API调用失败时降级为mock模式
+- 天气查询限定域名无结果时回退到通用搜索
 """
 
 import ast
 import os
-from typing import Any, Dict, List
+import re
+from typing import Any, Dict, List, Optional
 
 from app.tools.base_tool import BaseTool
 from app.utils.logger import logger
@@ -28,6 +30,28 @@ class WebSearchTool(BaseTool):
     使用Tavily Search API获取高质量搜索结果。
     未配置API Key时自动降级为mock模式。
     """
+
+    WEATHER_KEYWORDS = (
+        "天气", "气温", "温度", "下雨", "下雪", "台风", "暴雨",
+        "晴天", "阴天", "多云", "大风", "雾霾", "沙尘",
+    )
+
+    NEWS_KEYWORDS = (
+        "新闻", "最新", "热点", "热搜", "事件", "发生了",
+    )
+
+    FINANCE_KEYWORDS = (
+        "股价", "股票", "基金", "行情", "指数", "涨跌",
+        "汇率", "油价", "金价", "房价",
+    )
+
+    WEATHER_DOMAINS = [
+        "weather.com.cn",
+        "tianqi.com",
+        "nmc.cn",
+        "weather.com",
+        "accuweather.com",
+    ]
 
     def __init__(self):
         self._api_key = os.environ.get("TAVILY_API_KEY", "")
@@ -52,78 +76,231 @@ class WebSearchTool(BaseTool):
         if self._use_mock:
             return self._mock_search(query)
 
+        query_type = self._detect_query_type(query)
+
         try:
-            return self._tavily_search(query)
+            if query_type == "weather":
+                return self._weather_search(query)
+            return self._general_search(query)
         except ImportError:
             logger.warning("tavily-python not installed, falling back to requests")
-            return self._tavily_search_requests(query)
+            try:
+                if query_type == "weather":
+                    return self._weather_search_requests(query)
+                return self._general_search_requests(query)
+            except Exception as e:
+                logger.error("Requests fallback search failed: %s, falling back to mock", str(e))
+                return self._mock_search(query)
         except Exception as e:
             logger.error("Tavily search failed: %s, falling back to mock", str(e))
             return self._mock_search(query)
 
-    def _tavily_search(self, query: str) -> Dict[str, Any]:
+    def _detect_query_type(self, query: str) -> str:
+        """检测查询类型，用于优化搜索参数"""
+        for kw in self.WEATHER_KEYWORDS:
+            if kw in query:
+                return "weather"
+        for kw in self.NEWS_KEYWORDS:
+            if kw in query:
+                return "news"
+        for kw in self.FINANCE_KEYWORDS:
+            if kw in query:
+                return "finance"
+        return "general"
+
+    CITY_PATTERN = re.compile(
+        r'(北京|上海|天津|重庆|广州|深圳|杭州|南京|成都|武汉|西安|长沙|苏州|郑州|东莞|青岛|沈阳|宁波|昆明|大连|厦门|合肥|佛山|福州|哈尔滨|济南|温州|长春|石家庄|常州|泉州|南宁|贵阳|南昌|南通|金华|徐州|太原|嘉兴|烟台|惠州|保定|台州|中山|绍兴|乌鲁木齐|呼和浩特|兰州|海口|三亚|拉萨|银川|西宁'
+        r'|[\u4e00-\u9fa5]{2,4}(?:市|省|区|县))'
+    )
+
+    def _optimize_weather_query(self, query: str) -> str:
+        """优化天气类搜索查询
+
+        核心问题：搜索引擎对包含具体日期的查询倾向于返回历史预报而非实况。
+        优化策略：
+        1. 从查询中提取城市名
+        2. 构建简洁的"城市天气今天"格式查询
+        """
+        date_pattern = r'\d{4}年\d{1,2}月\d{1,2}日'
+        cleaned = re.sub(date_pattern, '今天', query)
+
+        city_match = self.CITY_PATTERN.search(cleaned)
+        if not city_match:
+            return cleaned
+
+        city = city_match.group(1)
+        return f"{city}天气今天"
+
+    def _weather_search(self, query: str) -> Dict[str, Any]:
+        """天气专用搜索：先限定权威天气网站搜索，无结果则回退通用搜索"""
         from tavily import TavilyClient
+
+        optimized_query = self._optimize_weather_query(query)
+        logger.info("Weather search - original: %s, optimized: %s", query, optimized_query)
+
+        client = TavilyClient(api_key=self._api_key)
+
+        try:
+            response = client.search(
+                query=optimized_query,
+                search_depth="advanced",
+                max_results=5,
+                include_answer="advanced",
+                time_range="day",
+                include_domains=self.WEATHER_DOMAINS,
+            )
+            results = response.get("results", [])
+            answer = response.get("answer", "")
+
+            if results or answer:
+                return self._format_results(optimized_query, "weather", answer, results)
+
+            logger.info("Weather search with domains returned no results, falling back to general search")
+        except Exception as e:
+            logger.warning("Weather search with domains failed: %s, falling back", str(e))
+
+        try:
+            response = client.search(
+                query=optimized_query,
+                search_depth="advanced",
+                max_results=5,
+                include_answer="advanced",
+                time_range="day",
+            )
+
+            results = response.get("results", [])
+            answer = response.get("answer", "")
+            return self._format_results(optimized_query, "weather", answer, results)
+        except Exception as e:
+            logger.error("Weather fallback search failed: %s", str(e))
+            return self._format_results(optimized_query, "weather", "", [])
+
+    def _weather_search_requests(self, query: str) -> Dict[str, Any]:
+        """天气专用搜索（requests方式）"""
+        import requests
+
+        optimized_query = self._optimize_weather_query(query)
+        logger.info("Weather search (requests) - original: %s, optimized: %s", query, optimized_query)
+
+        url = "https://api.tavily.com/search"
+        base_payload = {
+            "api_key": self._api_key,
+            "query": optimized_query,
+            "search_depth": "advanced",
+            "max_results": 5,
+            "include_answer": "advanced",
+            "time_range": "day",
+        }
+
+        try:
+            payload = {**base_payload, "include_domains": self.WEATHER_DOMAINS}
+            resp = requests.post(url, json=payload, timeout=15)
+            resp.raise_for_status()
+            data = resp.json()
+
+            results = data.get("results", [])
+            answer = data.get("answer", "")
+
+            if results or answer:
+                return self._format_results(optimized_query, "weather", answer, results)
+
+            logger.info("Weather search with domains returned no results, falling back to general search")
+        except Exception as e:
+            logger.warning("Weather search with domains failed: %s, falling back", str(e))
+
+        try:
+            resp = requests.post(url, json=base_payload, timeout=15)
+            resp.raise_for_status()
+            data = resp.json()
+
+            results = data.get("results", [])
+            answer = data.get("answer", "")
+            return self._format_results(optimized_query, "weather", answer, results)
+        except Exception as e:
+            logger.error("Weather fallback search (requests) failed: %s", str(e))
+            return self._format_results(optimized_query, "weather", "", [])
+
+    def _general_search(self, query: str) -> Dict[str, Any]:
+        """通用搜索"""
+        from tavily import TavilyClient
+
+        search_params = self._build_general_params(query)
 
         client = TavilyClient(api_key=self._api_key)
         response = client.search(
             query=query,
-            search_depth="basic",
-            max_results=5,
-            include_answer=True,
+            **search_params,
         )
 
-        results: List[Dict[str, str]] = []
-        for item in response.get("results", []):
-            results.append({
-                "title": item.get("title", ""),
-                "snippet": item.get("content", "")[:500],
-                "url": item.get("url", ""),
-                "source": item.get("url", "").split("/")[2] if "/" in item.get("url", "") else "",
-            })
-
+        results = response.get("results", [])
         answer = response.get("answer", "")
+        return self._format_results(query, self._detect_query_type(query), answer, results)
 
-        return {
-            "success": True,
-            "result": {
-                "query": query,
-                "answer": answer,
-                "total_results": len(results),
-                "results": results,
-            },
-        }
-
-    def _tavily_search_requests(self, query: str) -> Dict[str, Any]:
+    def _general_search_requests(self, query: str) -> Dict[str, Any]:
+        """通用搜索（requests方式）"""
         import requests
+
+        search_params = self._build_general_params(query)
 
         url = "https://api.tavily.com/search"
         payload = {
             "api_key": self._api_key,
             "query": query,
-            "search_depth": "basic",
-            "max_results": 5,
-            "include_answer": True,
+            **search_params,
         }
 
         resp = requests.post(url, json=payload, timeout=15)
         resp.raise_for_status()
         data = resp.json()
 
+        results = data.get("results", [])
+        answer = data.get("answer", "")
+        return self._format_results(query, self._detect_query_type(query), answer, results)
+
+    def _build_general_params(self, query: str) -> Dict[str, Any]:
+        """构建通用搜索参数"""
+        query_type = self._detect_query_type(query)
+        params: Dict[str, Any] = {
+            "search_depth": "basic",
+            "max_results": 5,
+            "include_answer": "advanced",
+        }
+
+        if query_type == "news":
+            params["topic"] = "news"
+            params["time_range"] = "week"
+            params["days"] = 3
+        elif query_type == "finance":
+            params["time_range"] = "day"
+
+        return params
+
+    @staticmethod
+    def _format_results(query: str, query_type: str, answer: str, raw_results: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """格式化搜索结果"""
         results: List[Dict[str, str]] = []
-        for item in data.get("results", []):
+        for item in raw_results:
+            url = item.get("url", "")
+            source = ""
+            if url:
+                try:
+                    from urllib.parse import urlparse
+                    parsed = urlparse(url)
+                    source = parsed.netloc.lstrip("www.")
+                except Exception:
+                    source = url.split("/")[2].lstrip("www.") if "/" in url else ""
             results.append({
                 "title": item.get("title", ""),
                 "snippet": item.get("content", "")[:500],
-                "url": item.get("url", ""),
-                "source": item.get("url", "").split("/")[2] if "/" in item.get("url", "") else "",
+                "url": url,
+                "source": source,
             })
-
-        answer = data.get("answer", "")
 
         return {
             "success": True,
             "result": {
                 "query": query,
+                "query_type": query_type,
                 "answer": answer,
                 "total_results": len(results),
                 "results": results,

@@ -33,6 +33,24 @@ from app.core.tracing import get_trace_id
 from app.utils.logger import logger
 
 
+def _get_prompt_manager():
+    """获取PromptManager单例"""
+    try:
+        from app.core.prompt_manager import PromptManager
+        pm = PromptManager.get_instance()
+        if pm is None:
+            import os
+            prompts_dir = os.path.join(
+                os.path.dirname(os.path.dirname(__file__)), "prompts"
+            )
+            prompts_dir = os.path.normpath(prompts_dir)
+            pm = PromptManager(prompts_dir=prompts_dir)
+        return pm
+    except Exception as e:
+        logger.warning("Failed to get PromptManager: %s", str(e))
+        return None
+
+
 class SmartRouter:
     """
     智能路由器 - 自动在RAG问答、Agent工具调用和闲聊之间路由
@@ -336,12 +354,23 @@ class SmartRouter:
                 file_size_mb = round(doc.file_size / (1024 * 1024), 1) if doc.file_size else 0
                 kb_info += f"  {i + 1}. {doc.original_filename}（类型: {doc.file_type}，大小: {file_size_mb}MB，分块数: {doc.chunk_count}，状态: {doc.status}）\n"
 
-            prompt = (
-                f"以下是知识库的详细信息：\n\n"
-                f"{kb_info}\n"
-                f"用户问题：{query}\n\n"
-                f"请根据以上知识库信息准确回答用户的问题。如果用户问文档数量，请直接给出准确数字。如果用户问文档列表，请列出所有文档名称。"
-            )
+            prompt = None
+            pm = _get_prompt_manager()
+            if pm:
+                try:
+                    prompt = pm.render(
+                        "rag.kb_metadata_query",
+                        {"kb_info": kb_info, "query": query},
+                    )
+                except Exception as e:
+                    logger.warning("PromptManager render failed for kb_metadata_query: %s", str(e))
+            if not prompt:
+                prompt = (
+                    f"以下是知识库的详细信息：\n\n"
+                    f"{kb_info}\n"
+                    f"用户问题：{query}\n\n"
+                    f"请根据以上知识库信息准确回答用户的问题。如果用户问文档数量，请直接给出准确数字。如果用户问文档列表，请列出所有文档名称。"
+                )
             messages = [{"role": "user", "content": prompt}]
             result = self._llm.chat(messages, temperature=0.3)
 
@@ -524,8 +553,21 @@ class SmartRouter:
         weekdays = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
         date_info = f"当前日期：{now.strftime('%Y年%m月%d日')}（{weekdays[now.weekday()]}）"
 
+        chitchat_system = None
+        pm = _get_prompt_manager()
+        if pm:
+            try:
+                chitchat_system = pm.render(
+                    "rag.chitchat_system",
+                    {"date_info": date_info},
+                )
+            except Exception as e:
+                logger.warning("PromptManager render failed for chitchat_system: %s", str(e))
+        if not chitchat_system:
+            chitchat_system = f"你是一个友好的智能助手，请简洁地回复用户。注意参考对话上下文理解用户的意图。\n{date_info}"
+
         messages = [
-            {"role": "system", "content": f"你是一个友好的智能助手，请简洁地回复用户。注意参考对话上下文理解用户的意图。\n{date_info}"},
+            {"role": "system", "content": chitchat_system},
         ]
 
         if session_id:
@@ -898,6 +940,36 @@ class SmartRouter:
 
         if context:
             sections.append(f"知识库检索结果：\n{context}")
+
+        pm = _get_prompt_manager()
+        if pm:
+            try:
+                if has_degradation:
+                    if sections:
+                        ref_text = "\n\n".join(sections)
+                        return pm.render(
+                            "rag.answer_generation",
+                            {"ref_text": ref_text, "query": query},
+                            variant="degradation",
+                        )
+                    return pm.render(
+                        "rag.answer_generation",
+                        {"query": query},
+                        variant="degradation_no_context",
+                    )
+                if sections:
+                    ref_text = "\n\n".join(sections)
+                    return pm.render(
+                        "rag.answer_generation",
+                        {"ref_text": ref_text, "query": query},
+                    )
+                return pm.render(
+                    "rag.answer_generation",
+                    {"query": query},
+                    variant="no_context",
+                )
+            except Exception as e:
+                logger.warning("PromptManager render failed, falling back to hardcoded: %s", str(e))
 
         if has_degradation:
             if sections:

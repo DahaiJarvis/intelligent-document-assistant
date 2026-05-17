@@ -1,0 +1,106 @@
+prompt_id: evaluation.ragas_metrics
+name: "RAGAS评估指标集"
+description: "RAGAS框架的4个核心评估指标Prompt"
+version: "1.0.0"
+default_variant: "context_precision"
+template: |
+  评估以下检索上下文与问题的相关性。
+
+  问题: {{query}}
+  参考答案: {{reference_answer}}
+  检索上下文:
+  {{context_list}}
+
+  请评估每个上下文的相关性，用JSON格式回复：
+  {"score": 0.0-1.0, "reason": "评估理由"}
+variables:
+  - name: query
+    description: "用户问题"
+    required: true
+  - name: reference_answer
+    description: "参考答案"
+    required: true
+  - name: context_list
+    description: "检索上下文列表"
+    required: true
+tags:
+  - evaluation
+  - ragas
+variants:
+  context_precision:
+    description: "上下文精确度评估"
+    template: |
+      评估以下检索上下文与问题的相关性。
+
+      问题: {{query}}
+      参考答案: {{reference_answer}}
+      检索上下文:
+      {{context_list}}
+
+      请评估每个上下文的相关性，用JSON格式回复：
+      {"score": 0.0-1.0, "reason": "评估理由"}
+    variables:
+      - name: query
+        description: "用户问题"
+        required: true
+      - name: reference_answer
+        description: "参考答案"
+        required: true
+      - name: context_list
+        description: "检索上下文列表"
+        required: true
+  context_recall:
+    description: "上下文召回率评估"
+    template: |
+      评估检索上下文是否覆盖了参考答案中的关键信息。
+
+      问题: {{query}}
+      参考答案: {{reference_answer}}
+      检索上下文: {{context_text}}
+
+      请评估覆盖程度，用JSON格式回复：
+      {"score": 0.0-1.0, "covered_points": [], "missing_points": []}
+    variables:
+      - name: query
+        description: "用户问题"
+        required: true
+      - name: reference_answer
+        description: "参考答案"
+        required: true
+      - name: context_text
+        description: "检索上下文文本"
+        required: true
+  answer_relevancy:
+    description: "回答相关性评估"
+    template: |
+      评估以下回答与问题的相关性。
+
+      问题: {{query}}
+      回答: {{answer}}
+
+      请评估相关性，用JSON格式回复：
+      {"relevance_score": 0.0-1.0, "reason": "评估理由"}
+    variables:
+      - name: query
+        description: "用户问题"
+        required: true
+      - name: answer
+        description: "AI回答"
+        required: true
+  faithfulness:
+    description: "忠实度评估（幻觉检测）"
+    template: |
+      评估回答是否忠实于给定的上下文（即不包含幻觉）。
+
+      上下文: {{context_text}}
+      回答: {{answer}}
+
+      请提取回答中的每个声明，并判断是否被上下文支持。用JSON格式回复：
+      {"claims": [{"claim": "声明内容", "supported": true/false}], "score": 0.0-1.0}
+    variables:
+      - name: context_text
+        description: "上下文文本"
+        required: true
+      - name: answer
+        description: "AI回答"
+        required: true

@@ -1,0 +1,28 @@
+prompt_id: agent.thought_analysis
+name: "Agent思考分析"
+description: "分析用户问题，判断是否需要调用工具"
+version: "1.0.0"
+template: |
+  分析用户问题，判断是否需要调用工具。
+
+  可用工具：
+  {{tool_descriptions}}
+  {{intent_hint}}
+  用户问题：{{query}}
+
+  请用JSON格式回复：
+  {"needs_tool": true/false, "reason": "分析原因", "suggested_tools": ["工具名"]}
+variables:
+  - name: tool_descriptions
+    description: "可用工具列表描述"
+    required: true
+  - name: intent_hint
+    description: "意图识别提示（可能为空字符串）"
+    required: false
+    default: ""
+  - name: query
+    description: "用户问题"
+    required: true
+tags:
+  - agent
+  - thought

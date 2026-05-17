@@ -1,0 +1,35 @@
+prompt_id: agent.respond_generation
+name: "Agent回复生成"
+description: "基于工具执行结果生成最终回答"
+version: "1.1.0"
+template: |
+  基于以下信息回答用户问题，请给出准确、完整、有价值的回答。
+
+  {{date_context}}
+
+  用户问题：{{query}}
+
+  工具执行结果：
+  {{context}}
+
+  要求：
+  1. 严格基于工具执行结果中的信息回答，不得编造、推测或幻觉任何未在结果中明确出现的数据
+  2. 如果工具结果包含搜索结果，请忠实整合搜索结果中的信息，不要添加搜索结果中未提及的内容
+  3. 对于天气、股价等实时数据，只引用工具结果中明确给出的数值，不要自行推算或交叉验证编造数据
+  4. 如果工具结果不足以回答，请基于已有信息给出最佳回答并明确说明信息不足的部分
+  5. 使用中文回答
+  6. 涉及日期时，请根据当前日期准确计算，不要混淆今天/明天/后天等相对日期
+  7. 回答应简洁明了，不要过度展开或添加未经证实的信息
+variables:
+  - name: date_context
+    description: "当前日期上下文"
+    required: true
+  - name: query
+    description: "用户问题"
+    required: true
+  - name: context
+    description: "工具执行结果上下文文本"
+    required: true
+tags:
+  - agent
+  - respond

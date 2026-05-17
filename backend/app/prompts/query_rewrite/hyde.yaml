@@ -1,0 +1,17 @@
+prompt_id: query_rewrite.hyde
+name: "查询改写 - HyDE假设文档"
+description: "生成假设性回答，用回答的向量代替查询向量进行检索"
+version: "1.0.0"
+template: |
+  请根据以下问题，写一段详细的、专业的回答。不需要考虑回答是否完全正确，只需要写一段看起来像真实文档的内容。回答应该包含专业术语和详细解释，长度约200字。
+
+  问题：{{query}}
+
+  回答：
+variables:
+  - name: query
+    description: "用户原始查询"
+    required: true
+tags:
+  - query_rewrite
+  - hyde

@@ -33,6 +33,24 @@ from app.core.llm_client import LLMClient
 from app.utils.logger import logger
 
 
+def _get_prompt_manager():
+    """获取PromptManager单例"""
+    try:
+        from app.core.prompt_manager import PromptManager
+        pm = PromptManager.get_instance()
+        if pm is None:
+            import os
+            prompts_dir = os.path.join(
+                os.path.dirname(os.path.dirname(__file__)), "prompts"
+            )
+            prompts_dir = os.path.normpath(prompts_dir)
+            pm = PromptManager(prompts_dir=prompts_dir)
+        return pm
+    except Exception as e:
+        logger.warning("Failed to get PromptManager: %s", str(e))
+        return None
+
+
 class AgentState(TypedDict, total=False):
     """Agent推理状态 - 在各节点间传递的共享状态字典
 
@@ -140,14 +158,25 @@ class ThoughtNode:
 
         # prompt: 构建分析提示词
         # 包含：可用工具列表、意图识别提示、用户问题、输出格式要求
-        prompt = (
-            f"分析用户问题，判断是否需要调用工具。\n\n"
-            f"可用工具：\n{tool_descriptions}\n"
-            f"{intent_hint}\n"
-            f"用户问题：{query}\n\n"
-            f"请用JSON格式回复：\n"
-            f'{{"needs_tool": true/false, "reason": "分析原因", "suggested_tools": ["工具名"]}}'
-        )
+        prompt = None
+        pm = _get_prompt_manager()
+        if pm:
+            try:
+                prompt = pm.render(
+                    "agent.thought_analysis",
+                    {"tool_descriptions": tool_descriptions, "intent_hint": intent_hint, "query": query},
+                )
+            except Exception as e:
+                logger.warning("PromptManager render failed for thought_analysis: %s", str(e))
+        if not prompt:
+            prompt = (
+                f"分析用户问题，判断是否需要调用工具。\n\n"
+                f"可用工具：\n{tool_descriptions}\n"
+                f"{intent_hint}\n"
+                f"用户问题：{query}\n\n"
+                f"请用JSON格式回复：\n"
+                f'{{"needs_tool": true/false, "reason": "分析原因", "suggested_tools": ["工具名"]}}'
+            )
 
         # messages: 构建消息列表，调用LLM进行分析
         messages = [{"role": "user", "content": prompt}]
@@ -282,17 +311,34 @@ class PlanNode:
 
         # prompt: 构建规划提示词
         # 包含：当前日期、用户问题、分析结果、意图信息、可用工具、输出格式要求
-        prompt = (
-            f"基于以下分析，制定工具调用计划：\n\n"
-            f"{date_info}\n"
-            f"用户问题：{query}\n"
-            f"分析结果：{thought.get('analysis', '')}\n"
-            f"{intent_context}"
-            f"可用工具：{json.dumps(tool_details, ensure_ascii=False, default=str)}\n\n"
-            f"请制定执行计划，用JSON格式回复：\n"
-            f'{{"steps": [{{"id": "step_1", "tool": "工具名", "params": {{}}, "purpose": "目的"}}]}}\n\n'
-            f"注意：params中的参数必须与工具的parameters_schema匹配。如果用户问题涉及相对日期（今天/明天/昨天等），请在搜索参数中使用绝对日期。"
-        )
+        prompt = None
+        pm = _get_prompt_manager()
+        if pm:
+            try:
+                prompt = pm.render(
+                    "agent.plan_generation",
+                    {
+                        "date_info": date_info,
+                        "query": query,
+                        "analysis": thought.get('analysis', ''),
+                        "intent_context": intent_context,
+                        "tool_details": json.dumps(tool_details, ensure_ascii=False, default=str),
+                    },
+                )
+            except Exception as e:
+                logger.warning("PromptManager render failed for plan_generation: %s", str(e))
+        if not prompt:
+            prompt = (
+                f"基于以下分析，制定工具调用计划：\n\n"
+                f"{date_info}\n"
+                f"用户问题：{query}\n"
+                f"分析结果：{thought.get('analysis', '')}\n"
+                f"{intent_context}"
+                f"可用工具：{json.dumps(tool_details, ensure_ascii=False, default=str)}\n\n"
+                f"请制定执行计划，用JSON格式回复：\n"
+                f'{{"steps": [{{"id": "step_1", "tool": "工具名", "params": {{}}, "purpose": "目的"}}]}}\n\n'
+                f"注意：params中的参数必须与工具的parameters_schema匹配。如果用户问题涉及相对日期（今天/明天/昨天等），请在搜索参数中使用绝对日期。"
+            )
 
         # messages: 构建消息列表，调用LLM进行规划
         messages = [{"role": "user", "content": prompt}]
@@ -371,25 +417,45 @@ class FastPlanNode:
         self._llm = llm
         self._tool_registry = tool_registry
 
+    WEATHER_KEYWORDS = None
+
+    @classmethod
+    def _get_weather_keywords(cls):
+        """获取天气关键词集合，优先从WebSearchTool复用，避免重复定义"""
+        if cls.WEATHER_KEYWORDS is not None:
+            return cls.WEATHER_KEYWORDS
+        try:
+            from app.tools.web_search import WebSearchTool
+            cls.WEATHER_KEYWORDS = set(WebSearchTool.WEATHER_KEYWORDS)
+        except ImportError:
+            cls.WEATHER_KEYWORDS = {"天气", "气温", "温度", "下雨", "下雪", "台风", "暴雨",
+                                    "晴天", "阴天", "多云", "大风", "雾霾", "沙尘"}
+        return cls.WEATHER_KEYWORDS
+
     def _resolve_relative_dates(self, query: str) -> str:
         """将查询中的相对日期（今天/明天/昨天等）替换为绝对日期
+
+        对于天气类查询，保留"今天"等相对日期不替换，因为搜索引擎对
+        "今天天气"返回实况数据，而对"2026年05月17日天气"返回预报数据。
 
         Args:
             query: 原始查询文本
 
         Returns:
-            替换后的查询文本，如"今天天气" -> "2026年05月12日天气"
+            替换后的查询文本，如"明天天气" -> "2026年05月18日天气"
         """
         from datetime import datetime, timedelta
+
+        is_weather_query = any(kw in query for kw in self._get_weather_keywords())
+
         resolved = query
-        # 遍历相对日期映射表，逐个替换
-        for word, offset in self.RELATIVE_DATE_MAP.items():
+        sorted_dates = sorted(self.RELATIVE_DATE_MAP.items(), key=lambda x: len(x[0]), reverse=True)
+        for word, offset in sorted_dates:
             if word in resolved:
-                # 计算目标日期：当前日期 + 偏移天数
+                if is_weather_query and offset == 0:
+                    continue
                 target_date = datetime.now() + timedelta(days=offset)
-                # 格式化为"YYYY年MM月DD日"
                 date_str = target_date.strftime("%Y年%m月%d日")
-                # 替换相对日期为绝对日期
                 resolved = resolved.replace(word, date_str)
         return resolved
 
@@ -642,16 +708,27 @@ class ObserveNode:
 
         # prompt: 构建评估提示词
         # 包含：用户问题、执行结果摘要、决策选项说明
-        prompt = (
-            f"评估工具执行结果：\n\n"
-            f"用户问题：{query}\n"
-            f"执行结果：\n{chr(10).join(results_summary)}\n\n"
-            f"请判断：\n"
-            f"1. 结果是否足以回答用户问题？→ respond\n"
-            f"2. 是否需要重新规划？→ replan\n"
-            f"3. 是否需要继续执行下一步？→ continue\n\n"
-            f'请用JSON格式回复：{{"decision": "respond/replan/continue", "reason": "原因"}}'
-        )
+        prompt = None
+        pm = _get_prompt_manager()
+        if pm:
+            try:
+                prompt = pm.render(
+                    "agent.observe_evaluation",
+                    {"query": query, "results_summary": chr(10).join(results_summary)},
+                )
+            except Exception as e:
+                logger.warning("PromptManager render failed for observe_evaluation: %s", str(e))
+        if not prompt:
+            prompt = (
+                f"评估工具执行结果：\n\n"
+                f"用户问题：{query}\n"
+                f"执行结果：\n{chr(10).join(results_summary)}\n\n"
+                f"请判断：\n"
+                f"1. 结果是否足以回答用户问题？→ respond\n"
+                f"2. 是否需要重新规划？→ replan\n"
+                f"3. 是否需要继续执行下一步？→ continue\n\n"
+                f'请用JSON格式回复：{{"decision": "respond/replan/continue", "reason": "原因"}}'
+            )
 
         # messages: 构建消息列表，调用LLM进行评估
         messages = [{"role": "user", "content": prompt}]
@@ -728,18 +805,31 @@ class RespondNode:
 
         # prompt: 构建回答生成提示词
         # 包含：当前日期、用户问题、工具执行结果、回答要求
-        prompt = (
-            f"基于以下信息回答用户问题，请给出准确、完整、有价值的回答。\n\n"
-            f"{date_context}\n\n"
-            f"用户问题：{query}\n\n"
-            f"工具执行结果：\n{context}\n\n"
-            f"要求：\n"
-            f"1. 综合以上信息回答，不要简单重复工具结果\n"
-            f"2. 如果工具结果包含搜索结果，请整合信息给出完整回答\n"
-            f"3. 如果工具结果不足以回答，请基于已有信息给出最佳回答并说明局限\n"
-            f"4. 使用中文回答\n"
-            f"5. 涉及日期时，请根据当前日期准确计算，不要混淆今天/明天/后天等相对日期"
-        )
+        prompt = None
+        pm = _get_prompt_manager()
+        if pm:
+            try:
+                prompt = pm.render(
+                    "agent.respond_generation",
+                    {"date_context": date_context, "query": query, "context": context},
+                )
+            except Exception as e:
+                logger.warning("PromptManager render failed for respond_generation: %s", str(e))
+        if not prompt:
+            prompt = (
+                f"基于以下信息回答用户问题，请给出准确、完整、有价值的回答。\n\n"
+                f"{date_context}\n\n"
+                f"用户问题：{query}\n\n"
+                f"工具执行结果：\n{context}\n\n"
+                f"要求：\n"
+                f"1. 严格基于工具执行结果中的信息回答，不得编造、推测或幻觉任何未在结果中明确出现的数据\n"
+                f"2. 如果工具结果包含搜索结果，请忠实整合搜索结果中的信息，不要添加搜索结果中未提及的内容\n"
+                f"3. 对于天气、股价等实时数据，只引用工具结果中明确给出的数值，不要自行推算或交叉验证编造数据\n"
+                f"4. 如果工具结果不足以回答，请基于已有信息给出最佳回答并明确说明信息不足的部分\n"
+                f"5. 使用中文回答\n"
+                f"6. 涉及日期时，请根据当前日期准确计算，不要混淆今天/明天/后天等相对日期\n"
+                f"7. 回答应简洁明了，不要过度展开或添加未经证实的信息"
+            )
 
         # messages: 构建消息列表，调用LLM生成回答
         messages = [{"role": "user", "content": prompt}]
@@ -774,18 +864,31 @@ class RespondNode:
         date_context = self._get_date_context()
 
         # prompt: 构建回答生成提示词
-        prompt = (
-            f"基于以下信息回答用户问题，请给出准确、完整、有价值的回答。\n\n"
-            f"{date_context}\n\n"
-            f"用户问题：{query}\n\n"
-            f"工具执行结果：\n{context}\n\n"
-            f"要求：\n"
-            f"1. 综合以上信息回答，不要简单重复工具结果\n"
-            f"2. 如果工具结果包含搜索结果，请整合信息给出完整回答\n"
-            f"3. 如果工具结果不足以回答，请基于已有信息给出最佳回答并说明局限\n"
-            f"4. 使用中文回答\n"
-            f"5. 涉及日期时，请根据当前日期准确计算，不要混淆今天/明天/后天等相对日期"
-        )
+        prompt = None
+        pm = _get_prompt_manager()
+        if pm:
+            try:
+                prompt = pm.render(
+                    "agent.respond_generation",
+                    {"date_context": date_context, "query": query, "context": context},
+                )
+            except Exception as e:
+                logger.warning("PromptManager render failed for respond_generation: %s", str(e))
+        if not prompt:
+            prompt = (
+                f"基于以下信息回答用户问题，请给出准确、完整、有价值的回答。\n\n"
+                f"{date_context}\n\n"
+                f"用户问题：{query}\n\n"
+                f"工具执行结果：\n{context}\n\n"
+                f"要求：\n"
+                f"1. 严格基于工具执行结果中的信息回答，不得编造、推测或幻觉任何未在结果中明确出现的数据\n"
+                f"2. 如果工具结果包含搜索结果，请忠实整合搜索结果中的信息，不要添加搜索结果中未提及的内容\n"
+                f"3. 对于天气、股价等实时数据，只引用工具结果中明确给出的数值，不要自行推算或交叉验证编造数据\n"
+                f"4. 如果工具结果不足以回答，请基于已有信息给出最佳回答并明确说明信息不足的部分\n"
+                f"5. 使用中文回答\n"
+                f"6. 涉及日期时，请根据当前日期准确计算，不要混淆今天/明天/后天等相对日期\n"
+                f"7. 回答应简洁明了，不要过度展开或添加未经证实的信息"
+            )
 
         # messages: 构建消息列表，调用LLM流式生成回答
         messages = [{"role": "user", "content": prompt}]

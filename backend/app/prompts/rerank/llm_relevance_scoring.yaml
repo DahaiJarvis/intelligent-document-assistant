@@ -1,0 +1,23 @@
+prompt_id: rerank.llm_relevance_scoring
+name: "LLM相关性打分"
+description: "使用LLM评估文档与查询的相关性，输出0-10分数"
+version: "1.0.0"
+template: |
+  请评估以下文档与查询的相关性，只输出一个0到10的整数分数。
+  10表示完全相关，0表示完全不相关。
+
+  查询：{{query}}
+
+  文档：{{document}}
+
+  相关性分数：
+variables:
+  - name: query
+    description: "查询文本"
+    required: true
+  - name: document
+    description: "文档内容"
+    required: true
+tags:
+  - rerank
+  - llm_scoring

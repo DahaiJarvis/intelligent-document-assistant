@@ -156,6 +156,23 @@ class LLMRelationExtractor:
             self._llm_client = LLMClient.get_instance()
         return self._llm_client
 
+    def _get_prompt_manager(self):
+        """获取PromptManager单例"""
+        try:
+            from app.core.prompt_manager import PromptManager
+            pm = PromptManager.get_instance()
+            if pm is None:
+                import os
+                prompts_dir = os.path.join(
+                    os.path.dirname(os.path.dirname(__file__)), "prompts"
+                )
+                prompts_dir = os.path.normpath(prompts_dir)
+                pm = PromptManager(prompts_dir=prompts_dir)
+            return pm
+        except Exception as e:
+            logger.warning("Failed to get PromptManager: %s", str(e))
+            return None
+
     def extract_relations(
         self,
         text: str,
@@ -212,16 +229,28 @@ class LLMRelationExtractor:
         llm = self._get_llm_client()
 
         types_description = self._build_types_description(relation_types)
-        system_prompt = self.RE_SYSTEM_PROMPT.format(relation_types=types_description)
-
         entities_text = self._format_entities(entities)
 
-        max_text_length = 3000
-        truncated_text = text[:max_text_length] if len(text) > max_text_length else text
-        user_prompt = self.RE_USER_PROMPT_TEMPLATE.format(
-            entities=entities_text,
-            text=truncated_text,
-        )
+        system_prompt = None
+        user_prompt = None
+        pm = self._get_prompt_manager()
+        if pm:
+            try:
+                system_prompt, user_prompt = pm.render_system_user(
+                    "knowledge_graph.relation_extraction",
+                    {"relation_types": types_description, "entities": entities_text, "text": text[:3000] if len(text) > 3000 else text},
+                )
+            except Exception as e:
+                logger.warning("PromptManager render failed for RE: %s", str(e))
+        if not system_prompt:
+            system_prompt = self.RE_SYSTEM_PROMPT.format(relation_types=types_description)
+        if not user_prompt:
+            max_text_length = 3000
+            truncated_text = text[:max_text_length] if len(text) > max_text_length else text
+            user_prompt = self.RE_USER_PROMPT_TEMPLATE.format(
+                entities=entities_text,
+                text=truncated_text,
+            )
 
         messages = [
             {"role": "system", "content": system_prompt},

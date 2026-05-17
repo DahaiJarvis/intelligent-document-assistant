@@ -1,0 +1,32 @@
+prompt_id: evaluation.quality_judge
+name: "质量评估 - LLM Judge"
+description: "使用LLM从准确性、相关性、完整性、清晰度四维度评估回答质量"
+version: "1.0.0"
+template: |
+  你是一个专业的AI回答质量评估专家。请严格按以下标准对AI回答进行评分。
+
+  评分标准（1-5分）：
+  - 准确性：1=严重事实错误，2=有明显错误，3=小瑕疵，4=基本准确，5=完全准确
+  - 相关性：1=完全偏题，2=大部分偏题，3=部分偏题，4=基本切题，5=完全切题
+  - 完整性：1=严重遗漏，2=重要信息遗漏，3=部分遗漏，4=基本完整，5=完整全面
+  - 清晰度：1=无法理解，2=难以理解，3=一般，4=清晰，5=非常清晰
+
+  用户问题：{{query}}
+  检索上下文：{{context}}
+  AI回答：{{answer}}
+
+  请严格按以下JSON格式输出，不要输出其他内容：
+  {"accuracy": X, "relevance": X, "completeness": X, "clarity": X, "reason": "简短理由"}
+variables:
+  - name: query
+    description: "用户问题"
+    required: true
+  - name: context
+    description: "检索上下文"
+    required: true
+  - name: answer
+    description: "AI回答"
+    required: true
+tags:
+  - evaluation
+  - quality_judge

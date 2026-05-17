@@ -1,0 +1,34 @@
+prompt_id: rag.self_rag_relevance
+name: "Self-RAG相关性评估"
+description: "评估检索结果与用户查询的相关性，用于Self-RAG纠正策略"
+version: "1.0.0"
+template: |
+  请评估以下检索结果与用户查询的相关性。
+
+  用户查询：{{query}}
+
+  检索结果：
+  {{docs}}
+
+  请从以下维度评估：
+  1. 语义相关性：检索文档是否与查询主题相关(0-1分)
+  2. 信息充分性：检索文档是否包含足够信息回答问题(0-1分)
+  3. 内容可信度：检索文档内容是否自洽(0-1分)
+
+  请按以下格式输出(不要输出其他内容)：
+  相关性:0.X
+  充分性:0.X
+  可信度:0.X
+  综合:0.X
+  原因:一句话说明
+variables:
+  - name: query
+    description: "用户查询"
+    required: true
+  - name: docs
+    description: "检索结果文本"
+    required: true
+tags:
+  - rag
+  - self_rag
+  - relevance_evaluation

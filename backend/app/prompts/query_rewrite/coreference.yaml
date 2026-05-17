@@ -1,0 +1,23 @@
+prompt_id: query_rewrite.coreference
+name: "查询改写 - 指代消解"
+description: "根据对话历史将查询中的代词和指代词替换为具体实体"
+version: "1.0.0"
+template: |
+  根据以下对话历史，将用户最新问题中的代词和指代词替换为具体实体。
+  只输出替换后的完整问题，不要解释。
+
+  对话历史：
+  {{history_text}}
+  用户最新问题：{{query}}
+
+  替换后的问题：
+variables:
+  - name: history_text
+    description: "对话历史文本"
+    required: true
+  - name: query
+    description: "用户原始查询"
+    required: true
+tags:
+  - query_rewrite
+  - coreference

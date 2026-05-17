@@ -1,0 +1,16 @@
+prompt_id: query_rewrite.decomposition
+name: "查询改写 - 复杂查询分解"
+description: "将复杂查询分解为多个子问题"
+version: "1.0.0"
+template: |
+  请将以下复杂查询分解为2-3个独立的子问题，每个子问题只包含一个核心问题。
+  每行一个子问题，不要编号。
+
+  原始查询：{{query}}
+variables:
+  - name: query
+    description: "用户原始复杂查询"
+    required: true
+tags:
+  - query_rewrite
+  - decomposition

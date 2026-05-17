@@ -1,0 +1,33 @@
+prompt_id: long_doc.key_info_extraction
+name: "长文档关键信息提取"
+description: "从文档分片中提取核心论点、关键数据和重要结论"
+version: "1.0.0"
+system: |
+  你是一个专业的文档分析助手，擅长提取文档中的关键信息。
+template: |
+  请从以下文本中提取关键信息，严格按照JSON格式输出：
+
+  章节标题: {{chapter_title}}
+
+  文本内容（前3000字）:
+  {{content}}
+
+  请输出以下JSON格式：
+  ```json
+  {
+    "core_arguments": ["核心论点1", "核心论点2"],
+    "key_data": ["关键数据1", "关键数据2"],
+    "conclusions": ["重要结论1", "重要结论2"],
+    "key_terms": ["关键术语1", "关键术语2"]
+  }
+  ```
+variables:
+  - name: chapter_title
+    description: "章节标题"
+    required: true
+  - name: content
+    description: "文本内容"
+    required: true
+tags:
+  - long_doc
+  - key_info

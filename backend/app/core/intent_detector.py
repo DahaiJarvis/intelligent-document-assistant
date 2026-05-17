@@ -435,6 +435,24 @@ class IntentDetector:
         cls._llm_client = llm_client
 
     @classmethod
+    def _get_prompt_manager(cls):
+        """获取PromptManager单例"""
+        try:
+            from app.core.prompt_manager import PromptManager
+            pm = PromptManager.get_instance()
+            if pm is None:
+                import os
+                prompts_dir = os.path.join(
+                    os.path.dirname(os.path.dirname(__file__)), "prompts"
+                )
+                prompts_dir = os.path.normpath(prompts_dir)
+                pm = PromptManager(prompts_dir=prompts_dir)
+            return pm
+        except Exception as e:
+            logger.warning("Failed to get PromptManager: %s", str(e))
+            return None
+
+    @classmethod
     def _calibrate_confidence(cls, confidence: float, reason: str, query: str) -> float:
         """
         置信度校准
@@ -731,16 +749,27 @@ class IntentDetector:
             return None
 
         try:
-            prompt = (
-                f"判断以下用户查询的意图类型，只需返回JSON：\n\n"
-                f'用户查询："{query}"\n\n'
-                f"意图类型：\n"
-                f"- tool_call: 需要实时数据或外部工具（天气/新闻/搜索/CRM/OA等）\n"
-                f"- knowledge_qa: 知识性问答，可基于已有知识回答\n"
-                f"- chitchat: 闲聊打招呼\n\n"
-                f'返回：{{"intent": "tool_call/knowledge_qa/chitchat", "reason": "原因", "tool_name": "工具名(仅tool_call)"}}\n'
-                f"tool_name: web_search/crm_sales/oa_attendance"
-            )
+            prompt = None
+            pm = cls._get_prompt_manager()
+            if pm:
+                try:
+                    prompt = pm.render(
+                        "agent.intent_detection",
+                        {"query": query},
+                    )
+                except Exception as e:
+                    logger.warning("PromptManager render failed for intent_detection: %s", str(e))
+            if not prompt:
+                prompt = (
+                    f"判断以下用户查询的意图类型，只需返回JSON：\n\n"
+                    f'用户查询："{query}"\n\n'
+                    f"意图类型：\n"
+                    f"- tool_call: 需要实时数据或外部工具（天气/新闻/搜索/CRM/OA等）\n"
+                    f"- knowledge_qa: 知识性问答，可基于已有知识回答\n"
+                    f"- chitchat: 闲聊打招呼\n\n"
+                    f'返回：{{"intent": "tool_call/knowledge_qa/chitchat", "reason": "原因", "tool_name": "工具名(仅tool_call)"}}\n'
+                    f"tool_name: web_search/crm_sales/oa_attendance"
+                )
 
             messages = [{"role": "user", "content": prompt}]
             result = cls._llm_client.chat(messages, temperature=0.1, max_tokens=200)

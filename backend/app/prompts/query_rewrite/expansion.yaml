@@ -1,0 +1,19 @@
+prompt_id: query_rewrite.expansion
+name: "查询改写 - 扩展查询"
+description: "生成查询的同义表达和相关子查询，扩大检索覆盖面"
+version: "1.0.0"
+template: |
+  请为以下查询生成3个不同角度的同义查询，用于信息检索。
+  要求：
+  1. 保持原始查询的核心意图
+  2. 使用不同的表达方式和词汇
+  3. 每行一个查询，不要编号
+
+  原始查询：{{query}}
+variables:
+  - name: query
+    description: "用户原始查询"
+    required: true
+tags:
+  - query_rewrite
+  - expansion

@@ -14,6 +14,24 @@ from typing import Any, Dict, List, Optional
 from app.utils.logger import logger
 
 
+def _get_prompt_manager():
+    """获取PromptManager单例"""
+    try:
+        from app.core.prompt_manager import PromptManager
+        pm = PromptManager.get_instance()
+        if pm is None:
+            import os
+            prompts_dir = os.path.join(
+                os.path.dirname(os.path.dirname(__file__)), "prompts"
+            )
+            prompts_dir = os.path.normpath(prompts_dir)
+            pm = PromptManager(prompts_dir=prompts_dir)
+        return pm
+    except Exception as e:
+        logger.warning("Failed to get PromptManager: %s", str(e))
+        return None
+
+
 class RAGASEvaluator:
     """RAGAS评估器 - 使用LLM评估RAG系统输出质量"""
 
@@ -45,18 +63,31 @@ class RAGASEvaluator:
 
         评估检索到的上下文中与问题相关的比例
         """
-        prompt = (
-            f"评估以下检索上下文与问题的相关性。\n\n"
-            f"问题: {query}\n"
-            f"参考答案: {reference_answer}\n"
-            f"检索上下文:\n"
-        )
-        for ctx in contexts:
-            prompt += f"- {ctx.get('content', '')}\n"
-        prompt += (
-            "\n请评估每个上下文的相关性，用JSON格式回复：\n"
-            '{"score": 0.0-1.0, "reason": "评估理由"}'
-        )
+        prompt = None
+        pm = _get_prompt_manager()
+        if pm:
+            try:
+                context_list = "\n".join(f"- {ctx.get('content', '')}" for ctx in contexts)
+                prompt = pm.render(
+                    "evaluation.ragas_metrics",
+                    {"query": query, "reference_answer": reference_answer, "context_list": context_list},
+                    variant="context_precision",
+                )
+            except Exception as e:
+                logger.warning("PromptManager render failed for context_precision: %s", str(e))
+        if not prompt:
+            prompt = (
+                f"评估以下检索上下文与问题的相关性。\n\n"
+                f"问题: {query}\n"
+                f"参考答案: {reference_answer}\n"
+                f"检索上下文:\n"
+            )
+            for ctx in contexts:
+                prompt += f"- {ctx.get('content', '')}\n"
+            prompt += (
+                "\n请评估每个上下文的相关性，用JSON格式回复：\n"
+                '{"score": 0.0-1.0, "reason": "评估理由"}'
+            )
 
         result = self._llm.chat([{"role": "user", "content": prompt}], temperature=0.1)
         return self._parse_score(result.get("content", ""), default=0.5)
@@ -73,14 +104,26 @@ class RAGASEvaluator:
         评估参考答案中的信息是否被检索上下文覆盖
         """
         context_text = "\n".join(ctx.get("content", "") for ctx in contexts)
-        prompt = (
-            f"评估检索上下文是否覆盖了参考答案中的关键信息。\n\n"
-            f"问题: {query}\n"
-            f"参考答案: {reference_answer}\n"
-            f"检索上下文: {context_text}\n\n"
-            f"请评估覆盖程度，用JSON格式回复：\n"
-            '{"score": 0.0-1.0, "covered_points": [], "missing_points": []}'
-        )
+        prompt = None
+        pm = _get_prompt_manager()
+        if pm:
+            try:
+                prompt = pm.render(
+                    "evaluation.ragas_metrics",
+                    {"query": query, "reference_answer": reference_answer, "context_text": context_text},
+                    variant="context_recall",
+                )
+            except Exception as e:
+                logger.warning("PromptManager render failed for context_recall: %s", str(e))
+        if not prompt:
+            prompt = (
+                f"评估检索上下文是否覆盖了参考答案中的关键信息。\n\n"
+                f"问题: {query}\n"
+                f"参考答案: {reference_answer}\n"
+                f"检索上下文: {context_text}\n\n"
+                f"请评估覆盖程度，用JSON格式回复：\n"
+                '{"score": 0.0-1.0, "covered_points": [], "missing_points": []}'
+            )
 
         result = self._llm.chat([{"role": "user", "content": prompt}], temperature=0.1)
         return self._parse_score(result.get("content", ""), default=0.5)
@@ -93,13 +136,25 @@ class RAGASEvaluator:
         """
         计算Answer Relevancy - 回答与问题的相关性
         """
-        prompt = (
-            f"评估以下回答与问题的相关性。\n\n"
-            f"问题: {query}\n"
-            f"回答: {answer}\n\n"
-            f"请评估相关性，用JSON格式回复：\n"
-            '{"relevance_score": 0.0-1.0, "reason": "评估理由"}'
-        )
+        prompt = None
+        pm = _get_prompt_manager()
+        if pm:
+            try:
+                prompt = pm.render(
+                    "evaluation.ragas_metrics",
+                    {"query": query, "answer": answer},
+                    variant="answer_relevancy",
+                )
+            except Exception as e:
+                logger.warning("PromptManager render failed for answer_relevancy: %s", str(e))
+        if not prompt:
+            prompt = (
+                f"评估以下回答与问题的相关性。\n\n"
+                f"问题: {query}\n"
+                f"回答: {answer}\n\n"
+                f"请评估相关性，用JSON格式回复：\n"
+                '{"relevance_score": 0.0-1.0, "reason": "评估理由"}'
+            )
 
         result = self._llm.chat([{"role": "user", "content": prompt}], temperature=0.1)
         return self._parse_score(result.get("content", ""), default=0.5)
@@ -116,13 +171,25 @@ class RAGASEvaluator:
         检测回答是否基于上下文，而非幻觉
         """
         context_text = "\n".join(ctx.get("content", "") for ctx in contexts)
-        prompt = (
-            f"评估回答是否忠实于给定的上下文（即不包含幻觉）。\n\n"
-            f"上下文: {context_text}\n"
-            f"回答: {answer}\n\n"
-            f"请提取回答中的每个声明，并判断是否被上下文支持。用JSON格式回复：\n"
-            '{"claims": [{"claim": "声明内容", "supported": true/false}], "score": 0.0-1.0}'
-        )
+        prompt = None
+        pm = _get_prompt_manager()
+        if pm:
+            try:
+                prompt = pm.render(
+                    "evaluation.ragas_metrics",
+                    {"context_text": context_text, "answer": answer},
+                    variant="faithfulness",
+                )
+            except Exception as e:
+                logger.warning("PromptManager render failed for faithfulness: %s", str(e))
+        if not prompt:
+            prompt = (
+                f"评估回答是否忠实于给定的上下文（即不包含幻觉）。\n\n"
+                f"上下文: {context_text}\n"
+                f"回答: {answer}\n\n"
+                f"请提取回答中的每个声明，并判断是否被上下文支持。用JSON格式回复：\n"
+                '{"claims": [{"claim": "声明内容", "supported": true/false}], "score": 0.0-1.0}'
+            )
 
         result = self._llm.chat([{"role": "user", "content": prompt}], temperature=0.1)
         content = result.get("content", "")

@@ -1,0 +1,20 @@
+prompt_id: document.summary_detailed
+name: "文档摘要 - 详细"
+description: "生成300字以内的详细摘要"
+version: "1.0.0"
+template: |
+  {{query_focus}}请用300字以内详细概括以下文档的主要内容，包括背景、方法、结论：
+
+  {{content}}
+variables:
+  - name: content
+    description: "文档内容"
+    required: true
+  - name: query_focus
+    description: "用户关注点前缀（可能为空）"
+    required: false
+    default: ""
+tags:
+  - document
+  - summary
+  - detailed

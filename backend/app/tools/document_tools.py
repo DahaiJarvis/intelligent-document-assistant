@@ -26,6 +26,24 @@ from app.core.deep_fusion_retriever import DeepFusionRetriever
 from app.utils.logger import logger
 
 
+def _get_prompt_manager():
+    """获取PromptManager单例"""
+    try:
+        from app.core.prompt_manager import PromptManager
+        pm = PromptManager.get_instance()
+        if pm is None:
+            import os
+            prompts_dir = os.path.join(
+                os.path.dirname(os.path.dirname(__file__)), "prompts"
+            )
+            prompts_dir = os.path.normpath(prompts_dir)
+            pm = PromptManager(prompts_dir=prompts_dir)
+        return pm
+    except Exception as e:
+        logger.warning("Failed to get PromptManager: %s", str(e))
+        return None
+
+
 class DocumentSummaryTool(BaseTool):
     """
     文档摘要工具 - 生成文档的智能摘要
@@ -65,12 +83,24 @@ class DocumentSummaryTool(BaseTool):
             "key_points": "请提取以下文档的关键要点，每个要点一行，用编号标记：\n\n",
         }
 
-        prompt_prefix = mode_prompts.get(mode, mode_prompts["detailed"])
-
-        if query:
-            prompt_prefix = f"用户关注：{query}\n\n{prompt_prefix}"
-
-        prompt = prompt_prefix + content[:3000]
+        prompt = None
+        pm = _get_prompt_manager()
+        if pm:
+            try:
+                prompt_id_map = {"brief": "document.summary_brief", "detailed": "document.summary_detailed", "key_points": "document.summary_key_points"}
+                prompt_id = prompt_id_map.get(mode, "document.summary_detailed")
+                query_focus = f"用户关注：{query}\n\n" if query else ""
+                prompt = pm.render(
+                    prompt_id,
+                    {"content": content[:3000], "query_focus": query_focus},
+                )
+            except Exception as e:
+                logger.warning("PromptManager render failed for summary: %s", str(e))
+        if not prompt:
+            prompt_prefix = mode_prompts.get(mode, mode_prompts["detailed"])
+            if query:
+                prompt_prefix = f"用户关注：{query}\n\n{prompt_prefix}"
+            prompt = prompt_prefix + content[:3000]
 
         try:
             result = llm.chat(
@@ -129,13 +159,24 @@ class DocumentCompareTool(BaseTool):
 
         focus_text = f"\n请特别关注：{focus}" if focus else ""
 
-        prompt = (
-            f"请对比以下两份文档的异同，从核心观点、数据事实、方法论、结论等维度分析：{focus_text}\n\n"
-            f"【文档A】\n{content_a[:2000]}\n\n"
-            f"【文档B】\n{content_b[:2000]}\n\n"
-            f"请按以下格式输出：\n"
-            f"1. 相同点\n2. 不同点\n3. 总结"
-        )
+        prompt = None
+        pm = _get_prompt_manager()
+        if pm:
+            try:
+                prompt = pm.render(
+                    "document.compare",
+                    {"content_a": content_a[:2000], "content_b": content_b[:2000], "focus_text": focus_text},
+                )
+            except Exception as e:
+                logger.warning("PromptManager render failed for compare: %s", str(e))
+        if not prompt:
+            prompt = (
+                f"请对比以下两份文档的异同，从核心观点、数据事实、方法论、结论等维度分析：{focus_text}\n\n"
+                f"【文档A】\n{content_a[:2000]}\n\n"
+                f"【文档B】\n{content_b[:2000]}\n\n"
+                f"请按以下格式输出：\n"
+                f"1. 相同点\n2. 不同点\n3. 总结"
+            )
 
         try:
             result = llm.chat(
@@ -208,13 +249,26 @@ class ReportGeneratorTool(BaseTool):
             ),
         }
 
-        template = type_templates.get(report_type, type_templates["research"])
-        prompt = template.format(topic=topic)
-
-        if content:
-            prompt += f"参考内容：\n{content[:4000]}\n\n"
-
-        prompt += "请确保报告内容专业、结构清晰、论据充分。"
+        prompt = None
+        pm = _get_prompt_manager()
+        if pm:
+            try:
+                variant_map = {"research": "", "analysis": "analysis", "summary": "summary"}
+                variant = variant_map.get(report_type, "")
+                content_section = f"参考内容：\n{content[:4000]}\n\n" if content else ""
+                prompt = pm.render(
+                    "document.report_generation",
+                    {"topic": topic, "content_section": content_section},
+                    variant=variant,
+                )
+            except Exception as e:
+                logger.warning("PromptManager render failed for report: %s", str(e))
+        if not prompt:
+            template = type_templates.get(report_type, type_templates["research"])
+            prompt = template.format(topic=topic)
+            if content:
+                prompt += f"参考内容：\n{content[:4000]}\n\n"
+            prompt += "请确保报告内容专业、结构清晰、论据充分。"
 
         try:
             result = llm.chat(

@@ -1,0 +1,21 @@
+prompt_id: rag.kb_metadata_query
+name: "知识库元数据查询"
+description: "查询知识库文档列表、文档数量等元数据信息"
+version: "1.0.0"
+template: |
+  以下是知识库的详细信息：
+
+  {{kb_info}}
+  用户问题：{{query}}
+
+  请根据以上知识库信息准确回答用户的问题。如果用户问文档数量，请直接给出准确数字。如果用户问文档列表，请列出所有文档名称。
+variables:
+  - name: kb_info
+    description: "知识库详细信息（名称、描述、文档列表等）"
+    required: true
+  - name: query
+    description: "用户问题"
+    required: true
+tags:
+  - rag
+  - kb_metadata

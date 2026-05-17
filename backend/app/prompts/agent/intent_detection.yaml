@@ -1,0 +1,23 @@
+prompt_id: agent.intent_detection
+name: "LLM意图识别"
+description: "使用LLM判断用户查询的意图类型"
+version: "1.0.0"
+template: |
+  判断以下用户查询的意图类型，只需返回JSON：
+
+  用户查询："{{query}}"
+
+  意图类型：
+  - tool_call: 需要实时数据或外部工具（天气/新闻/搜索/CRM/OA等）
+  - knowledge_qa: 知识性问答，可基于已有知识回答
+  - chitchat: 闲聊打招呼
+
+  返回：{"intent": "tool_call/knowledge_qa/chitchat", "reason": "原因", "tool_name": "工具名(仅tool_call)"}
+  tool_name: web_search/crm_sales/oa_attendance
+variables:
+  - name: query
+    description: "用户查询"
+    required: true
+tags:
+  - agent
+  - intent_detection

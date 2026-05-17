@@ -1,0 +1,37 @@
+prompt_id: long_doc.shard_summary
+name: "长文档分片摘要"
+description: "为文档分片生成简洁摘要"
+version: "1.0.0"
+system: |
+  你是一个专业的文档摘要生成助手，擅长提炼文档核心内容。
+template: |
+  请为以下章节生成简洁的摘要（200字以内），保留核心论点、关键数据和重要结论。
+
+  章节标题: {{chapter_title}}
+
+  关键信息:
+  - 核心论点: {{core_arguments}}
+  - 关键数据: {{key_data}}
+  - 重要结论: {{conclusions}}
+
+  文本内容（前2000字）:
+  {{content}}
+variables:
+  - name: chapter_title
+    description: "章节标题"
+    required: true
+  - name: core_arguments
+    description: "核心论点"
+    required: true
+  - name: key_data
+    description: "关键数据"
+    required: true
+  - name: conclusions
+    description: "重要结论"
+    required: true
+  - name: content
+    description: "文本内容"
+    required: true
+tags:
+  - long_doc
+  - shard_summary

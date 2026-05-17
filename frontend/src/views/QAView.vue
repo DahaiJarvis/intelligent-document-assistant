@@ -64,6 +64,21 @@
               <div class="message-text" v-html="renderMarkdown(msg.content)"></div>
             </div>
 
+            <div class="message-actions">
+              <el-tooltip :content="msg._copied ? '已复制' : '复制内容'" placement="top">
+                <el-button
+                  text
+                  size="small"
+                  class="copy-btn"
+                  :class="{ copied: msg._copied }"
+                  @click="copyMessage(msg)"
+                >
+                  <el-icon><CopyDocument /></el-icon>
+                  <span class="copy-label">{{ msg._copied ? '已复制' : '复制' }}</span>
+                </el-button>
+              </el-tooltip>
+            </div>
+
             <div v-if="msg.sources && msg.sources.length" class="message-sources">
               <div class="sources-header" @click="toggleSourcesExpand(msg)">
                 <el-icon><Folder /></el-icon>
@@ -764,6 +779,29 @@ function handleSourceClick(src, index) {
   sourcePreviewVisible.value = true
 }
 
+async function copyMessage(msg) {
+  try {
+    await navigator.clipboard.writeText(msg.content)
+    msg._copied = true
+    setTimeout(() => { msg._copied = false }, 2000)
+  } catch {
+    try {
+      const textarea = document.createElement('textarea')
+      textarea.value = msg.content
+      textarea.style.position = 'fixed'
+      textarea.style.opacity = '0'
+      document.body.appendChild(textarea)
+      textarea.select()
+      document.execCommand('copy')
+      document.body.removeChild(textarea)
+      msg._copied = true
+      setTimeout(() => { msg._copied = false }, 2000)
+    } catch {
+      ElMessage.error('复制失败，请手动复制')
+    }
+  }
+}
+
 async function handleFeedback(msg, type) {
   if (msg._feedback === type) return
   if (type === 'positive') {
@@ -806,7 +844,7 @@ async function submitNegativeFeedback() {
 <style scoped>
 .qa-container {
   display: flex;
-  height: 100vh;
+  height: 100%;
   background: #f7f8fa;
 }
 
@@ -1069,6 +1107,46 @@ async function submitNegativeFeedback() {
 
 .message-bubble.streaming {
   min-height: 40px;
+}
+
+.message-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 4px;
+  opacity: 0;
+  transition: opacity 0.2s;
+}
+
+.message:hover .message-actions {
+  opacity: 1;
+}
+
+.copy-btn {
+  padding: 2px 8px;
+  color: #c0c4cc;
+  font-size: 12px;
+  border-radius: 6px;
+  transition: all 0.2s;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.copy-btn:hover {
+  color: #606266;
+  background: #f0f1f5;
+}
+
+.copy-btn.copied {
+  color: #67c23a;
+}
+
+.copy-btn .copy-label {
+  font-size: 12px;
+}
+
+.copy-btn .el-icon {
+  font-size: 13px;
 }
 
 .error-indicator {

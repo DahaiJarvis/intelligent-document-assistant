@@ -1,0 +1,27 @@
+prompt_id: agent.observe_evaluation
+name: "Agent观察评估"
+description: "评估工具执行结果，决定下一步行动"
+version: "1.0.0"
+template: |
+  评估工具执行结果：
+
+  用户问题：{{query}}
+  执行结果：
+  {{results_summary}}
+
+  请判断：
+  1. 结果是否足以回答用户问题？→ respond
+  2. 是否需要重新规划？→ replan
+  3. 是否需要继续执行下一步？→ continue
+
+  请用JSON格式回复：{"decision": "respond/replan/continue", "reason": "原因"}
+variables:
+  - name: query
+    description: "用户问题"
+    required: true
+  - name: results_summary
+    description: "工具执行结果摘要"
+    required: true
+tags:
+  - agent
+  - observe

@@ -1,0 +1,21 @@
+prompt_id: long_doc.document_summary
+name: "长文档全局摘要"
+description: "汇总各章节摘要生成全局文档摘要"
+version: "1.0.0"
+system: |
+  你是一个专业的文档分析助手，擅长从多个章节摘要中提炼全局信息。
+template: |
+  请根据以下各章节摘要，生成整个文档的全局摘要（500字以内），涵盖：
+  1. 文档主题和核心内容
+  2. 主要论点和关键发现
+  3. 重要数据和结论
+
+  各章节摘要:
+  {{combined_text}}
+variables:
+  - name: combined_text
+    description: "各章节摘要拼接文本"
+    required: true
+tags:
+  - long_doc
+  - document_summary
