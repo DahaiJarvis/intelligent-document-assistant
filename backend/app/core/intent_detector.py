@@ -9,24 +9,29 @@
 - CHITCHAT: 闲聊，直接使用LLM生成回复
 - UNKNOWN: 未知意图，默认走RAG路径
 
-识别策略（按优先级执行）：
-1. 空查询检测
-2. 拼写纠错预处理
-3. 知识库元数据模式匹配（如"有几个文档"）
-4. 文档上下文模式匹配（如"文件说了什么"）
-5. 文件上下文标记（has_files=True时直接走RAG）
-6. 追问模式匹配（如"总结一下"、"详细说"）
-7. 否定工具模式（如"什么是天气"是知识查询而非工具调用）
-8. 闲聊否定工具模式（如"不用搜索"）
-9. 知识查询模式（如"什么是"、"为什么"）
-10. 闲聊模式（如打招呼、感谢）
-11. 实时关键词匹配（天气、股票等）
-12. 操作性关键词匹配（"帮我查"、"搜索"）
-13. 工具意图模式匹配（正则模式）
-14. 多步骤指示器匹配（"然后"、"接着"）
-15. 企业业务关键词匹配
-16. 短文本非疑问句检测
-17. LLM语义理解（兜底，仅对上述规则均未命中的查询调用）
+三级递进识别策略：
+
+第一层 - 上下文与否定模式（最高优先级，防止误判）：
+  1. 空查询检测
+  2. 拼写纠错预处理
+  3. 知识库元数据模式匹配（如"有几个文档"）
+  4. 文档上下文模式匹配（如"文件说了什么"）
+  5. 文件上下文标记（has_files=True时直接走RAG）
+  6. 追问模式匹配（如"总结一下"、"详细说"）
+  7. 否定工具模式（如"什么是天气"是知识查询而非工具调用）
+  8. 闲聊否定工具模式（如"不用搜索"）
+
+第二层 - 关键词匹配（快速精确匹配，O(n)遍历）：
+  9. 实时性关键词匹配（天气、股票等 -> TOOL_CALL）
+  10. 操作性关键词匹配（"帮我查"、"搜索" -> TOOL_CALL）
+  11. 企业业务关键词匹配（考勤、订单 -> KNOWLEDGE_QA）
+  12. 知识查询模式匹配（"什么是"、"为什么" -> KNOWLEDGE_QA）
+  13. 闲聊模式匹配（打招呼、感谢 -> CHITCHAT）
+  14. 工具意图语义模式匹配（"明天天气怎么样"等复合表达 -> TOOL_CALL）
+  15. 多步骤指示器匹配（"然后"、"接着" -> TOOL_CALL）
+  16. 短文本非疑问句检测 -> CHITCHAT
+
+第三层 - LLM语义理解（兜底，仅对上述规则均未命中的查询调用）
 
 优化目标：将LLM调用率从~40%降至~10%，提升响应速度并降低成本
 """
@@ -110,20 +115,29 @@ class IntentMetrics:
 
 class IntentDetector:
     """
-    意图识别器 - 分析用户查询意图，为智能路由提供决策依据
+    意图识别器 - 三级递进识别，为智能路由提供决策依据
 
-    优化策略（对标Coze/Dify等同类应用）：
-    1. 实时性关键词匹配：检测天气、新闻、股价等需要实时数据的查询
-    2. 操作性关键词匹配：检测CRM、OA等需要调用企业工具的查询
-    3. 语义模式匹配：基于正则模式判断查询类型
-    4. 闲聊检测：识别打招呼、寒暄等闲聊内容
-    5. LLM语义理解：仅对关键词和模式均未命中的查询调用LLM
+    第一层 - 上下文与否定模式（_layer1_context_and_negation）：
+      最高优先级，防止后续层误判。
+      - 知识库元数据/文档上下文/追问/否定工具模式
+      - 特点：需要优先检测，避免"什么是天气"被误判为工具调用
+
+    第二层 - 关键词与语义模式（_layer2_keyword_and_pattern）：
+      快速精确匹配，覆盖大部分常见查询。
+      - 关键词匹配（in）：实时性关键词、操作性关键词、业务关键词
+        特点：O(n)遍历，速度极快，适合精确词匹配
+      - 语义模式匹配（正则）：知识查询模式、闲聊模式、工具意图复合表达
+        特点：可匹配"明天天气怎么样"等复合表达，是关键词匹配的语义补充
+
+    第三层 - LLM语义理解（_layer3_llm）：
+      兜底策略，仅对前两层均未命中的查询调用。
+      - 目标：将LLM调用率控制在~10%以内
 
     关键优化点：
-    - 大幅扩展关键词和模式库，减少LLM调用（从~40%降至~10%）
-    - 关键词匹配不再要求严格顺序，使用any()遍历
-    - 增加否定模式，避免"什么是天气"等知识性查询被误判为工具调用
-    - 增加置信度评分，为后续路由决策提供更细粒度的依据
+    - 关键词与语义模式明确分层，关键词优先（速度快）
+    - TOOL_INTENT_PATTERNS仅保留复合表达，简单关键词统一由REALTIME_KEYWORDS处理
+    - 否定模式前置，避免误判
+    - 置信度评分，为路由决策提供细粒度依据
     """
 
     REALTIME_KEYWORDS: Dict[str, List[str]] = {
@@ -171,18 +185,9 @@ class IntentDetector:
     ]
 
     TOOL_INTENT_PATTERNS = [
-        r"天气",
-        r"气温",
         r"几度",
         r"下雨吗",
         r"下雪吗",
-        r"汇率",
-        r"股价",
-        r"股票",
-        r"行情",
-        r"新闻",
-        r"资讯",
-        r"最新消息",
         r"明天.*[咋怎好]样",
         r"明天.*如何",
         r"后天.*[咋怎好]样",
@@ -191,11 +196,6 @@ class IntentDetector:
         r"今天.*如何",
         r"最近.*吗",
         r"有没有.*新闻",
-        r"帮我查",
-        r"查一下",
-        r"搜索",
-        r"搜一下",
-        r"查查",
         r"油价",
         r"金价",
         r"航班",
@@ -278,6 +278,18 @@ class IntentDetector:
         r"说了什么",
         r"讲了什么",
         r"写了什么",
+    ]
+
+    KB_CONTEXT_PATTERNS = [
+        r"知识库.*查",
+        r"知识库.*找",
+        r"知识库.*搜",
+        r"库里.*查",
+        r"库里.*找",
+        r"库里.*搜",
+        r"知识库.*问",
+        r"在知识库",
+        r"从知识库",
     ]
 
     KB_METADATA_PATTERNS = [
@@ -412,9 +424,12 @@ class IntentDetector:
     CONFIDENCE_CALIBRATION = {
         "kb_metadata_pattern": 0.95,
         "has_file_context": 0.95,
+        "kb_context_pattern": 0.92,
+        "kb_document_context": 0.92,
         "document_pattern": 0.90,
         "follow_up_pattern": 0.88,
         "chitchat_pattern": 0.88,
+        "action_keyword_with_kb": 0.88,
         "realtime_keyword": 0.85,
         "knowledge_negative_tool": 0.85,
         "chitchat_negative_tool": 0.85,
@@ -526,22 +541,23 @@ class IntentDetector:
         return intent, meta
 
     @classmethod
-    def detect(cls, query: str, has_files: bool = False) -> Tuple[IntentType, Dict]:
-        """意图识别主入口 - 分析用户查询意图
+    def detect(cls, query: str, has_files: bool = False, knowledge_base_id: Optional[str] = None) -> Tuple[IntentType, Dict]:
+        """意图识别主入口 - 三级递进识别
 
-        按优先级依次执行多种识别策略，首次匹配即返回。
-        仅当所有规则策略均未命中时，才调用LLM进行语义理解。
+        第一层：上下文与否定模式（防止误判，最高优先级）
+        第二层：关键词与语义模式匹配（快速精确匹配）
+        第三层：LLM语义理解（兜底）
 
         Args:
             query: 用户查询文本
             has_files: 是否包含文件上下文
+            knowledge_base_id: 知识库ID，存在时提升知识库相关查询的优先级
 
         Returns:
             (意图类型, 元信息字典) 元组
             元信息包含：reason(识别原因)、confidence(置信度)、tool_name(推荐工具名)等
         """
         _detect_start = time.monotonic()
-        used_llm = False
 
         if not query or not query.strip():
             return cls._record_and_return(
@@ -550,164 +566,206 @@ class IntentDetector:
 
         query, was_corrected = cls._correct_spelling(query)
 
+        result = cls._layer1_context_and_negation(query, has_files, knowledge_base_id)
+        if result is not None:
+            return cls._record_and_return(result[0], result[1], _detect_start, query=query)
+
+        result = cls._layer2_keyword_and_pattern(query, knowledge_base_id)
+        if result is not None:
+            return cls._record_and_return(result[0], result[1], _detect_start, query=query)
+
+        result = cls._layer3_llm(query)
+        if result is not None:
+            return cls._record_and_return(result[0], result[1], _detect_start, used_llm=True, query=query)
+
+        return cls._record_and_return(
+            IntentType.KNOWLEDGE_QA, {"reason": "default_to_knowledge", "confidence": 0.3}, _detect_start, query=query,
+        )
+
+    @classmethod
+    def _layer1_context_and_negation(cls, query: str, has_files: bool, knowledge_base_id: Optional[str] = None) -> Optional[Tuple[IntentType, Dict]]:
+        """第一层：上下文与否定模式检测
+
+        最高优先级，防止后续层误判。包括：
+        - 知识库上下文标记（knowledge_base_id存在时，知识库相关查询优先走RAG）
+        - 知识库元数据模式（"有几个文档"）
+        - 文档上下文模式（"文件说了什么"）
+        - 文件上传标记
+        - 追问模式（"总结一下"）
+        - 否定工具模式（"什么是天气"是知识查询而非工具调用）
+        - 闲聊否定工具模式（"不用搜索"）
+        """
+        for pattern in cls.KB_CONTEXT_PATTERNS:
+            if re.search(pattern, query, re.IGNORECASE):
+                return IntentType.KNOWLEDGE_QA, {
+                    "reason": "kb_context_pattern",
+                    "confidence": 0.92,
+                }
+
+        if knowledge_base_id:
+            for pattern in cls.DOCUMENT_PATTERNS:
+                if re.search(pattern, query, re.IGNORECASE):
+                    return IntentType.KNOWLEDGE_QA, {
+                        "reason": "kb_document_context",
+                        "confidence": 0.92,
+                    }
         for pattern in cls.KB_METADATA_PATTERNS:
             if re.search(pattern, query, re.IGNORECASE):
-                return cls._record_and_return(
-                    IntentType.KNOWLEDGE_QA, {
-                        "reason": "kb_metadata_pattern",
-                        "confidence": 0.95,
-                        "is_kb_metadata": True,
-                    }, _detect_start, query=query,
-                )
+                return IntentType.KNOWLEDGE_QA, {
+                    "reason": "kb_metadata_pattern",
+                    "confidence": 0.95,
+                    "is_kb_metadata": True,
+                }
 
         for pattern in cls.DOCUMENT_PATTERNS:
             if re.search(pattern, query, re.IGNORECASE):
-                return cls._record_and_return(
-                    IntentType.KNOWLEDGE_QA, {
-                        "reason": "document_pattern",
-                        "confidence": 0.9,
-                    }, _detect_start, query=query,
-                )
+                return IntentType.KNOWLEDGE_QA, {
+                    "reason": "document_pattern",
+                    "confidence": 0.9,
+                }
 
         if has_files:
-            return cls._record_and_return(
-                IntentType.KNOWLEDGE_QA, {
-                    "reason": "has_file_context",
-                    "confidence": 0.95,
-                }, _detect_start, query=query,
-            )
+            return IntentType.KNOWLEDGE_QA, {
+                "reason": "has_file_context",
+                "confidence": 0.95,
+            }
 
         for pattern in cls.FOLLOW_UP_PATTERNS:
             if re.search(pattern, query, re.IGNORECASE):
-                return cls._record_and_return(
-                    IntentType.KNOWLEDGE_QA, {
-                        "reason": "follow_up_pattern",
-                        "confidence": 0.9,
-                    }, _detect_start, query=query,
-                )
+                return IntentType.KNOWLEDGE_QA, {
+                    "reason": "follow_up_pattern",
+                    "confidence": 0.9,
+                }
 
         for pattern in cls.NEGATIVE_TOOL_PATTERNS:
             if re.search(pattern, query, re.IGNORECASE):
-                return cls._record_and_return(
-                    IntentType.KNOWLEDGE_QA, {
-                        "reason": "knowledge_negative_tool",
-                        "confidence": 0.85,
-                    }, _detect_start, query=query,
-                )
+                return IntentType.KNOWLEDGE_QA, {
+                    "reason": "knowledge_negative_tool",
+                    "confidence": 0.85,
+                }
 
         for pattern in cls.CHITCHAT_NEGATIVE_PATTERNS:
             if re.search(pattern, query, re.IGNORECASE):
-                return cls._record_and_return(
-                    IntentType.CHITCHAT, {
-                        "reason": "chitchat_negative_tool",
-                        "confidence": 0.85,
-                    }, _detect_start, query=query,
-                )
+                return IntentType.CHITCHAT, {
+                    "reason": "chitchat_negative_tool",
+                    "confidence": 0.85,
+                }
 
-        for pattern in cls.KNOWLEDGE_PATTERNS:
-            if re.search(pattern, query):
-                return cls._record_and_return(
-                    IntentType.KNOWLEDGE_QA, {
-                        "reason": "knowledge_pattern",
-                        "confidence": 0.8,
-                    }, _detect_start, query=query,
-                )
+        return None
 
-        for pattern in cls.CHITCHAT_PATTERNS:
-            if re.search(pattern, query, re.IGNORECASE):
-                return cls._record_and_return(
-                    IntentType.CHITCHAT, {
-                        "reason": "chitchat_pattern",
-                        "confidence": 0.9,
-                    }, _detect_start, query=query,
-                )
+    @classmethod
+    def _layer2_keyword_and_pattern(cls, query: str, knowledge_base_id: Optional[str] = None) -> Optional[Tuple[IntentType, Dict]]:
+        """第二层：关键词与语义模式匹配
+
+        先执行关键词精确匹配（速度快），再执行语义模式匹配（处理复合表达）。
+        当knowledge_base_id存在时，操作性关键词（"帮我查"、"搜索"）路由到RAG而非Agent，
+        因为用户在知识库上下文中明确期望从知识库检索。
+
+        包括：
+        - 实时性关键词（天气、股票等 -> TOOL_CALL）
+        - 操作性关键词（"帮我查"、"搜索" -> 知识库存在时走RAG，否则走Agent）
+        - 企业业务关键词（考勤、订单 -> KNOWLEDGE_QA）
+        - 知识查询模式（"什么是"、"为什么" -> KNOWLEDGE_QA）
+        - 闲聊模式（打招呼、感谢 -> CHITCHAT）
+        - 工具意图语义模式（"明天天气怎么样"等复合表达 -> TOOL_CALL）
+        - 多步骤指示器（"然后"、"接着" -> TOOL_CALL）
+        - 短文本非疑问句检测 -> CHITCHAT
+        """
 
         tool_name, matched_keyword, confidence = cls._match_realtime_keywords(query)
         if tool_name:
             logger.debug("Realtime keyword matched: %s -> %s (confidence=%.2f)", matched_keyword, tool_name, confidence)
-            return cls._record_and_return(
-                IntentType.TOOL_CALL, {
-                    "reason": "realtime_keyword",
-                    "tool_name": tool_name,
-                    "matched_keyword": matched_keyword,
-                    "confidence": confidence,
-                }, _detect_start, query=query,
-            )
+            return IntentType.TOOL_CALL, {
+                "reason": "realtime_keyword",
+                "tool_name": tool_name,
+                "matched_keyword": matched_keyword,
+                "confidence": confidence,
+            }
 
         for pattern in cls.ACTION_KEYWORDS:
             if pattern in query:
+                if knowledge_base_id:
+                    logger.debug("Action keyword matched but kb selected: %s -> RAG", pattern)
+                    return IntentType.KNOWLEDGE_QA, {
+                        "reason": "action_keyword_with_kb",
+                        "matched_keyword": pattern,
+                        "confidence": 0.88,
+                    }
                 tool_name = cls._infer_tool_from_context(query)
                 logger.debug("Action keyword matched: %s -> %s", pattern, tool_name)
-                return cls._record_and_return(
-                    IntentType.TOOL_CALL, {
-                        "reason": "action_keyword",
-                        "tool_name": tool_name,
-                        "matched_keyword": pattern,
-                        "confidence": 0.8,
-                    }, _detect_start, query=query,
-                )
+                return IntentType.TOOL_CALL, {
+                    "reason": "action_keyword",
+                    "tool_name": tool_name,
+                    "matched_keyword": pattern,
+                    "confidence": 0.8,
+                }
+
+        for keyword in cls.BUSINESS_KEYWORDS:
+            if keyword in query:
+                return IntentType.KNOWLEDGE_QA, {
+                    "reason": "business_keyword",
+                    "confidence": 0.85,
+                }
+
+        for pattern in cls.KNOWLEDGE_PATTERNS:
+            if re.search(pattern, query):
+                return IntentType.KNOWLEDGE_QA, {
+                    "reason": "knowledge_pattern",
+                    "confidence": 0.8,
+                }
+
+        for pattern in cls.CHITCHAT_PATTERNS:
+            if re.search(pattern, query, re.IGNORECASE):
+                return IntentType.CHITCHAT, {
+                    "reason": "chitchat_pattern",
+                    "confidence": 0.9,
+                }
 
         for pattern in cls.TOOL_INTENT_PATTERNS:
             if re.search(pattern, query, re.IGNORECASE):
                 tool_name = cls._infer_tool_from_context(query)
                 logger.debug("Tool intent pattern matched: %s -> %s", pattern, tool_name)
-                return cls._record_and_return(
-                    IntentType.TOOL_CALL, {
-                        "reason": "tool_intent_pattern",
-                        "matched_pattern": pattern,
-                        "tool_name": tool_name,
-                        "confidence": 0.75,
-                    }, _detect_start, query=query,
-                )
+                return IntentType.TOOL_CALL, {
+                    "reason": "tool_intent_pattern",
+                    "matched_pattern": pattern,
+                    "tool_name": tool_name,
+                    "confidence": 0.75,
+                }
 
         for indicator in cls.MULTI_STEP_INDICATORS:
             if re.search(indicator, query):
-                return cls._record_and_return(
-                    IntentType.TOOL_CALL, {
-                        "reason": "multi_step",
-                        "indicator": indicator,
-                        "tool_name": "web_search",
-                        "confidence": 0.6,
-                    }, _detect_start, query=query,
-                )
-
-        for keyword in cls.BUSINESS_KEYWORDS:
-            if keyword in query:
-                return cls._record_and_return(
-                    IntentType.KNOWLEDGE_QA, {
-                        "reason": "business_keyword",
-                        "confidence": 0.85,
-                    }, _detect_start, query=query,
-                )
+                return IntentType.TOOL_CALL, {
+                    "reason": "multi_step",
+                    "indicator": indicator,
+                    "tool_name": "web_search",
+                    "confidence": 0.6,
+                }
 
         for pattern in cls.BUSINESS_PATTERNS:
             if re.search(pattern, query):
-                return cls._record_and_return(
-                    IntentType.KNOWLEDGE_QA, {
-                        "reason": "business_pattern",
-                        "confidence": 0.85,
-                    }, _detect_start, query=query,
-                )
+                return IntentType.KNOWLEDGE_QA, {
+                    "reason": "business_pattern",
+                    "confidence": 0.85,
+                }
 
         if len(query.strip()) <= 10:
             has_question = any(c in query for c in "?？吗呢吧")
             if not has_question:
-                return cls._record_and_return(
-                    IntentType.CHITCHAT, {
-                        "reason": "short_non_question",
-                        "confidence": 0.5,
-                    }, _detect_start, query=query,
-                )
+                return IntentType.CHITCHAT, {
+                    "reason": "short_non_question",
+                    "confidence": 0.5,
+                }
 
-        llm_result = cls._llm_detect(query)
-        if llm_result is not None:
-            return cls._record_and_return(
-                llm_result[0], llm_result[1], _detect_start, used_llm=True, query=query,
-            )
+        return None
 
-        return cls._record_and_return(
-            IntentType.KNOWLEDGE_QA, {"reason": "default_to_knowledge", "confidence": 0.3}, _detect_start, query=query,
-        )
+    @classmethod
+    def _layer3_llm(cls, query: str) -> Optional[Tuple[IntentType, Dict]]:
+        """第三层：LLM语义理解（兜底）
+
+        仅对第一层和第二层均未命中的查询调用LLM，
+        将LLM调用率控制在~10%以内。
+        """
+        return cls._llm_detect(query)
 
     @classmethod
     def _match_realtime_keywords(cls, query: str) -> Tuple[Optional[str], Optional[str], float]:

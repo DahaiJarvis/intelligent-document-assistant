@@ -5,8 +5,9 @@
 ## 核心特性
 
 - **四路深度融合检索**：向量检索 + BM25关键词 + 知识图谱 + GraphRAG社区检索，RRF融合排序 + BGE-Reranker重排序
-- **智能路由与意图识别**：关键词匹配 -> 语义模式 -> LLM三层递进识别，自动路由至RAG问答/Agent工具调用/闲聊
+- **智能路由与意图识别**：上下文与否定模式 -> 关键词与语义模式 -> LLM语义理解三级递进识别，自动路由至RAG问答/Agent工具调用/闲聊
 - **ReAct Agent推理**：基于LangGraph的Thought-Plan-Act-Observe推理循环，支持快速路径与深度推理双模式
+- **Prompt模板管理与版本控制**：YAML模板热加载、版本自动递增、指定版本回滚、单模板热重载，变更持久化至磁盘
 - **知识图谱与GraphRAG**：LLM驱动实体关系抽取，Neo4j持久化，Louvain社区检测 + LLM社区摘要
 - **质量评估Pipeline**：关键词检测 -> 安全审查 -> 语义相似度 -> LLM-as-Judge四级评估，五维度评分
 - **熔断降级与多级缓存**：熔断器 + 降级管理器实现Milvus/Neo4j故障自动切换，L1内存 + L2 Redis两级缓存
@@ -64,7 +65,8 @@ intelligent-document-assistant/
 │   │   ├── core/                     # 核心引擎层 (40+模块)
 │   │   │   ├── agent_graph.py        # Agent推理图 (ReAct)
 │   │   │   ├── smart_router.py       # 智能路由器
-│   │   │   ├── intent_detector.py    # 意图识别器
+│   │   │   ├── intent_detector.py    # 意图识别器 (三级递进)
+│   │   │   ├── prompt_manager.py     # Prompt模板管理 (版本控制)
 │   │   │   ├── deep_fusion_retriever.py  # 深度融合检索器
 │   │   │   ├── vector_store.py       # 向量存储 (Milvus/ChromaDB)
 │   │   │   ├── bm25_index.py         # BM25索引
@@ -249,7 +251,7 @@ docker-compose -f docker-compose.monitoring.yml up -d
 | 监控 | `/api/v1/monitoring/` | 系统监控与告警 |
 | 工作流 | `/api/v1/workflow/` | 工作流编排 |
 | 评估 | `/api/v1/evaluation/` | 质量评估 |
-| Prompt | `/api/v1/prompts/` | Prompt模板管理 |
+| Prompt | `/api/v1/prompts/` | Prompt模板管理、版本控制、热重载、回滚 |
 
 ## Docker部署
 

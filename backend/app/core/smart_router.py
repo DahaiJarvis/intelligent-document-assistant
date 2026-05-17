@@ -145,7 +145,7 @@ class SmartRouter:
         with Span("smart_router.route", attributes={"query_length": len(query), "has_kb": knowledge_base_id is not None}):
             rewritten_query = self._rewrite_query_with_context(query, session_id)
             effective_query = rewritten_query or query
-            intent, intent_info = IntentDetector.detect(effective_query, has_files=has_files)
+            intent, intent_info = IntentDetector.detect(effective_query, has_files=has_files, knowledge_base_id=knowledge_base_id)
             logger.info("SmartRouter: query='%s' rewritten='%s' → intent=%s, info=%s", query[:50], effective_query[:50] if rewritten_query else "N/A", intent.value, intent_info)
 
             self._record_behavior(
@@ -186,7 +186,7 @@ class SmartRouter:
         try:
             rewritten_query = self._rewrite_query_with_context(query, session_id)
             effective_query = rewritten_query or query
-            intent, intent_info = IntentDetector.detect(effective_query, has_files=has_files)
+            intent, intent_info = IntentDetector.detect(effective_query, has_files=has_files, knowledge_base_id=knowledge_base_id)
             logger.info("SmartRouter stream: query='%s' rewritten='%s' → intent=%s, info=%s", query[:50], effective_query[:50] if rewritten_query else "N/A", intent.value, intent_info)
 
             self._record_behavior(
