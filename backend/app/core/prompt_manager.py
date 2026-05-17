@@ -39,6 +39,7 @@ class PromptManager:
             return
         self._prompts_dir = prompts_dir
         self._templates: Dict[str, PromptTemplate] = {}
+        self._file_paths: Dict[str, str] = {}
         self._load_all_prompts()
         self._initialized = True
 
@@ -78,6 +79,7 @@ class PromptManager:
         if data and "prompt_id" in data:
             template = PromptTemplate.from_dict(data)
             self._templates[template.prompt_id] = template
+            self._file_paths[template.prompt_id] = filepath
 
     def get_prompt(self, prompt_id: str, version: str = "latest") -> Optional[PromptTemplate]:
         """获取Prompt模板"""
@@ -227,7 +229,7 @@ class PromptManager:
         template: str = "",
         changelog: str = "",
     ) -> str:
-        """更新Prompt模板，创建新版本"""
+        """更新Prompt模板，创建新版本并持久化到磁盘YAML文件"""
         existing = self._templates.get(prompt_id)
         if existing is None:
             raise ValueError(f"Prompt template not found: {prompt_id}")
@@ -248,10 +250,12 @@ class PromptManager:
         if template:
             existing.template = template
 
+        self._save_prompt_file(prompt_id)
+
         return new_version
 
     def rollback(self, prompt_id: str, target_version: str) -> None:
-        """回滚到指定版本"""
+        """回滚到指定版本并持久化到磁盘YAML文件"""
         existing = self._templates.get(prompt_id)
         if existing is None:
             raise ValueError(f"Prompt template not found: {prompt_id}")
@@ -273,7 +277,111 @@ class PromptManager:
         existing.version = target_version
         existing.template = target.get("template", existing.template)
 
+        self._save_prompt_file(prompt_id)
+
+    def _save_prompt_file(self, prompt_id: str) -> None:
+        """将内存中的Prompt模板序列化并写回磁盘YAML文件"""
+        template = self._templates.get(prompt_id)
+        filepath = self._file_paths.get(prompt_id)
+
+        if template is None or filepath is None:
+            logger.warning("Cannot save prompt %s: template or filepath not found", prompt_id)
+            return
+
+        data = self._template_to_dict(template)
+
+        try:
+            dumper = _create_block_dumper()
+            with open(filepath, "w", encoding="utf-8") as f:
+                yaml.dump(
+                    data,
+                    f,
+                    Dumper=dumper,
+                    default_flow_style=False,
+                    allow_unicode=True,
+                    sort_keys=False,
+                    width=1000,
+                )
+            logger.info("Prompt %s saved to %s (version %s)", prompt_id, filepath, template.version)
+        except Exception as e:
+            logger.error("Failed to save prompt %s to %s: %s", prompt_id, filepath, str(e))
+
+    @staticmethod
+    def _template_to_dict(template: PromptTemplate) -> Dict[str, Any]:
+        """将PromptTemplate对象序列化为可写YAML的字典"""
+        data = {
+            "prompt_id": template.prompt_id,
+            "name": template.name,
+            "description": template.description,
+            "version": template.version,
+            "template": template.template,
+        }
+
+        if template.variables:
+            data["variables"] = template.variables
+
+        if template.tags:
+            data["tags"] = template.tags
+
+        if template.created_at:
+            data["created_at"] = template.created_at
+
+        if template.updated_at:
+            data["updated_at"] = template.updated_at
+
+        if template.versions:
+            data["versions"] = template.versions
+
+        if template.default_variant:
+            data["default_variant"] = template.default_variant
+
+        if template.variants:
+            variants_data = {}
+            for vname, variant in template.variants.items():
+                vdict = {"description": variant.description}
+                if variant.template:
+                    vdict["template"] = variant.template
+                if variant.variables:
+                    vdict["variables"] = variant.variables
+                if variant.system:
+                    vdict["system"] = variant.system
+                variants_data[vname] = vdict
+            data["variants"] = variants_data
+
+        if template.system:
+            data["system"] = template.system
+
+        return data
+
     def reload(self) -> None:
         """热重载所有Prompt模板"""
         self._templates.clear()
+        self._file_paths.clear()
         self._load_all_prompts()
+
+    def reload_prompt(self, prompt_id: str) -> None:
+        """热重载单个Prompt模板"""
+        filepath = self._file_paths.get(prompt_id)
+        if filepath is None:
+            raise ValueError(f"Prompt template not found: {prompt_id}")
+
+        if not os.path.exists(filepath):
+            raise ValueError(f"Prompt file not found: {filepath}")
+
+        self._load_prompt_file(filepath)
+        logger.info("Reloaded prompt %s from %s", prompt_id, filepath)
+
+
+def _create_block_dumper():
+    """创建自定义YAML Dumper，多行字符串使用|块标量格式输出"""
+
+    class BlockDumper(yaml.Dumper):
+        pass
+
+    def _str_representer(dumper, data):
+        if "\n" in data:
+            return dumper.represent_scalar("tag:yaml.org,2002:str", data, style="|")
+        return dumper.represent_scalar("tag:yaml.org,2002:str", data)
+
+    BlockDumper.add_representer(str, _str_representer)
+    return BlockDumper

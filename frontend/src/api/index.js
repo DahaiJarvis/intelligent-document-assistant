@@ -267,6 +267,7 @@ export const promptsApi = {
   update: (promptId, template, changelog = '') => api.put(`/prompts/${promptId}`, { template, changelog }),
   rollback: (promptId, targetVersion) => api.post(`/prompts/${promptId}/rollback`, { target_version: targetVersion }),
   reload: () => api.post('/prompts/reload'),
+  reloadOne: (promptId) => api.post(`/prompts/${promptId}/reload`),
 }
 
 export const dataManagementApi = {

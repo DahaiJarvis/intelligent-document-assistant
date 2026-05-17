@@ -258,3 +258,32 @@ def reload_prompts():
     except Exception as e:
         logger.error("Failed to reload prompts: %s", str(e))
         return jsonify({"error": str(e)}), 500
+
+
+@prompts_bp.route("/<prompt_id>/reload", methods=["POST"])
+def reload_prompt(prompt_id: str):
+    """
+    热重载单个Prompt模板
+
+    从磁盘重新加载指定YAML模板文件。
+    """
+    manager = _get_prompt_manager()
+    if manager is None:
+        return jsonify({"error": "PromptManager not available"}), 503
+
+    try:
+        manager.reload_prompt(prompt_id)
+        template = manager.get_prompt(prompt_id)
+        if template is None:
+            return jsonify({"error": f"Prompt template not found after reload: {prompt_id}"}), 404
+
+        return jsonify({
+            "message": f"Prompt {prompt_id} reloaded successfully",
+            "prompt_id": prompt_id,
+            "version": template.version,
+        })
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 404
+    except Exception as e:
+        logger.error("Failed to reload prompt %s: %s", prompt_id, str(e))
+        return jsonify({"error": str(e)}), 500
