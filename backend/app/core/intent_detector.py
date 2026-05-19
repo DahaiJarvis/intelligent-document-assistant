@@ -290,6 +290,16 @@ class IntentDetector:
         r"知识库.*问",
         r"在知识库",
         r"从知识库",
+        r"查.*知识库",
+        r"找.*知识库",
+        r"搜.*知识库",
+        r"问.*知识库",
+        r"查.*库里",
+        r"找.*库里",
+        r"搜.*库里",
+        r"问.*库里",
+        r"知识库.*里",
+        r"知识库.*中",
     ]
 
     KB_METADATA_PATTERNS = [
@@ -778,7 +788,15 @@ class IntentDetector:
         - crm_sales/oa_attendance类关键词（订单/考勤等）：需要额外上下文确认，
           仅当查询中同时包含操作性关键词（如"帮我查"、"查一下"）时才判定为TOOL_CALL，
           否则归入KNOWLEDGE_QA，因为用户可能只是在询问相关知识
+
+        知识库上下文优先：
+        - 如果查询中明确提到"知识库"，即使包含实时性关键词也不走工具调用
         """
+        kb_indicators = ["知识库", "库里", "文档库"]
+        has_kb_context = any(indicator in query for indicator in kb_indicators)
+        if has_kb_context:
+            return None, None, 0.0
+
         for tool_name, keywords in cls.REALTIME_KEYWORDS.items():
             for keyword in keywords:
                 if keyword in query:
