@@ -396,13 +396,13 @@ class DeepFusionRetriever(SingletonService):
         ) + f":filter:{str(filter_metadata)}"
 
         # === 步骤1：缓存查询 ===
-        # 先查L2 Redis缓存
+        # 先查多级缓存（RetrievalCache内部：L1本地 -> L2 Redis）
         if self._use_multilevel_cache and self._retrieval_cache:
             cached = self._retrieval_cache.get(cache_key)
             if cached is not None:
                 return cached
 
-        # 再查L1本地缓存
+        # 再查备用本地缓存（LRUCache，容量1024）
         cached = self._cache.get(cache_key)
         if cached is not None:
             return cached
