@@ -16,6 +16,11 @@
 - LRU缓存：对相同文本的向量结果缓存，避免重复计算
 - 批量处理：支持批量文本向量化，提升吞吐量
 - 自动降级：本地模型不可用时自动切换到API模式
+
+使用示例：
+    manager = EmbeddingManager.get_instance()
+    embedding = manager.get_embedding("这是一段测试文本")
+    print(f"向量维度: {len(embedding)}")
 """
 
 import hashlib
@@ -43,9 +48,25 @@ class EmbeddingManager(SingletonService):
     2. 缓存优化：对相同文本的向量结果进行LRU缓存
     3. 批量处理：支持批量文本向量化，提升吞吐量
     4. 维度管理：统一管理向量维度，确保一致性
+
+    内部状态：
+    - _mode: 当前嵌入模式（auto/local/api）
+    - _local_model: BGE-M3本地模型实例
+    - _cache: LRU缓存，存储文本哈希到向量的映射
     """
 
     def initialize(self):
+        """
+        初始化向量化管理器
+
+        初始化内容：
+        - _api_key: DashScope API密钥
+        - _model_name: 使用的模型名称，默认text-embedding-v3
+        - _dimension: 向量维度，默认1024
+        - _cache: LRU缓存，容量2048，TTL 1小时
+        - _mode: 嵌入模式，auto表示自动选择
+        - _local_model: 本地模型实例，延迟加载
+        """
         self._api_key = ""
         self._model_name = "text-embedding-v3"
         self._dimension = 1024
@@ -63,7 +84,16 @@ class EmbeddingManager(SingletonService):
         )
 
     def _try_configure_from_app(self) -> None:
-        """从Flask应用配置中读取Embedding参数，确保环境变量配置生效"""
+        """
+        从Flask应用配置中读取Embedding参数，确保环境变量配置生效
+
+        配置项：
+        - DASHSCOPE_API_KEY: DashScope API密钥
+        - DASHSCOPE_EMBEDDING_MODEL: 嵌入模型名称
+        - EMBEDDING_DIMENSION: 向量维度
+
+        如果Flask应用上下文不可用，则使用默认值。
+        """
         try:
             from flask import current_app
             api_key = current_app.config.get("DASHSCOPE_API_KEY", "")
@@ -83,7 +113,12 @@ class EmbeddingManager(SingletonService):
             logger.debug("Flask app context not available during EmbeddingManager init")
 
     def _ensure_configured(self) -> None:
-        """确保已从Flask配置读取参数，延迟配置到首次使用"""
+        """
+        确保已从Flask配置读取参数，延迟配置到首次使用
+
+        在初始化时Flask应用上下文可能不可用，
+        此方法在首次使用嵌入功能时尝试读取配置。
+        """
         if self._configured_from_app:
             return
         self._try_configure_from_app()
@@ -94,6 +129,14 @@ class EmbeddingManager(SingletonService):
 
         首次调用本地嵌入时才加载模型，避免启动时因模型下载卡住。
         模型加载后会缓存在内存中，后续调用直接使用缓存。
+
+        BGE-M3模型特点：
+        - 支持多语言（包括中文）
+        - 支持Dense、Sparse、ColBERT三种粒度的向量表示
+        - 本模块默认使用Dense向量
+
+        Returns:
+            模型加载成功返回True，否则返回False
         """
         if self._local_model_loaded:
             return self._local_model is not None
@@ -142,9 +185,12 @@ class EmbeddingManager(SingletonService):
 
         Args:
             api_key: DashScope API密钥
-            model_name: DashScope模型名称
-            dimension: 向量维度
-            mode: 嵌入模式（auto/local/api）
+            model_name: DashScope模型名称，默认text-embedding-v3
+            dimension: 向量维度，默认1024
+            mode: 嵌入模式
+                - auto: 自动选择（优先本地模型）
+                - local: 强制使用本地模型
+                - api: 强制使用API
         """
         self._api_key = api_key
         self._model_name = model_name
@@ -156,7 +202,10 @@ class EmbeddingManager(SingletonService):
         """
         获取单个文本的向量表示
 
-        优先从缓存获取，缓存未命中时根据模式选择计算方式。
+        处理流程：
+        1. 检查缓存，命中则直接返回
+        2. 缓存未命中时，根据模式选择计算方式
+        3. 计算结果存入缓存并返回
 
         Args:
             text: 待向量化的文本
@@ -178,6 +227,12 @@ class EmbeddingManager(SingletonService):
     def get_embeddings(self, texts: List[str]) -> List[List[float]]:
         """
         批量获取文本向量 - 支持并行处理提升吞吐量
+
+        处理流程：
+        1. 遍历文本列表，检查缓存
+        2. 收集未命中的文本，批量计算
+        3. 将计算结果存入缓存
+        4. 按原始顺序返回结果
 
         Args:
             texts: 待向量化的文本列表
@@ -211,19 +266,55 @@ class EmbeddingManager(SingletonService):
         return [r[1] for r in results]
 
     def _compute_embedding(self, text: str) -> List[float]:
-        """根据当前模式计算单个文本的向量"""
+        """
+        根据当前模式计算单个文本的向量
+
+        模式选择逻辑：
+        - mode=local: 强制使用本地模型
+        - mode=api: 强制使用API
+        - mode=auto: 优先尝试本地模型，失败则降级到API
+
+        Args:
+            text: 待向量化的文本
+
+        Returns:
+            向量列表
+        """
         if self._mode in ("local", "auto") and self._ensure_local_model():
             return self._compute_local_embedding(text)
         return self._compute_api_embedding(text)
 
     def _compute_embeddings_batch(self, texts: List[str]) -> List[List[float]]:
-        """根据当前模式批量计算文本向量"""
+        """
+        根据当前模式批量计算文本向量
+
+        Args:
+            texts: 待向量化的文本列表
+
+        Returns:
+            向量列表
+        """
         if self._mode in ("local", "auto") and self._ensure_local_model():
             return self._compute_local_embeddings_batch(texts)
         return self._compute_api_embeddings_batch(texts)
 
     def _compute_local_embedding(self, text: str) -> List[float]:
-        """使用BGE-M3本地模型计算向量"""
+        """
+        使用BGE-M3本地模型计算向量
+
+        BGE-M3支持三种向量表示：
+        - dense_vecs: 稠密向量，适合语义相似度计算
+        - sparse_vecs: 稀疏向量，适合关键词匹配
+        - colbert_vecs: ColBERT向量，适合细粒度匹配
+
+        本方法只返回稠密向量。
+
+        Args:
+            text: 待向量化的文本
+
+        Returns:
+            稠密向量列表
+        """
         try:
             result = self._local_model.encode(
                 [text],
@@ -238,7 +329,19 @@ class EmbeddingManager(SingletonService):
             return self._compute_api_embedding(text)
 
     def _compute_local_embeddings_batch(self, texts: List[str]) -> List[List[float]]:
-        """使用BGE-M3本地模型批量计算向量"""
+        """
+        使用BGE-M3本地模型批量计算向量
+
+        批量处理相比单次处理效率更高，因为：
+        1. 减少模型推理调用次数
+        2. 充分利用GPU并行计算能力
+
+        Args:
+            texts: 待向量化的文本列表
+
+        Returns:
+            向量列表
+        """
         try:
             result = self._local_model.encode(
                 texts,
@@ -254,7 +357,20 @@ class EmbeddingManager(SingletonService):
             return self._compute_api_embeddings_batch(texts)
 
     def _compute_api_embedding(self, text: str) -> List[float]:
-        """使用DashScope API计算向量"""
+        """
+        使用DashScope API计算向量
+
+        DashScope是阿里云提供的AI服务API，支持多种嵌入模型：
+        - text-embedding-v1: 早期版本
+        - text-embedding-v2: 改进版本
+        - text-embedding-v3: 最新版本，支持多语言
+
+        Args:
+            text: 待向量化的文本
+
+        Returns:
+            向量列表，API调用失败时返回mock向量
+        """
         try:
             import dashscope
             dashscope.api_key = self._api_key
@@ -278,7 +394,17 @@ class EmbeddingManager(SingletonService):
             return self._mock_embedding()
 
     def _compute_api_embeddings_batch(self, texts: List[str]) -> List[List[float]]:
-        """使用DashScope API批量计算向量"""
+        """
+        使用DashScope API批量计算向量
+
+        DashScope API支持批量请求，一次请求最多处理25个文本。
+
+        Args:
+            texts: 待向量化的文本列表
+
+        Returns:
+            向量列表
+        """
         try:
             import dashscope
             dashscope.api_key = self._api_key
@@ -298,10 +424,14 @@ class EmbeddingManager(SingletonService):
             return [self._mock_embedding() for _ in texts]
 
     def _mock_embedding(self) -> List[float]:
-        """生成mock向量用于开发测试
+        """
+        生成mock向量用于开发测试
 
         使用独立的Random实例，避免影响全局随机状态。
         基于维度生成归一化的随机向量，确保不同调用产生不同结果。
+
+        Returns:
+            归一化的随机向量列表
         """
         import random as _random
         rng = _random.Random()
@@ -311,21 +441,54 @@ class EmbeddingManager(SingletonService):
 
     @staticmethod
     def _text_hash(text: str) -> str:
-        """计算文本的SHA256哈希，用作缓存Key的前缀"""
+        """
+        计算文本的SHA256哈希，用作缓存Key
+
+        使用SHA256而非MD5的原因：
+        1. 更安全，碰撞概率更低
+        2. 文本哈希对性能要求不高
+
+        Args:
+            text: 输入文本
+
+        Returns:
+            带"emb:"前缀的哈希字符串
+        """
         return f"emb:{hashlib.sha256(text.encode('utf-8')).hexdigest()}"
 
     @property
     def dimension(self) -> int:
-        """当前向量维度"""
+        """
+        当前向量维度
+
+        Returns:
+            向量维度整数
+        """
         return self._dimension
 
     @property
     def mode(self) -> str:
-        """当前嵌入模式（auto/local/api）"""
+        """
+        当前嵌入模式
+
+        Returns:
+            模式字符串（auto/local/api）
+        """
         return self._mode
 
     def get_stats(self) -> Dict[str, Any]:
-        """获取EmbeddingManager运行统计信息"""
+        """
+        获取EmbeddingManager运行统计信息
+
+        Returns:
+            包含以下字段的字典：
+            - embedding_count: 累计计算的向量数量
+            - cache_size: 缓存条目数
+            - dimension: 向量维度
+            - mode: 当前模式
+            - model_name: 模型名称
+            - local_model_available: 本地模型是否可用
+        """
         return {
             "embedding_count": self._embedding_count,
             "cache_size": self._cache.size(),
@@ -336,12 +499,22 @@ class EmbeddingManager(SingletonService):
         }
 
     def clear_cache(self) -> None:
-        """清空向量缓存"""
+        """
+        清空向量缓存
+
+        在以下场景需要清空缓存：
+        1. 切换嵌入模型后
+        2. 内存占用过高时
+        """
         self._cache.clear()
         logger.info("Embedding cache cleared")
 
     def shutdown(self) -> None:
-        """关闭Embedding管理器，释放缓存和模型资源"""
+        """
+        关闭Embedding管理器，释放缓存和模型资源
+
+        在应用关闭时调用，释放GPU内存等资源。
+        """
         self._cache.clear()
         self._local_model = None
         logger.info("EmbeddingManager shutdown, cache and model released")
@@ -351,10 +524,11 @@ class EmbeddingManager(SingletonService):
         批量Embedding接口 - 遵守最大批次大小
 
         当文本数量超过max_batch_size时，自动分批调用底层接口。
+        这是get_embeddings的替代接口，提供更精细的批次控制。
 
         Args:
             texts: 待向量化的文本列表
-            max_batch_size: 每批最大文本数量
+            max_batch_size: 每批最大文本数量，默认25
 
         Returns:
             向量列表

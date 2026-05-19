@@ -20,6 +20,16 @@
 额外功能：
 - 上下文感知查询改写：利用对话历史重写查询
 - 用户行为记录：记录查询意图和路由选择，用于后续分析
+
+使用示例：
+    router = SmartRouter(llm, retriever, tool_registry)
+    
+    # 同步调用
+    result = router.route("什么是机器学习", knowledge_base_id="kb_123")
+    
+    # 流式调用
+    for event in router.route_stream("今天天气如何"):
+        print(event)
 """
 
 from typing import Any, Dict, Generator, List, Optional, Tuple
@@ -34,7 +44,17 @@ from app.utils.logger import logger
 
 
 def _get_prompt_manager():
-    """获取PromptManager单例"""
+    """
+    获取PromptManager单例
+
+    获取流程：
+    1. 尝试获取已初始化的PromptManager实例
+    2. 如果未初始化，则创建新实例
+    3. 失败时返回None，使用硬编码模板
+
+    Returns:
+        PromptManager实例或None
+    """
     try:
         from app.core.prompt_manager import PromptManager
         pm = PromptManager.get_instance()
@@ -68,6 +88,13 @@ class SmartRouter:
     - thought/plan/act/observe/tool_result/respond: Agent推理过程
     - done: 生成完成（含完整response和route_type）
     - error: 错误信息
+
+    内部组件：
+        _llm: LLM客户端，用于生成回答和意图识别
+        _retriever: 深度融合检索器，用于知识库检索
+        _tool_registry: 工具注册表，用于Agent工具调用
+        _agent_graph: Agent推理图，执行ReAct流程
+        _behavior_analyzer: 用户行为分析器，记录查询行为
     """
 
     def __init__(
@@ -77,6 +104,21 @@ class SmartRouter:
         tool_registry: AgentToolRegistry,
         max_iterations: int = 5,
     ):
+        """
+        初始化智能路由器
+
+        初始化流程：
+        1. 保存核心组件引用
+        2. 创建AgentGraph实例
+        3. 配置IntentDetector的LLM客户端
+        4. 初始化用户行为分析器
+
+        Args:
+            llm: LLM客户端，用于生成回答和意图识别
+            retriever: 深度融合检索器，用于知识库检索
+            tool_registry: 工具注册表，用于Agent工具调用
+            max_iterations: Agent最大迭代次数，默认5次
+        """
         self._llm = llm
         self._retriever = retriever
         self._tool_registry = tool_registry
@@ -86,7 +128,18 @@ class SmartRouter:
         self._init_behavior_analyzer()
 
     def _init_behavior_analyzer(self) -> None:
-        """初始化用户行为分析器"""
+        """
+        初始化用户行为分析器
+
+        行为分析器用于记录用户查询行为，包括：
+        - 查询内容
+        - 意图类型
+        - 路由选择
+        - 结果数量
+        - 响应时间
+
+        这些数据可用于后续分析和优化。
+        """
         try:
             from app.core.user_behavior_analyzer import UserBehaviorAnalyzer
             self._behavior_analyzer = UserBehaviorAnalyzer()
@@ -95,7 +148,17 @@ class SmartRouter:
             self._behavior_analyzer = None
 
     def _record_behavior(self, user_id: str, query: str, intent: str, kb_id: str = "", result_count: int = 0, duration_ms: int = 0) -> None:
-        """记录用户查询行为"""
+        """
+        记录用户查询行为
+
+        Args:
+            user_id: 用户ID
+            query: 查询内容
+            intent: 意图类型
+            kb_id: 知识库ID
+            result_count: 结果数量
+            duration_ms: 响应时间（毫秒）
+        """
         if self._behavior_analyzer is None:
             return
         try:
@@ -120,13 +183,20 @@ class SmartRouter:
         has_files: bool = False,
         file_contexts: Optional[List[Dict]] = None,
     ) -> Dict[str, Any]:
-        """同步路由入口 - 根据意图识别结果路由到不同处理路径
+        """
+        同步路由入口 - 根据意图识别结果路由到不同处理路径
 
         处理流程：
         1. 上下文感知查询改写（利用对话历史）
         2. 意图识别（IntentDetector）
         3. 根据意图路由到RAG/Agent/Chitchat路径
         4. 记录用户行为
+
+        路由决策逻辑：
+        - KNOWLEDGE_QA: 知识库检索 + LLM生成
+        - TOOL_CALL: Agent工具调用
+        - CHITCHAT: 直接LLM回复
+        - UNKNOWN: 默认走RAG路径
 
         Args:
             query: 用户查询
@@ -172,10 +242,18 @@ class SmartRouter:
         has_files: bool = False,
         file_contexts: Optional[List[Dict]] = None,
     ) -> Generator[Dict[str, Any], None, None]:
-        """流式路由入口 - 根据意图识别结果路由到不同处理路径，以SSE事件流返回
+        """
+        流式路由入口 - 根据意图识别结果路由到不同处理路径，以SSE事件流返回
 
         与route()的区别：通过Generator逐步推送处理过程事件，
         前端可实时展示路由决策、检索结果、流式回答等。
+
+        SSE事件类型：
+        - route: 路由决策信息
+        - sources: 检索结果
+        - content: 流式文本片段
+        - done: 生成完成
+        - error: 错误信息
 
         Args:
             同route()方法
@@ -211,6 +289,34 @@ class SmartRouter:
     def _handle_rag_query(
         self, query: str, knowledge_base_id: Optional[str], user_id: Optional[str], session_id: Optional[str], document_ids: Optional[List[str]] = None, has_files: bool = False, file_contexts: Optional[List[Dict]] = None, intent_info: Optional[Dict] = None
     ) -> Dict[str, Any]:
+        """
+        处理RAG问答路径（同步版本）
+
+        处理流程：
+        1. 检查是否为知识库元数据查询（如"有几个文档"）
+        2. 根据document_ids决定检索策略：
+           - 有document_ids：直接加载指定文档的chunk
+           - 无document_ids：从知识库检索或复用上一轮上下文
+        3. 构建RAG提示词，调用LLM生成回答
+
+        检索策略选择：
+        - document_ids存在：直接加载，确保文档内容完整
+        - session_id存在且上一轮是RAG：复用上下文
+        - 默认：从知识库检索
+
+        Args:
+            query: 用户查询
+            knowledge_base_id: 知识库ID
+            user_id: 用户ID
+            session_id: 会话ID
+            document_ids: 指定文档ID列表
+            has_files: 是否包含文件上下文
+            file_contexts: 文件上下文列表
+            intent_info: 意图识别附加信息
+
+        Returns:
+            包含response、sources、route_type等的字典
+        """
         is_kb_metadata = intent_info and intent_info.get("is_kb_metadata")
 
         if is_kb_metadata and knowledge_base_id:
@@ -259,6 +365,20 @@ class SmartRouter:
     def _handle_rag_query_stream(
         self, query: str, knowledge_base_id: Optional[str], user_id: Optional[str], session_id: Optional[str], document_ids: Optional[List[str]] = None, has_files: bool = False, file_contexts: Optional[List[Dict]] = None, intent_info: Optional[Dict] = None
     ) -> Generator[Dict[str, Any], None, None]:
+        """
+        处理RAG问答路径（流式版本）
+
+        与_handle_rag_query逻辑相同，但通过Generator逐步推送处理过程事件，
+        前端可实时展示检索结果和流式回答。
+
+        SSE事件顺序：
+        1. sources: 检索结果
+        2. content: 流式文本片段（多次）
+        3. done: 生成完成
+
+        Yields:
+            SSE事件字典，包含type和data字段
+        """
         is_kb_metadata = intent_info and intent_info.get("is_kb_metadata")
 
         if is_kb_metadata and knowledge_base_id:
@@ -319,6 +439,12 @@ class SmartRouter:
 
         直接从数据库查询知识库的文档列表，构造上下文给LLM，
         返回文档级sources而非chunk级。
+
+        处理流程：
+        1. 查询知识库基本信息
+        2. 查询知识库下的所有文档
+        3. 构建知识库信息上下文
+        4. 调用LLM生成回答
 
         Args:
             query: 用户查询
@@ -408,6 +534,9 @@ class SmartRouter:
         流式处理知识库元数据查询
 
         与_handle_kb_metadata_query逻辑相同，但以流式方式输出。
+
+        Yields:
+            SSE事件字典
         """
         try:
             from app import db
@@ -427,6 +556,17 @@ class SmartRouter:
                 Document.status == "completed",
             ).order_by(Document.created_at).all()
 
+            kb_info = (
+                f"知识库名称：{kb.name}\n"
+                f"知识库描述：{kb.description or '无'}\n"
+                f"文档总数：{len(documents)}\n"
+                f"总分块数：{kb.total_chunks}\n"
+                f"文档列表：\n"
+            )
+            for i, doc in enumerate(documents):
+                file_size_mb = round(doc.file_size / (1024 * 1024), 1) if doc.file_size else 0
+                kb_info += f"  {i + 1}. {doc.original_filename}（类型: {doc.file_type}，大小: {file_size_mb}MB，分块数: {doc.chunk_count}，状态: {doc.status}）\n"
+
             sources = []
             for doc in documents:
                 sources.append({
@@ -444,17 +584,6 @@ class SmartRouter:
                 })
 
             yield {"type": "sources", "data": sources}
-
-            kb_info = (
-                f"知识库名称：{kb.name}\n"
-                f"知识库描述：{kb.description or '无'}\n"
-                f"文档总数：{len(documents)}\n"
-                f"总分块数：{kb.total_chunks}\n"
-                f"文档列表：\n"
-            )
-            for i, doc in enumerate(documents):
-                file_size_mb = round(doc.file_size / (1024 * 1024), 1) if doc.file_size else 0
-                kb_info += f"  {i + 1}. {doc.original_filename}（类型: {doc.file_type}，大小: {file_size_mb}MB，分块数: {doc.chunk_count}，状态: {doc.status}）\n"
 
             prompt = (
                 f"以下是知识库的详细信息：\n\n"
@@ -484,6 +613,29 @@ class SmartRouter:
     def _handle_agent_query(
         self, query: str, knowledge_base_id: Optional[str], user_id: Optional[str], session_id: Optional[str], intent_info: Optional[Dict] = None
     ) -> Dict[str, Any]:
+        """
+        处理Agent工具调用路径（同步版本）
+
+        调用AgentGraph执行ReAct推理流程，自动选择和调用工具，
+        返回工具执行结果和LLM生成的最终回答。
+
+        ReAct流程：
+        1. Thought: 分析用户问题
+        2. Plan: 制定执行计划
+        3. Act: 选择并调用工具
+        4. Observe: 观察工具返回结果
+        5. 循环直到得到最终答案
+
+        Args:
+            query: 用户查询
+            knowledge_base_id: 知识库ID
+            user_id: 用户ID
+            session_id: 会话ID
+            intent_info: 意图识别附加信息
+
+        Returns:
+            包含response、route_type、tool_calls等的字典
+        """
         result = self._agent_graph.run(
             query=query,
             user_id=user_id,
@@ -498,6 +650,23 @@ class SmartRouter:
     def _handle_agent_query_stream(
         self, query: str, knowledge_base_id: Optional[str], user_id: Optional[str], session_id: Optional[str], intent_info: Optional[Dict] = None
     ) -> Generator[Dict[str, Any], None, None]:
+        """
+        处理Agent工具调用路径（流式版本）
+
+        调用AgentGraph执行ReAct推理流程，以流式方式推送推理过程事件，
+        包括thought、plan、act、observe、tool_result、respond等。
+
+        SSE事件类型：
+        - thought: 思考过程
+        - plan: 执行计划
+        - act: 工具调用动作
+        - observe: 观察结果
+        - tool_result: 工具返回结果
+        - respond: 最终回答
+
+        Yields:
+            SSE事件字典，包含type和data字段
+        """
         for event in self._agent_graph.run_stream(
             query=query,
             user_id=user_id,
@@ -510,6 +679,25 @@ class SmartRouter:
     def _handle_chitchat(
         self, query: str, user_id: Optional[str], session_id: Optional[str]
     ) -> Dict[str, Any]:
+        """
+        处理闲聊路径（同步版本）
+
+        构建包含会话历史的消息列表，调用LLM生成友好回复。
+        适用于问候、感谢、闲聊等非知识性问题。
+
+        闲聊特点：
+        - 不需要知识库检索
+        - 支持上下文理解
+        - 回复更自然、更友好
+
+        Args:
+            query: 用户查询
+            user_id: 用户ID
+            session_id: 会话ID
+
+        Returns:
+            包含response、route_type的字典
+        """
         messages = self._build_chitchat_messages(query, session_id)
         result = self._llm.chat(messages, temperature=0.9)
         return {
@@ -523,6 +711,14 @@ class SmartRouter:
     def _handle_chitchat_stream(
         self, query: str, user_id: Optional[str], session_id: Optional[str]
     ) -> Generator[Dict[str, Any], None, None]:
+        """
+        处理闲聊路径（流式版本）
+
+        与_handle_chitchat逻辑相同，但以流式方式输出回复。
+
+        Yields:
+            SSE事件字典，包含type和data字段
+        """
         messages = self._build_chitchat_messages(query, session_id)
         full_response = ""
         try:
@@ -540,6 +736,11 @@ class SmartRouter:
     def _build_chitchat_messages(self, query: str, session_id: Optional[str]) -> List[Dict[str, str]]:
         """
         构建闲聊消息列表，包含会话历史以支持上下文理解
+
+        消息结构：
+        1. 系统消息：定义助手角色和当前日期
+        2. 历史消息：最近几轮对话（如果有session_id）
+        3. 用户消息：当前查询
 
         Args:
             query: 当前用户查询
@@ -592,6 +793,12 @@ class SmartRouter:
         """
         从知识库检索相关内容
 
+        检索流程：
+        1. 解析知识库ID列表
+        2. 对每个知识库执行检索
+        3. 合并并排序结果
+        4. 过滤降级标记
+
         Args:
             query: 用户查询
             knowledge_base_id: 知识库ID
@@ -631,6 +838,12 @@ class SmartRouter:
 
         当用户明确指定了文档时，跳过检索流程，直接从向量存储中
         按ID获取该文档的所有chunk，确保文档内容完整传递给LLM。
+
+        处理流程：
+        1. 从ChunkRegistry查询文档的所有chunk
+        2. 获取chunk对应的vector_id
+        3. 从VectorStore按ID获取内容
+        4. 按chunk_index排序并构建上下文
 
         Args:
             document_ids: 文档ID列表
@@ -711,6 +924,11 @@ class SmartRouter:
         2. 意图延续：上一轮是TOOL_CALL时，追问大概率延续相同意图
         3. LLM改写：将最近2轮对话历史+当前查询交给LLM，生成完整问题
 
+        追问指示词：
+        - 疑问词：呢、吗、吧
+        - 延续词：还有、也、再、那、然后
+        - 动作词：接着、继续、详细、具体、更多
+
         Args:
             query: 原始用户查询
             session_id: 会话ID
@@ -750,6 +968,10 @@ class SmartRouter:
         """
         获取最近几轮对话历史
 
+        从数据库查询指定会话的最近消息，用于：
+        - 上下文感知查询改写
+        - 闲聊消息构建
+
         Args:
             session_id: 会话ID
             limit: 最多获取的消息条数
@@ -787,6 +1009,11 @@ class SmartRouter:
     def _llm_rewrite_query(self, query: str, history: List[Dict[str, str]]) -> Optional[str]:
         """
         使用LLM基于对话历史改写追问为完整问题
+
+        Prompt设计：
+        1. 提供对话历史作为上下文
+        2. 提供当前日期用于相对日期转换
+        3. 明确改写要求（补全信息、保持意图、简洁输出）
 
         Args:
             query: 原始追问
@@ -845,6 +1072,11 @@ class SmartRouter:
         从数据库中查询上一轮assistant消息的sources，
         重建context传递给LLM，避免重新检索导致结果不一致。
 
+        复用场景：
+        - 追问要求总结
+        - 追问要求详细解释
+        - 追问要求提取特定信息
+
         Args:
             session_id: 会话ID
 
@@ -901,6 +1133,21 @@ class SmartRouter:
 
     @staticmethod
     def _build_file_context(file_contexts: Optional[List[Dict]] = None) -> str:
+        """
+        构建文件上下文字符串
+
+        将用户上传的文件内容格式化为可传递给LLM的上下文字符串。
+
+        格式：
+        【文件: 文件名】
+        文件内容...
+
+        Args:
+            file_contexts: 文件上下文列表，每项包含filename和content
+
+        Returns:
+            格式化后的文件上下文字符串
+        """
         if not file_contexts:
             return ""
         parts = []
@@ -918,6 +1165,16 @@ class SmartRouter:
 
         当检索结果中包含degradation_marker时，表示Self-RAG评估
         检索相关性不足，需要提示LLM避免幻觉。
+
+        降级标记类型：
+        - id为"degradation_marker"
+        - metadata.type为"system_degradation"
+
+        Args:
+            results: 检索结果列表
+
+        Returns:
+            (has_degradation, filtered_results) 元组
         """
         has_degradation = any(
             r.get("id") == "degradation_marker"
@@ -933,6 +1190,32 @@ class SmartRouter:
 
     @staticmethod
     def _build_rag_prompt(query: str, context: str, file_context: str = "", has_degradation: bool = False) -> str:
+        """
+        构建RAG提示词
+
+        根据检索结果和文件上下文构建完整的RAG提示词，
+        支持降级模式（当检索相关性不足时提示LLM避免幻觉）。
+
+        提示词结构：
+        1. 文件上下文（如果有）
+        2. 知识库检索结果（如果有）
+        3. 用户问题
+        4. 回答要求
+
+        降级模式：
+        - 明确告知检索结果相关性较低
+        - 要求LLM避免编造答案
+        - 允许基于通用知识回答但需标注
+
+        Args:
+            query: 用户查询
+            context: 知识库检索结果上下文
+            file_context: 文件上下文
+            has_degradation: 是否处于降级模式
+
+        Returns:
+            构建好的提示词字符串
+        """
         sections = []
 
         if file_context:
@@ -1005,6 +1288,25 @@ class SmartRouter:
         )
 
     def _resolve_kb_ids(self, knowledge_base_id: Optional[str], user_id: Optional[str], has_files: bool) -> List[str]:
+        """
+        解析知识库ID列表
+
+        根据参数决定检索哪些知识库：
+        1. 如果指定了knowledge_base_id，直接使用
+        2. 如果has_files=True但未指定kb_id，则使用用户的所有知识库
+
+        这种设计支持：
+        - 明确指定知识库检索
+        - 文件上传场景自动选择用户知识库
+
+        Args:
+            knowledge_base_id: 指定的知识库ID
+            user_id: 用户ID
+            has_files: 是否包含文件上下文
+
+        Returns:
+            知识库ID列表
+        """
         kb_ids = []
         if knowledge_base_id:
             kb_ids.append(knowledge_base_id)

@@ -62,6 +62,10 @@ class IntentMetrics:
     - 各识别原因的分布
     - 识别延迟分布
     - LLM调用率
+
+    使用方式：
+        IntentMetrics.record(intent, reason, confidence, latency_ms, used_llm)
+        stats = IntentMetrics.get_stats()
     """
 
     _stats = {
@@ -74,7 +78,16 @@ class IntentMetrics:
 
     @classmethod
     def record(cls, intent: IntentType, reason: str, confidence: float, latency_ms: float, used_llm: bool = False):
-        """记录一次意图识别结果"""
+        """
+        记录一次意图识别结果
+
+        Args:
+            intent: 识别出的意图类型（KNOWLEDGE_QA/TOOL_CALL/CHITCHAT/UNKNOWN）
+            reason: 识别原因，如"realtime_keyword"、"knowledge_pattern"等
+            confidence: 置信度分数，范围0.0-1.0
+            latency_ms: 本次识别耗时（毫秒）
+            used_llm: 是否使用了LLM进行语义理解
+        """
         cls._stats["total_calls"] += 1
         intent_name = intent.value
         cls._stats["intent_counts"][intent_name] = cls._stats["intent_counts"].get(intent_name, 0) + 1
@@ -85,7 +98,17 @@ class IntentMetrics:
 
     @classmethod
     def get_stats(cls) -> Dict:
-        """获取当前统计信息"""
+        """
+        获取当前统计信息
+
+        Returns:
+            统计字典，包含：
+            - total_calls: 总调用次数
+            - intent_distribution: 各意图类型的分布
+            - reason_distribution: 各识别原因的分布
+            - avg_latency_ms: 平均延迟（毫秒）
+            - llm_call_rate: LLM调用率（0.0-1.0）
+        """
         total = cls._stats["total_calls"]
         if total == 0:
             return {"total_calls": 0}
@@ -103,7 +126,7 @@ class IntentMetrics:
 
     @classmethod
     def reset(cls):
-        """重置统计信息"""
+        """重置统计信息，清空所有计数器"""
         cls._stats = {
             "total_calls": 0,
             "intent_counts": {},
@@ -141,6 +164,18 @@ class IntentDetector:
     """
 
     REALTIME_KEYWORDS: Dict[str, List[str]] = {
+        """
+        实时性关键词映射表 - 按工具类型分组
+
+        设计思路：
+        - web_search: 需要联网搜索的实时信息（天气、新闻、股价等）
+        - crm_sales: CRM/销售系统相关查询（订单、客户、销售额等）
+        - oa_attendance: OA/考勤系统相关查询（打卡、请假、加班等）
+
+        匹配策略：
+        - web_search类关键词直接匹配为TOOL_CALL（天然需要实时数据）
+        - crm_sales/oa_attendance类关键词需要额外操作性关键词确认
+        """
         "web_search": [
             "最新", "今天", "最近", "新闻", "实时", "当前", "现在",
             "明天", "后天", "昨天", "本周", "上周", "下周", "这周",
@@ -431,7 +466,7 @@ class IntentDetector:
 
     _llm_client = None
 
-    CONFIDENCE_CALIBRATION = {
+    CONFIDENCE_CALIBRATION: Dict[str, float] = {
         "kb_metadata_pattern": 0.95,
         "has_file_context": 0.95,
         "kb_context_pattern": 0.92,
@@ -457,11 +492,25 @@ class IntentDetector:
 
     @classmethod
     def set_llm_client(cls, llm_client):
+        """
+        设置LLM客户端实例
+
+        Args:
+            llm_client: LLM客户端实例，用于第三层语义理解
+        """
         cls._llm_client = llm_client
 
     @classmethod
     def _get_prompt_manager(cls):
-        """获取PromptManager单例"""
+        """
+        获取PromptManager单例
+
+        用于加载意图识别的Prompt模板。
+        如果获取失败，返回None，后续会使用默认Prompt。
+
+        Returns:
+            PromptManager实例或None
+        """
         try:
             from app.core.prompt_manager import PromptManager
             pm = PromptManager.get_instance()
@@ -488,12 +537,12 @@ class IntentDetector:
         3. 查询包含多个匹配信号时提升置信度
 
         Args:
-            confidence: 原始置信度
-            reason: 识别原因
-            query: 用户查询文本
+            confidence: 原始置信度（通常由匹配规则直接给出）
+            reason: 识别原因，用于查表获取基准置信度
+            query: 用户查询文本，用于长度校验
 
         Returns:
-            校准后的置信度
+            校准后的置信度，范围[0.0, 1.0]
         """
         calibrated = cls.CONFIDENCE_CALIBRATION.get(reason, confidence)
 
@@ -514,7 +563,7 @@ class IntentDetector:
             query: 原始查询文本
 
         Returns:
-            (纠正后的文本, 是否进行了纠正)
+            (纠正后的文本, 是否进行了纠正) 元组
         """
         corrected = query
         has_correction = False
@@ -538,7 +587,25 @@ class IntentDetector:
         used_llm: bool = False,
         query: str = "",
     ) -> Tuple[IntentType, Dict]:
-        """统一记录指标并返回结果，避免在每个return点重复代码"""
+        """
+        统一记录指标并返回结果
+
+        避免在每个return点重复代码，统一处理：
+        1. 计算识别延迟
+        2. 校准置信度
+        3. 记录指标到IntentMetrics
+        4. 返回结果
+
+        Args:
+            intent: 识别出的意图类型
+            meta: 元信息字典（包含reason、confidence等）
+            detect_start: 识别开始时间戳（用于计算延迟）
+            used_llm: 是否使用了LLM
+            query: 用户查询文本（用于置信度校准）
+
+        Returns:
+            (意图类型, 元信息字典) 元组
+        """
         _latency_ms = (time.monotonic() - detect_start) * 1000
         reason = meta.get("reason", "unknown")
         original_confidence = meta.get("confidence", 0.0)
@@ -552,20 +619,30 @@ class IntentDetector:
 
     @classmethod
     def detect(cls, query: str, has_files: bool = False, knowledge_base_id: Optional[str] = None) -> Tuple[IntentType, Dict]:
-        """意图识别主入口 - 三级递进识别
+        """
+        意图识别主入口 - 三级递进识别
 
-        第一层：上下文与否定模式（防止误判，最高优先级）
-        第二层：关键词与语义模式匹配（快速精确匹配）
-        第三层：LLM语义理解（兜底）
+        处理流程：
+        1. 空查询检测 -> 返回UNKNOWN
+        2. 拼写纠错预处理
+        3. 第一层：上下文与否定模式（防止误判，最高优先级）
+        4. 第二层：关键词与语义模式匹配（快速精确匹配）
+        5. 第三层：LLM语义理解（兜底）
+        6. 默认返回KNOWLEDGE_QA
 
         Args:
             query: 用户查询文本
-            has_files: 是否包含文件上下文
+            has_files: 是否包含文件上下文（上传文件时为True）
             knowledge_base_id: 知识库ID，存在时提升知识库相关查询的优先级
 
         Returns:
             (意图类型, 元信息字典) 元组
-            元信息包含：reason(识别原因)、confidence(置信度)、tool_name(推荐工具名)等
+            元信息包含：
+            - reason: 识别原因
+            - confidence: 校准后置信度
+            - original_confidence: 原始置信度
+            - tool_name: 推荐工具名（仅TOOL_CALL时）
+            - is_kb_metadata: 是否为知识库元数据查询
         """
         _detect_start = time.monotonic()
 
@@ -594,16 +671,34 @@ class IntentDetector:
 
     @classmethod
     def _layer1_context_and_negation(cls, query: str, has_files: bool, knowledge_base_id: Optional[str] = None) -> Optional[Tuple[IntentType, Dict]]:
-        """第一层：上下文与否定模式检测
+        """
+        第一层：上下文与否定模式检测
 
-        最高优先级，防止后续层误判。包括：
-        - 知识库上下文标记（knowledge_base_id存在时，知识库相关查询优先走RAG）
-        - 知识库元数据模式（"有几个文档"）
-        - 文档上下文模式（"文件说了什么"）
-        - 文件上传标记
-        - 追问模式（"总结一下"）
-        - 否定工具模式（"什么是天气"是知识查询而非工具调用）
-        - 闲聊否定工具模式（"不用搜索"）
+        最高优先级，防止后续层误判。检测顺序按优先级排列：
+
+        检测顺序：
+        1. 知识库上下文模式（KB_CONTEXT_PATTERNS）- 最高优先级
+           如"查一下知识库"、"从知识库找"等
+        2. 知识库元数据模式（KB_METADATA_PATTERNS）
+           如"有几个文档"、"文档列表"等，返回is_kb_metadata=True标记
+        3. 文档上下文模式（DOCUMENT_PATTERNS）
+           如"文件说了什么"、"文档内容"等
+        4. 文件上传标记（has_files=True）
+           用户上传文件时直接走RAG
+        5. 追问模式（FOLLOW_UP_PATTERNS）
+           如"总结一下"、"详细说"等
+        6. 否定工具模式（NEGATIVE_TOOL_PATTERNS）
+           如"什么是天气"是知识查询而非工具调用
+        7. 闲聊否定工具模式（CHITCHAT_NEGATIVE_PATTERNS）
+           如"不用搜索"、"随便聊聊"等
+
+        Args:
+            query: 用户查询文本
+            has_files: 是否包含文件上下文
+            knowledge_base_id: 知识库ID
+
+        Returns:
+            匹配成功返回(意图类型, 元信息)元组，否则返回None
         """
         for pattern in cls.KB_CONTEXT_PATTERNS:
             if re.search(pattern, query, re.IGNORECASE):
@@ -665,21 +760,39 @@ class IntentDetector:
 
     @classmethod
     def _layer2_keyword_and_pattern(cls, query: str, knowledge_base_id: Optional[str] = None) -> Optional[Tuple[IntentType, Dict]]:
-        """第二层：关键词与语义模式匹配
+        """
+        第二层：关键词与语义模式匹配
 
         先执行关键词精确匹配（速度快），再执行语义模式匹配（处理复合表达）。
         当knowledge_base_id存在时，操作性关键词（"帮我查"、"搜索"）路由到RAG而非Agent，
         因为用户在知识库上下文中明确期望从知识库检索。
 
-        包括：
-        - 实时性关键词（天气、股票等 -> TOOL_CALL）
-        - 操作性关键词（"帮我查"、"搜索" -> 知识库存在时走RAG，否则走Agent）
-        - 企业业务关键词（考勤、订单 -> KNOWLEDGE_QA）
-        - 知识查询模式（"什么是"、"为什么" -> KNOWLEDGE_QA）
-        - 闲聊模式（打招呼、感谢 -> CHITCHAT）
-        - 工具意图语义模式（"明天天气怎么样"等复合表达 -> TOOL_CALL）
-        - 多步骤指示器（"然后"、"接着" -> TOOL_CALL）
-        - 短文本非疑问句检测 -> CHITCHAT
+        检测顺序（按优先级）：
+        1. 实时性关键词匹配（_match_realtime_keywords）
+           天气、股票等 -> TOOL_CALL
+        2. 操作性关键词匹配（ACTION_KEYWORDS）
+           有知识库上下文 -> KNOWLEDGE_QA，否则 -> TOOL_CALL
+        3. 企业业务关键词匹配（BUSINESS_KEYWORDS）
+           考勤、订单等 -> KNOWLEDGE_QA
+        4. 知识查询模式匹配（KNOWLEDGE_PATTERNS）
+           "什么是"、"为什么"等 -> KNOWLEDGE_QA
+        5. 闲聊模式匹配（CHITCHAT_PATTERNS）
+           打招呼、感谢等 -> CHITCHAT
+        6. 工具意图语义模式匹配（TOOL_INTENT_PATTERNS）
+           "明天天气怎么样"等复合表达 -> TOOL_CALL
+        7. 多步骤指示器匹配（MULTI_STEP_INDICATORS）
+           "然后"、"接着"等 -> TOOL_CALL
+        8. 企业业务语义模式匹配（BUSINESS_PATTERNS）
+           "请几天假"等 -> KNOWLEDGE_QA
+        9. 短文本非疑问句检测
+           长度<=10且无疑问词 -> CHITCHAT
+
+        Args:
+            query: 用户查询文本
+            knowledge_base_id: 知识库ID
+
+        Returns:
+            匹配成功返回(意图类型, 元信息)元组，否则返回None
         """
 
         tool_name, matched_keyword, confidence = cls._match_realtime_keywords(query)
@@ -770,17 +883,24 @@ class IntentDetector:
 
     @classmethod
     def _layer3_llm(cls, query: str) -> Optional[Tuple[IntentType, Dict]]:
-        """第三层：LLM语义理解（兜底）
+        """
+        第三层：LLM语义理解（兜底）
 
-        仅对第一层和第二层均未命中的查询调用LLM，
-        将LLM调用率控制在~10%以内。
+        仅对第一层和第二层均未命中的查询调用LLM。
+        目标：将LLM调用率控制在~10%以内。
+
+        Args:
+            query: 用户查询文本
+
+        Returns:
+            匹配成功返回(意图类型, 元信息)元组，否则返回None
         """
         return cls._llm_detect(query)
 
     @classmethod
     def _match_realtime_keywords(cls, query: str) -> Tuple[Optional[str], Optional[str], float]:
         """
-        匹配实时性关键词，返回(工具名, 匹配关键词, 置信度)
+        匹配实时性关键词
 
         消歧策略：
         - web_search类关键词（天气/新闻/股价等）：直接匹配为TOOL_CALL，
@@ -791,6 +911,13 @@ class IntentDetector:
 
         知识库上下文优先：
         - 如果查询中明确提到"知识库"，即使包含实时性关键词也不走工具调用
+
+        Args:
+            query: 用户查询文本
+
+        Returns:
+            (工具名, 匹配关键词, 置信度) 元组
+            未匹配时返回 (None, None, 0.0)
         """
         kb_indicators = ["知识库", "库里", "文档库"]
         has_kb_context = any(indicator in query for indicator in kb_indicators)
@@ -813,6 +940,18 @@ class IntentDetector:
 
     @classmethod
     def _infer_tool_from_context(cls, query: str) -> str:
+        """
+        从查询上下文推断工具名称
+
+        遍历REALTIME_KEYWORDS，返回第一个匹配的工具名。
+        如果没有匹配，默认返回"web_search"。
+
+        Args:
+            query: 用户查询文本
+
+        Returns:
+            工具名称字符串
+        """
         for tool_name, keywords in cls.REALTIME_KEYWORDS.items():
             for keyword in keywords:
                 if keyword in query:
@@ -821,6 +960,22 @@ class IntentDetector:
 
     @classmethod
     def _llm_detect(cls, query: str) -> Optional[Tuple[IntentType, Dict]]:
+        """
+        使用LLM进行意图识别
+
+        处理流程：
+        1. 检查LLM客户端是否可用
+        2. 尝试从PromptManager加载意图识别Prompt模板
+        3. 如果PromptManager不可用，使用默认Prompt
+        4. 调用LLM获取意图识别结果
+        5. 解析JSON响应，返回对应的意图类型
+
+        Args:
+            query: 用户查询文本
+
+        Returns:
+            匹配成功返回(意图类型, 元信息)元组，否则返回None
+        """
         if cls._llm_client is None:
             return None
 

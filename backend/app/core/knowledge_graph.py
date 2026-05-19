@@ -58,6 +58,8 @@ class KnowledgeGraph(SingletonService):
     - 增量更新：文档变更时仅更新受影响的图谱节点和边
     """
 
+    # 停用词集合 - 用于过滤无意义的实体名称
+    # 这些词通常是代词、介词、连词等，不具备实体特征
     _STOP_WORDS = frozenset({
         "the", "a", "an", "is", "are", "was", "were", "be", "been",
         "have", "has", "had", "do", "does", "did", "will", "would",
@@ -75,21 +77,43 @@ class KnowledgeGraph(SingletonService):
         "xxx", "etc", "eg", "ie", "vs", "aka",
     })
 
+    # 内存缓存的最大图谱数量 - 使用LRU策略淘汰最久未访问的图谱
     _MAX_CACHED_GRAPHS = 20
+    # 正则模式提取实体时的最大数量限制 - 防止正则回溯导致性能问题
     _MAX_PATTERN_ENTITIES = 50
 
     def initialize(self):
+        """
+        初始化知识图谱服务
+
+        初始化流程：
+        1. 初始化内存缓存结构（OrderedDict用于LRU淘汰）
+        2. 创建持久化目录
+        3. 初始化LLM实体识别引擎
+        4. 初始化LLM关系抽取引擎
+        5. 初始化Neo4j图数据库存储
+        """
+        # 内存中的图谱缓存，使用OrderedDict实现LRU淘汰策略
+        # key: knowledge_base_id, value: 图谱数据（entities, relations, adjacency等）
         self._graphs: OrderedDict[str, Dict] = OrderedDict()
+        # 线程锁，保护_graphs的并发访问
         self._graphs_lock = threading.RLock()
+        # 持久化目录，用于存储图谱JSON文件
         self._persist_dir = "data/knowledge_graphs"
         os.makedirs(self._persist_dir, exist_ok=True)
 
+        # LLM实体识别引擎实例
         self._ner_engine = None
+        # LLM关系抽取引擎实例
         self._re_engine = None
+        # Neo4j图数据库存储实例
         self._neo4j_store = None
+        # 是否使用LLM进行实体识别和关系抽取
         self._use_llm = True
+        # 是否使用Neo4j存储
         self._use_neo4j = True
 
+        # 初始化各个引擎
         self._init_ner_engine()
         self._init_re_engine()
         self._init_neo4j_store()
@@ -188,25 +212,35 @@ class KnowledgeGraph(SingletonService):
         Returns:
             图谱统计信息
         """
+        # 实体字典：key为"名称::类型"，value为实体详细信息
         entities: Dict[str, Dict] = {}
+        # 关系列表：每个关系包含source、target、type等字段
         relations: List[Dict] = []
+        # 邻接表：用于快速查找实体的邻居节点
         adjacency: Dict[str, List[str]] = {}
 
+        # 将文档分批，每批约2800字符，减少LLM调用次数
         batches = self._batch_documents_for_extraction(documents, max_chars=2800)
 
+        # 遍历每个批次，提取实体和关系
         for batch in batches:
-            batch_text = batch["text"]
-            batch_doc_ids = batch["doc_ids"]
+            batch_text = batch["text"]  # 批次文本内容
+            batch_doc_ids = batch["doc_ids"]  # 批次包含的文档ID列表
 
+            # 提取当前批次的实体（LLM驱动+规则兜底）
             batch_entities = self._extract_entities_enhanced(batch_text)
+            # 提取当前批次的关系
             batch_relations = self._extract_relations_enhanced(batch_text, batch_entities)
 
+            # 合并实体到全局实体字典
             for entity in batch_entities:
                 name = entity["name"]
                 entity_type = entity.get("type", "unknown")
+                # 构建唯一键：名称::类型
                 key = f"{name}::{entity_type}"
 
                 if key not in entities:
+                    # 新实体，直接添加
                     entities[key] = {
                         "name": name,
                         "type": entity_type,
@@ -215,38 +249,49 @@ class KnowledgeGraph(SingletonService):
                         "doc_ids": list(batch_doc_ids),
                     }
                 else:
+                    # 已存在的实体，合并文档ID列表
                     for did in batch_doc_ids:
                         if did not in entities[key]["doc_ids"]:
                             entities[key]["doc_ids"].append(did)
+                    # 取最高的置信度
                     entities[key]["confidence"] = max(
                         entities[key].get("confidence", 0),
                         entity.get("confidence", 0),
                     )
 
+            # 将批次关系添加到全局关系列表
             relations.extend(batch_relations)
 
+        # 实体去重：移除子串重复的实体
         entities = self._deduplicate_entities(entities)
 
+        # 全局关系补充：用全部实体对全文提取关系
+        # 解决批次隔离导致的关系缺失问题
         all_entity_list = list(entities.values())
         full_text = "\n".join(doc.get("content", "") for doc in documents)
 
         if all_entity_list and full_text:
+            # 对全文提取关系，补充跨批次的关系
             global_relations = self._extract_relations_enhanced(full_text, all_entity_list)
             relations.extend(global_relations)
 
+        # 提取共现关系：同一文档中出现的实体建立关联
         co_occurrence_relations = self._extract_co_occurrence_relations(
             entities, text=full_text, existing_relations=relations
         )
         relations.extend(co_occurrence_relations)
 
+        # 关系去重
         deduped_relations = self._deduplicate_relations(relations)
 
+        # 过滤无效关系：确保source和target实体都存在
         valid_names = {e.get("name", "") for e in entities.values()}
         deduped_relations = [
             r for r in deduped_relations
             if r.get("source", "") in valid_names and r.get("target", "") in valid_names
         ]
 
+        # 构建邻接表：用于快速检索实体的邻居
         for relation in deduped_relations:
             src = relation["source"]
             tgt = relation["target"]
@@ -257,23 +302,29 @@ class KnowledgeGraph(SingletonService):
                 adjacency[tgt] = set()
             adjacency[tgt].add(src)
 
+        # 构建完整的图谱数据结构
         graph = {
-            "entities": entities,
-            "relations": deduped_relations,
-            "adjacency": adjacency,
-            "doc_ids": {doc.get("id", "") for doc in documents if doc.get("id")},
-            "doc_metadatas": {doc.get("id", ""): doc.get("metadata", {}) for doc in documents},
+            "entities": entities,  # 实体字典
+            "relations": deduped_relations,  # 关系列表
+            "adjacency": adjacency,  # 邻接表
+            "doc_ids": {doc.get("id", "") for doc in documents if doc.get("id")},  # 文档ID集合
+            "doc_metadatas": {doc.get("id", ""): doc.get("metadata", {}) for doc in documents},  # 文档元数据
         }
 
+        # 将图谱存入内存缓存（带LRU淘汰）
         with self._graphs_lock:
             self._graphs[knowledge_base_id] = graph
             self._graphs.move_to_end(knowledge_base_id)
             self._evict_if_needed()
+        
+        # 持久化到JSON文件
         self._persist_graph(knowledge_base_id, graph)
 
+        # 如果Neo4j可用，持久化到Neo4j
         if self._use_neo4j and self._neo4j_store and self._neo4j_store.is_available:
             self._persist_to_neo4j(knowledge_base_id, entities, deduped_relations)
 
+        # 返回统计信息
         stats = {
             "entity_count": len(entities),
             "relation_count": len(deduped_relations),
@@ -304,10 +355,10 @@ class KnowledgeGraph(SingletonService):
         Returns:
             批次列表，每批包含text和doc_ids
         """
-        batches = []
-        current_text_parts = []
-        current_doc_ids = []
-        current_len = 0
+        batches = []  # 存储最终的批次列表
+        current_text_parts = []  # 当前批次正在累积的文本片段
+        current_doc_ids = []  # 当前批次包含的文档ID
+        current_len = 0  # 当前批次的总字符数
 
         for doc in documents:
             doc_content = doc.get("content", "")
@@ -315,6 +366,7 @@ class KnowledgeGraph(SingletonService):
             content_len = len(doc_content)
 
             if content_len >= max_chars:
+                # 文档过长，需要先提交当前批次
                 if current_text_parts:
                     batches.append({
                         "text": "\n---\n".join(current_text_parts),
@@ -324,24 +376,29 @@ class KnowledgeGraph(SingletonService):
                     current_doc_ids = []
                     current_len = 0
 
+                # 长文档独立成批，截断到max_chars
                 batches.append({
                     "text": doc_content[:max_chars],
                     "doc_ids": [doc_id],
                 })
             elif current_len + content_len + 4 > max_chars:
+                # 加入当前文档会超出限制，提交当前批次
                 if current_text_parts:
                     batches.append({
                         "text": "\n---\n".join(current_text_parts),
                         "doc_ids": current_doc_ids,
                     })
+                # 开始新批次
                 current_text_parts = [doc_content]
                 current_doc_ids = [doc_id]
                 current_len = content_len
             else:
+                # 加入当前批次
                 current_text_parts.append(doc_content)
                 current_doc_ids.append(doc_id)
-                current_len += content_len + 4
+                current_len += content_len + 4  # 4是分隔符"\n---\n"的长度
 
+        # 提交最后一批
         if current_text_parts:
             batches.append({
                 "text": "\n---\n".join(current_text_parts),
@@ -508,25 +565,33 @@ class KnowledgeGraph(SingletonService):
         Returns:
             检索结果列表
         """
+        # 从查询中提取实体
         query_entities = self._extract_entities_enhanced(query)
+        # 提取实体名称集合
         query_entity_names = {e["name"] for e in query_entities}
 
+        # 如果没有识别到实体，返回空结果
         if not query_entity_names:
             return []
 
+        # 确保图谱已加载到内存
         self._ensure_graph_loaded(knowledge_base_id)
 
+        # 优先使用Neo4j进行检索
         if self._use_neo4j and self._neo4j_store and self._neo4j_store.is_available:
             results = self._search_with_neo4j(
                 knowledge_base_id, query_entity_names, top_k, max_hops
             )
         else:
+            # 降级为内存检索
             results = self._search_with_memory(
                 knowledge_base_id, query_entity_names, top_k, max_hops
             )
 
+        # 应用元数据过滤
         if filter_metadata and "document_id" in filter_metadata:
             doc_id_filter = filter_metadata["document_id"]
+            # 支持$in操作符和单个ID两种格式
             if isinstance(doc_id_filter, dict) and "$in" in doc_id_filter:
                 allowed_ids = set(doc_id_filter["$in"])
             elif isinstance(doc_id_filter, str):
@@ -599,11 +664,24 @@ class KnowledgeGraph(SingletonService):
         top_k: int,
         max_hops: int,
     ) -> List[Dict[str, Any]]:
-        """使用内存邻接表进行图谱检索"""
+        """
+        使用内存邻接表进行图谱检索
+
+        Args:
+            knowledge_base_id: 知识库ID
+            query_entity_names: 查询实体名称集合
+            top_k: 返回结果数量
+            max_hops: 最大跳数
+
+        Returns:
+            检索结果列表
+        """
+        # 从内存缓存获取图谱
         graph = self._graphs.get(knowledge_base_id)
         if graph is None:
             return []
 
+        # 在图谱中查找匹配的实体
         matched_entities = set()
         entities_data = graph.get("entities", {})
         for name in query_entity_names:
@@ -611,13 +689,17 @@ class KnowledgeGraph(SingletonService):
                 if entity.get("name") == name:
                     matched_entities.add(name)
 
+        # 获取邻接表
         adjacency = graph.get("adjacency", {})
+        # 多跳邻居扩展
         expanded_entities = self._expand_neighbors(
             adjacency, matched_entities, max_hops
         )
 
+        # 计算文档得分
         doc_scores: Dict[str, float] = {}
         for entity_name in expanded_entities:
+            # 查找实体详细信息
             entity = None
             for key, e in entities_data.items():
                 if e.get("name") == entity_name:
@@ -625,28 +707,37 @@ class KnowledgeGraph(SingletonService):
                     break
             if entity is None:
                 continue
+            
+            # 计算跳数距离：匹配实体为0跳，邻居为1跳
             hop_distance = 0 if entity_name in matched_entities else 1
+            # 得分计算：跳数越近得分越高
             score = 1.0 / (1 + hop_distance)
+            
+            # 累加文档得分
             for doc_id in entity.get("doc_ids", []):
                 doc_scores[doc_id] = doc_scores.get(doc_id, 0) + score
 
+        # 按得分排序，取top_k
         sorted_results = sorted(
             doc_scores.items(), key=lambda x: x[1], reverse=True
         )[:top_k]
 
+        # 获取文档元数据
         doc_metadatas = graph.get("doc_metadatas", {})
         result_doc_ids = [doc_id for doc_id, _ in sorted_results]
+        # 从向量存储加载文档原文
         doc_contents = self._load_doc_contents_from_vector_store(
             knowledge_base_id, result_doc_ids
         )
 
+        # 构建返回结果
         return [
             {
-                "id": doc_id,
-                "content": doc_contents.get(doc_id, ""),
-                "metadata": doc_metadatas.get(doc_id, {}),
-                "score": score,
-                "source": "knowledge_graph",
+                "id": doc_id,  # 文档ID
+                "content": doc_contents.get(doc_id, ""),  # 文档内容
+                "metadata": doc_metadatas.get(doc_id, {}),  # 文档元数据
+                "score": score,  # 相关性得分
+                "source": "knowledge_graph",  # 来源标记
             }
             for doc_id, score in sorted_results
         ]
@@ -921,18 +1012,37 @@ class KnowledgeGraph(SingletonService):
     def _expand_neighbors(
         self, adjacency: Dict[str, List[str]], start_entities: Set[str], max_hops: int
     ) -> Set[str]:
-        expanded = set(start_entities)
-        current_level = set(start_entities)
+        """
+        多跳邻居扩展 - BFS广度优先搜索
 
+        从起始实体出发，沿关系边扩展邻居节点，直到达到最大跳数。
+
+        Args:
+            adjacency: 邻接表，记录实体间的连接关系
+            start_entities: 起始实体集合
+            max_hops: 最大跳数
+
+        Returns:
+            扩展后的实体集合（包含起始实体和所有邻居）
+        """
+        expanded = set(start_entities)  # 已扩展的实体集合
+        current_level = set(start_entities)  # 当前层的实体
+
+        # 逐层扩展，最多max_hops跳
         for _ in range(max_hops):
-            next_level = set()
+            next_level = set()  # 下一层的实体
             for entity in current_level:
+                # 获取当前实体的邻居
                 neighbors = adjacency.get(entity, [])
                 for neighbor in neighbors:
+                    # 只添加未扩展过的实体
                     if neighbor not in expanded:
                         next_level.add(neighbor)
+            # 将下一层加入已扩展集合
             expanded.update(next_level)
+            # 移动到下一层
             current_level = next_level
+            # 如果没有新的邻居，提前终止
             if not next_level:
                 break
 
@@ -940,19 +1050,40 @@ class KnowledgeGraph(SingletonService):
 
     @staticmethod
     def _extract_entities(text: str) -> List[Dict]:
-        entities = []
+        """
+        基于正则规则的实体识别（降级方案）
+
+        当LLM不可用时，使用正则表达式提取实体。
+
+        Args:
+            text: 待提取实体的文本
+
+        Returns:
+            实体列表
+        """
+        entities = []  # 存储提取的实体
+        # 正则模式列表：(正则表达式, 实体类型)
         patterns = [
+            # 匹配组织机构：2-8个中文 + 公司/集团/机构/部门/系统/平台
             (r"[\u4e00-\u9fff]{2,8}(?:公司|集团|机构|部门|系统|平台)", "organization"),
+            # 匹配技术术语：2-6个中文 + 技术/方法/算法/模型/框架
             (r"[\u4e00-\u9fff]{2,6}(?:技术|方法|算法|模型|框架)", "technology"),
+            # 匹配问题/挑战：2-6个中文 + 问题/挑战/难点/风险
             (r"[\u4e00-\u9fff]{2,6}(?:问题|挑战|难点|风险)", "problem"),
+            # 匹配英文专有名词：首字母大写的单词序列
             (r"[A-Z][a-z]+(?: [A-Z][a-z]+)*", "proper_noun"),
+            # 匹配缩写：2个或以上的大写字母
             (r"\b[A-Z]{2,}\b", "abbreviation"),
         ]
 
+        # 遍历所有正则模式
         for pattern, entity_type in patterns:
+            # 使用正则表达式查找所有匹配项
             matches = re.findall(pattern, text)
             for match in matches:
+                # 清洗实体名称，去除前缀和噪声
                 cleaned = KnowledgeGraph._clean_rule_entity_name(match)
+                # 只保留长度>=2的实体
                 if cleaned and len(cleaned) >= 2:
                     entities.append({"name": cleaned, "type": entity_type})
 
@@ -1061,15 +1192,30 @@ class KnowledgeGraph(SingletonService):
 
     @staticmethod
     def _extract_relations(text: str, entities: List[Dict]) -> List[Dict]:
-        relations = []
+        """
+        基于规则的关系抽取（降级方案）
+
+        通过分析实体在文本中的位置和上下文关键词，推断实体间的关系。
+
+        Args:
+            text: 待提取关系的文本
+            entities: 已识别的实体列表
+
+        Returns:
+            关系列表
+        """
+        relations = []  # 存储提取的关系
+        # 过滤出有效的实体名称（长度>=2且不在停用词表中）
         entity_names = [e["name"] for e in entities if len(e["name"]) >= 2 and e["name"].lower() not in KnowledgeGraph._STOP_WORDS]
         if not entity_names or not text:
             return relations
 
+        # 记录每个实体在文本中的所有位置
         name_positions = {}
         for name in entity_names:
             positions = []
             start = 0
+            # 查找实体名称在文本中的所有出现位置
             while True:
                 pos = text.find(name, start)
                 if pos == -1:
@@ -1079,6 +1225,7 @@ class KnowledgeGraph(SingletonService):
             if positions:
                 name_positions[name] = positions
 
+        # 关系关键词映射：(关键词列表, 关系类型)
         relation_keywords = [
             (["使用", "采用", "基于", "通过", "利用", "借助", "依靠", "运用"], "uses"),
             (["包含", "包括", "组成", "构成", "涵盖", "涉及"], "contains"),
@@ -1090,8 +1237,10 @@ class KnowledgeGraph(SingletonService):
             (["连接", "关联", "对接", "集成"], "connects"),
         ]
 
+        # 上下文窗口大小：只分析距离在60字符以内的实体对
         context_window = 60
 
+        # 遍历所有实体对，分析它们之间的关系
         for name_a, positions_a in name_positions.items():
             for name_b, positions_b in name_positions.items():
                 if name_a == name_b:
@@ -1099,21 +1248,26 @@ class KnowledgeGraph(SingletonService):
                 if len(name_a) < 2 or len(name_b) < 2:
                     continue
 
+                # 检查两个实体的所有位置组合
                 for pos_a in positions_a:
                     for pos_b in positions_b:
                         distance = abs(pos_a - pos_b)
                         max_dist = len(name_a) + len(name_b) + context_window
+                        # 距离过远，跳过
                         if distance > max_dist:
                             continue
 
+                        # 提取两个实体之间的上下文
                         left = min(pos_a, pos_b)
                         right = max(pos_a, pos_b) + len(
                             name_b if pos_b > pos_a else name_a
                         )
                         context = text[left:right]
 
+                        # 检查上下文中是否包含关系关键词
                         for keywords, rel_type in relation_keywords:
                             if any(kw in context for kw in keywords):
+                                # 根据位置确定关系的方向
                                 if pos_a < pos_b:
                                     relations.append({
                                         "source": name_a,
@@ -1128,6 +1282,7 @@ class KnowledgeGraph(SingletonService):
                                     })
                                 break
 
+        # 使用句子级正则模式补充关系
         sentence_pattern_relations = KnowledgeGraph._extract_relations_by_patterns(text, entity_names)
         relations.extend(sentence_pattern_relations)
 
