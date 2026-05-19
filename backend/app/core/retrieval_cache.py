@@ -17,7 +17,7 @@
 - 缓存一致性：知识库更新后<5s失效
 
 缓存层级：
-- L1（本地内存）：LRU缓存，容量256，TTL 300s，延迟<1ms
+- L1（本地内存）：LRU缓存，容量1024，TTL 180s，延迟<1ms
 - L2（Redis）：分布式缓存，容量10000，TTL 600s，延迟<10ms
 """
 
@@ -40,7 +40,7 @@ class LocalCache:
     用于缓存最热门的查询结果，延迟<1ms。
     """
 
-    def __init__(self, capacity: int = 256, ttl: int = 300):
+    def __init__(self, capacity: int = 1024, ttl: int = 180):
         self._capacity = max(1, capacity)
         self._ttl = ttl
         self._cache: OrderedDict = OrderedDict()
@@ -261,8 +261,8 @@ class RetrievalCache:
 
     def __init__(
         self,
-        l1_capacity: int = 256,
-        l1_ttl: int = 300,
+        l1_capacity: int = 1024,
+        l1_ttl: int = 180,
         l2_ttl: int = 600,
     ):
         self._l1 = LocalCache(capacity=l1_capacity, ttl=l1_ttl)

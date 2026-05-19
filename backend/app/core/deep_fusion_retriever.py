@@ -26,7 +26,6 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from app.services.base import SingletonService
 from app.utils.logger import logger
-from app.utils.cache import LRUCache
 from app.core.vector_store import VectorStore
 from app.core.bm25_index import BM25Index
 from app.core.knowledge_graph import KnowledgeGraph
@@ -81,10 +80,6 @@ class DeepFusionRetriever(SingletonService):
         self._query_rewriter = QueryRewriter.get_instance()
         # _result_reranker: 结果重排序器，用于精排
         self._result_reranker = ResultReranker.get_instance()
-
-        # === L1本地缓存 ===
-        # 容量1024条，TTL 180秒
-        self._cache = LRUCache(capacity=1024, ttl=180)
 
         # === RRF融合参数 ===
         # k=60是经验值，来自论文，防止排名靠前的结果权重过大
@@ -310,7 +305,6 @@ class DeepFusionRetriever(SingletonService):
         """失效指定知识库的检索缓存"""
         if self._use_multilevel_cache and self._retrieval_cache:
             self._retrieval_cache.invalidate_knowledge_base(knowledge_base_id)
-        self._cache.invalidate_prefix(knowledge_base_id)
         logger.info("Invalidated retriever cache for kb_%s", knowledge_base_id)
 
     def retrieve(
@@ -396,16 +390,11 @@ class DeepFusionRetriever(SingletonService):
         ) + f":filter:{str(filter_metadata)}"
 
         # === 步骤1：缓存查询 ===
-        # 先查多级缓存（RetrievalCache内部：L1本地 -> L2 Redis）
+        # 查询多级缓存（RetrievalCache内部：L1本地 -> L2 Redis）
         if self._use_multilevel_cache and self._retrieval_cache:
             cached = self._retrieval_cache.get(cache_key)
             if cached is not None:
                 return cached
-
-        # 再查备用本地缓存（LRUCache，容量1024）
-        cached = self._cache.get(cache_key)
-        if cached is not None:
-            return cached
 
         # === 步骤2：权重计算 ===
         if weights is None:
@@ -526,11 +515,9 @@ class DeepFusionRetriever(SingletonService):
             logger.debug("Self-RAG completed in %.1fms", _self_rag_ms)
 
         # === 步骤11：缓存写入 ===
-        # 写入L2 Redis缓存
+        # 写入多级缓存 RetrievalCache（内部同时写入L1和L2）
         if self._use_multilevel_cache and self._retrieval_cache:
             self._retrieval_cache.put(cache_key, fused_results)
-        # 写入L1本地缓存
-        self._cache.put(cache_key, fused_results)
 
         # === 步骤12：自适应权重记录 ===
         # 记录本次检索的来源和结果，供自适应学习器优化权重
@@ -1617,8 +1604,6 @@ class DeepFusionRetriever(SingletonService):
         # 清除该知识库的缓存（索引更新后旧缓存失效）
         if self._use_multilevel_cache and self._retrieval_cache:
             self._retrieval_cache.invalidate_knowledge_base(knowledge_base_id)
-        else:
-            self._cache.clear()
 
         logger.info("Built core indexes for kb_%s: %s", knowledge_base_id, stats)
 
@@ -1752,13 +1737,15 @@ class DeepFusionRetriever(SingletonService):
     def _check_cache(self, query: str, knowledge_base_id: str) -> Optional[List[Dict[str, Any]]]:
         """检查缓存是否命中
 
-        根据知识库ID和查询生成缓存键，查找L1/L2缓存。
+        根据知识库ID和查询生成缓存键，查找多级缓存。
         命中时直接返回缓存的检索结果，避免重复检索。
         """
+        if not self._use_multilevel_cache or not self._retrieval_cache:
+            return None
         cache_key = self._generate_cache_key(
             knowledge_base_id, query, 10, False, False
         )
-        cached = self._cache.get(cache_key)
+        cached = self._retrieval_cache.get(cache_key)
         return cached
 
     def _get_retrieval_weights(self, query: str) -> Dict[str, float]:
@@ -1782,7 +1769,7 @@ class DeepFusionRetriever(SingletonService):
         """
         if self._use_multilevel_cache and self._retrieval_cache:
             return self._retrieval_cache.stats()
-        return {"l1": self._cache.size(), "mode": "lru_only"}
+        return {"available": False, "mode": "disabled"}
 
     def invalidate_cache(self, knowledge_base_id: str) -> int:
         """
@@ -1796,5 +1783,4 @@ class DeepFusionRetriever(SingletonService):
         """
         if self._use_multilevel_cache and self._retrieval_cache:
             return self._retrieval_cache.invalidate_knowledge_base(knowledge_base_id)
-        self._cache.clear()
-        return -1
+        return 0
