@@ -16,21 +16,7 @@ from app.utils.logger import logger
 
 prompts_bp = Blueprint("prompts", __name__, url_prefix="/api/v1/prompts")
 
-
-def _get_prompt_manager():
-    """获取PromptManager单例实例"""
-    try:
-        from app.core.prompt_manager import PromptManager
-        pm = PromptManager.get_instance()
-        if pm is None:
-            import os
-            prompts_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "prompts")
-            prompts_dir = os.path.normpath(prompts_dir)
-            pm = PromptManager(prompts_dir=prompts_dir)
-        return pm
-    except Exception as e:
-        logger.error("Failed to get PromptManager: %s", str(e))
-        return None
+from app.utils.helpers import get_prompt_manager
 
 
 @prompts_bp.route("", methods=["GET"])
@@ -40,7 +26,7 @@ def list_prompts():
 
     返回所有已加载的Prompt模板的摘要信息。
     """
-    manager = _get_prompt_manager()
+    manager = get_prompt_manager()
     if manager is None:
         return jsonify({"error": "PromptManager not available"}), 503
 
@@ -69,7 +55,7 @@ def get_prompt(prompt_id: str):
 
     支持通过version参数获取指定版本。
     """
-    manager = _get_prompt_manager()
+    manager = get_prompt_manager()
     if manager is None:
         return jsonify({"error": "PromptManager not available"}), 503
 
@@ -110,7 +96,7 @@ def render_prompt(prompt_id: str):
 
     使用提供的变量渲染指定Prompt模板。
     """
-    manager = _get_prompt_manager()
+    manager = get_prompt_manager()
     if manager is None:
         return jsonify({"error": "PromptManager not available"}), 503
 
@@ -135,7 +121,7 @@ def render_prompt(prompt_id: str):
 @prompts_bp.route("/<prompt_id>/variants", methods=["GET"])
 def list_variants(prompt_id: str):
     """列出指定Prompt模板的所有变体"""
-    manager = _get_prompt_manager()
+    manager = get_prompt_manager()
     if manager is None:
         return jsonify({"error": "PromptManager not available"}), 503
 
@@ -153,7 +139,7 @@ def list_variants(prompt_id: str):
 @prompts_bp.route("/<prompt_id>/render_system_user", methods=["POST"])
 def render_system_user(prompt_id: str):
     """渲染包含system和user分离的Prompt模板"""
-    manager = _get_prompt_manager()
+    manager = get_prompt_manager()
     if manager is None:
         return jsonify({"error": "PromptManager not available"}), 503
 
@@ -183,7 +169,7 @@ def update_prompt(prompt_id: str):
 
     创建新版本，保留历史版本。
     """
-    manager = _get_prompt_manager()
+    manager = get_prompt_manager()
     if manager is None:
         return jsonify({"error": "PromptManager not available"}), 503
 
@@ -213,7 +199,7 @@ def rollback_prompt(prompt_id: str):
     """
     回滚Prompt模板到指定版本
     """
-    manager = _get_prompt_manager()
+    manager = get_prompt_manager()
     if manager is None:
         return jsonify({"error": "PromptManager not available"}), 503
 
@@ -244,7 +230,7 @@ def reload_prompts():
 
     从磁盘重新加载所有YAML模板文件。
     """
-    manager = _get_prompt_manager()
+    manager = get_prompt_manager()
     if manager is None:
         return jsonify({"error": "PromptManager not available"}), 503
 
@@ -267,7 +253,7 @@ def reload_prompt(prompt_id: str):
 
     从磁盘重新加载指定YAML模板文件。
     """
-    manager = _get_prompt_manager()
+    manager = get_prompt_manager()
     if manager is None:
         return jsonify({"error": "PromptManager not available"}), 503
 

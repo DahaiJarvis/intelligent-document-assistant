@@ -214,6 +214,11 @@ export const monitoringApi = {
   activeAlerts: () => api.get('/monitoring/alerts/active'),
   alertHistory: (limit = 50) => api.get('/monitoring/alerts/history', { params: { limit } }),
   evaluateAlerts: () => api.post('/monitoring/alerts/evaluate'),
+  accuracySummary: () => api.get('/monitoring/accuracy/summary'),
+  accuracyTrend: (params) => api.get('/monitoring/accuracy/trend', { params }),
+  accuracyClaims: (params) => api.get('/monitoring/accuracy/claims', { params }),
+  hallucinationHotspots: (params) => api.get('/monitoring/accuracy/hallucination-hotspots', { params }),
+  accuracyFeedbackHistory: (params) => api.get('/monitoring/accuracy/feedback-history', { params }),
 }
 
 export const workflowApi = {

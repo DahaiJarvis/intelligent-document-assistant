@@ -381,7 +381,15 @@ class EmbeddingManager(SingletonService):
             )
 
             if response.status_code == 200:
-                return response.output["embeddings"][0]["embedding"]
+                embedding = response.output["embeddings"][0]["embedding"]
+                actual_dim = len(embedding)
+                if actual_dim != self._dimension:
+                    logger.warning(
+                        "Embedding dimension mismatch: configured=%d, actual=%d (model=%s). Auto-updating dimension.",
+                        self._dimension, actual_dim, self._model_name,
+                    )
+                    self._dimension = actual_dim
+                return embedding
             else:
                 logger.error("Embedding API error: %s", response.message)
                 return self._mock_embedding()

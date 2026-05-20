@@ -31,24 +31,7 @@ from typing import Any, Dict, Generator, List, Optional, TypedDict
 from app.core.tool_registry import AgentToolRegistry
 from app.core.llm_client import LLMClient
 from app.utils.logger import logger
-
-
-def _get_prompt_manager():
-    """获取PromptManager单例"""
-    try:
-        from app.core.prompt_manager import PromptManager
-        pm = PromptManager.get_instance()
-        if pm is None:
-            import os
-            prompts_dir = os.path.join(
-                os.path.dirname(os.path.dirname(__file__)), "prompts"
-            )
-            prompts_dir = os.path.normpath(prompts_dir)
-            pm = PromptManager(prompts_dir=prompts_dir)
-        return pm
-    except Exception as e:
-        logger.warning("Failed to get PromptManager: %s", str(e))
-        return None
+from app.utils.helpers import get_prompt_manager
 
 
 class AgentState(TypedDict, total=False):
@@ -159,7 +142,7 @@ class ThoughtNode:
         # prompt: 构建分析提示词
         # 包含：可用工具列表、意图识别提示、用户问题、输出格式要求
         prompt = None
-        pm = _get_prompt_manager()
+        pm = get_prompt_manager()
         if pm:
             try:
                 prompt = pm.render(
@@ -312,7 +295,7 @@ class PlanNode:
         # prompt: 构建规划提示词
         # 包含：当前日期、用户问题、分析结果、意图信息、可用工具、输出格式要求
         prompt = None
-        pm = _get_prompt_manager()
+        pm = get_prompt_manager()
         if pm:
             try:
                 prompt = pm.render(
@@ -709,7 +692,7 @@ class ObserveNode:
         # prompt: 构建评估提示词
         # 包含：用户问题、执行结果摘要、决策选项说明
         prompt = None
-        pm = _get_prompt_manager()
+        pm = get_prompt_manager()
         if pm:
             try:
                 prompt = pm.render(
@@ -806,7 +789,7 @@ class RespondNode:
         # prompt: 构建回答生成提示词
         # 包含：当前日期、用户问题、工具执行结果、回答要求
         prompt = None
-        pm = _get_prompt_manager()
+        pm = get_prompt_manager()
         if pm:
             try:
                 prompt = pm.render(
@@ -865,7 +848,7 @@ class RespondNode:
 
         # prompt: 构建回答生成提示词
         prompt = None
-        pm = _get_prompt_manager()
+        pm = get_prompt_manager()
         if pm:
             try:
                 prompt = pm.render(

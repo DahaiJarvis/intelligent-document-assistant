@@ -28,9 +28,36 @@ class VectorRetrievalStrategy(RetrievalStrategy):
                     knowledge_base_id, query_embedding, top_k,
                     filter_metadata=filter_metadata,
                 )
-                for r in results:
-                    r["source"] = "vector"
-                return results
+                if results:
+                    for r in results:
+                        r["source"] = "vector"
+                    return results
+
+                collection_dim = self._vector_store.get_collection_dimension(knowledge_base_id)
+                if collection_dim is not None and collection_dim != len(query_embedding):
+                    logger.info(
+                        "VectorRetrievalStrategy: dimension mismatch collection=%d vs query=%d, re-embedding for kb_%s",
+                        collection_dim, len(query_embedding), knowledge_base_id,
+                    )
+                    original_dim = self._embedding_manager._dimension
+                    try:
+                        self._embedding_manager._dimension = collection_dim
+                        adapted_embedding = self._embedding_manager.get_embedding(query)
+                        if len(adapted_embedding) == collection_dim:
+                            results = self._vector_store.search(
+                                knowledge_base_id, adapted_embedding, top_k,
+                                filter_metadata=filter_metadata,
+                            )
+                            if results:
+                                for r in results:
+                                    r["source"] = "vector"
+                                return results
+                    except Exception as adapt_err:
+                        logger.warning("VectorRetrievalStrategy dimension adaptation failed: %s", str(adapt_err))
+                    finally:
+                        self._embedding_manager._dimension = original_dim
+
+                return []
         except Exception as e:
             logger.error("Vector retrieval strategy failed: %s", str(e))
             return []

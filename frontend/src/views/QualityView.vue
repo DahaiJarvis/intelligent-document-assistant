@@ -20,12 +20,13 @@
       </div>
     </div>
 
-    <div v-if="loading && !summary" class="loading-state">
-      <el-icon class="loading-icon" :size="32"><Loading /></el-icon>
-      <span>加载中...</span>
-    </div>
-
-    <template v-else>
+    <el-tabs v-model="activeTab" class="quality-tabs">
+      <el-tab-pane label="质量总览" name="overview">
+        <div v-if="loading && !summary.avg_score" class="loading-state">
+          <el-icon class="loading-icon" :size="32"><Loading /></el-icon>
+          <span>加载中...</span>
+        </div>
+        <template v-else>
       <div class="summary-cards">
         <div class="summary-card">
           <div class="card-icon score-icon">
@@ -271,11 +272,166 @@
         </el-card>
       </div>
     </template>
+      </el-tab-pane>
+
+      <el-tab-pane label="准确性追踪" name="accuracy">
+        <div v-if="accuracyLoading" class="loading-state">
+          <el-icon class="loading-icon" :size="32"><Loading /></el-icon>
+          <span>加载中...</span>
+        </div>
+        <template v-else>
+          <div class="accuracy-summary-cards">
+            <div class="summary-card">
+              <div class="card-icon faithfulness-icon">
+                <el-icon :size="24"><TrendCharts /></el-icon>
+              </div>
+              <div class="card-info">
+                <span class="card-value">{{ formatPercent(accuracyData.todayFaithfulness) }}</span>
+                <span class="card-label">今日忠实度</span>
+              </div>
+              <div v-if="accuracyData.faithfulnessChange !== 0" class="card-change" :class="accuracyData.faithfulnessChange > 0 ? 'change-up' : 'change-down'">
+                <el-icon :size="12"><component :is="accuracyData.faithfulnessChange > 0 ? 'ArrowUp' : 'ArrowDown'" /></el-icon>
+                {{ formatPercent(Math.abs(accuracyData.faithfulnessChange)) }}
+              </div>
+            </div>
+            <div class="summary-card">
+              <div class="card-icon hallucination-icon">
+                <el-icon :size="24"><Warning /></el-icon>
+              </div>
+              <div class="card-info">
+                <span class="card-value">{{ formatPercent(accuracyData.todayHallucination) }}</span>
+                <span class="card-label">今日幻觉率</span>
+              </div>
+              <div v-if="accuracyData.todayHallucination > 0.2" class="card-alert">
+                <el-icon :size="14"><WarningFilled /></el-icon>
+                <span>偏高</span>
+              </div>
+            </div>
+            <div class="summary-card">
+              <div class="card-icon total-icon">
+                <el-icon :size="24"><ChatDotRound /></el-icon>
+              </div>
+              <div class="card-info">
+                <span class="card-value">{{ accuracyData.todayVerified }}</span>
+                <span class="card-label">今日验证次数</span>
+              </div>
+            </div>
+            <div class="summary-card">
+              <div class="card-icon regenerate-icon">
+                <el-icon :size="24"><Refresh /></el-icon>
+              </div>
+              <div class="card-info">
+                <span class="card-value">{{ accuracyData.weekRegenerate }}</span>
+                <span class="card-label">本周重生成</span>
+              </div>
+            </div>
+            <div class="summary-card">
+              <div class="card-icon blocked-icon">
+                <el-icon :size="24"><WarningFilled /></el-icon>
+              </div>
+              <div class="card-info">
+                <span class="card-value">{{ accuracyData.weekBlocked }}</span>
+                <span class="card-label">本周阻止输出</span>
+              </div>
+              <div v-if="accuracyData.weekBlocked > 0" class="card-alert">
+                <el-icon :size="14"><WarningFilled /></el-icon>
+                <span>异常</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="charts-row">
+            <el-card class="chart-card full-width" shadow="never">
+              <template #header>
+                <div class="card-header">
+                  <span>忠实度/幻觉率趋势</span>
+                </div>
+              </template>
+              <div ref="accuracyTrendChartRef" class="chart-area trend-chart"></div>
+            </el-card>
+          </div>
+
+          <div class="charts-row">
+            <el-card class="chart-card" shadow="never">
+              <template #header>
+                <div class="card-header">
+                  <span>幻觉热力分布</span>
+                </div>
+              </template>
+              <div ref="hotspotChartRef" class="chart-area"></div>
+            </el-card>
+
+            <el-card class="chart-card" shadow="never">
+              <template #header>
+                <div class="card-header">
+                  <span>验证动作分布</span>
+                </div>
+              </template>
+              <div ref="actionDistChartRef" class="chart-area"></div>
+            </el-card>
+          </div>
+
+          <el-card shadow="never" class="claims-card">
+            <template #header>
+              <div class="card-header">
+                <span>声明级验证详情</span>
+                <div class="claims-filters">
+                  <el-select v-model="claimsActionFilter" placeholder="动作类型" clearable size="small" style="width: 140px" @change="loadClaims">
+                    <el-option label="全部" value="" />
+                    <el-option label="通过" value="pass" />
+                    <el-option label="标记审核" value="flag_for_review" />
+                    <el-option label="重生成" value="regenerate" />
+                    <el-option label="阻止告警" value="block_and_alert" />
+                  </el-select>
+                  <el-tag size="small" type="info">共 {{ claimsTotal }} 条</el-tag>
+                </div>
+              </div>
+            </template>
+            <div v-if="claimsLoading" class="feedback-loading">加载中...</div>
+            <div v-else-if="claimsItems.length === 0" class="feedback-empty">暂无验证记录</div>
+            <div v-else class="feedback-list">
+              <div v-for="item in claimsItems" :key="item.id" class="feedback-item" :class="getClaimRowClass(item.action)">
+                <div class="feedback-item-header">
+                  <el-tag :type="getActionTagType(item.action)" size="small">{{ getActionLabel(item.action) }}</el-tag>
+                  <span class="feedback-score-tag">忠实度: {{ formatPercent(item.faithfulness) }}</span>
+                  <span class="feedback-score-tag" style="color: #f56c6c; background: #fef0f0">幻觉率: {{ formatPercent(item.hallucination_rate) }}</span>
+                  <span class="feedback-route">{{ item.total_claims }}条声明</span>
+                  <span class="feedback-time">{{ formatTime(item.created_at) }}</span>
+                </div>
+                <div class="feedback-item-question">
+                  <span class="question-label">用户问题：</span>{{ item.query }}
+                </div>
+                <div class="feedback-item-answer">
+                  <span class="answer-label">AI回答：</span>{{ item.answer }}
+                </div>
+                <div v-if="item.unsupported_claims && item.unsupported_claims.length > 0" class="unsupported-section">
+                  <span class="detail-label">不支持声明：</span>
+                  <div v-for="(claim, idx) in item.unsupported_claims" :key="idx" class="unsupported-claim">
+                    <el-icon :size="12" style="color: #f56c6c"><WarningFilled /></el-icon>
+                    <span>{{ claim.text }}</span>
+                  </div>
+                </div>
+              </div>
+              <div v-if="claimsTotal > claimsPageSize" class="feedback-pagination">
+                <el-pagination
+                  v-model:current-page="claimsPage"
+                  :page-size="claimsPageSize"
+                  :total="claimsTotal"
+                  layout="prev, pager, next"
+                  small
+                  @current-change="loadClaims"
+                />
+              </div>
+            </div>
+          </el-card>
+        </template>
+      </el-tab-pane>
+    </el-tabs>
   </div>
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onBeforeUnmount, nextTick } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount, nextTick, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { monitoringApi } from '../api'
 import * as echarts from 'echarts'
@@ -287,6 +443,27 @@ import {
 const loading = ref(false)
 const summary = ref({})
 const trend = ref([])
+const activeTab = ref('overview')
+
+const accuracyLoading = ref(false)
+const accuracyData = ref({
+  todayFaithfulness: 0,
+  todayHallucination: 0,
+  todayVerified: 0,
+  faithfulnessChange: 0,
+  weekRegenerate: 0,
+  weekBlocked: 0,
+})
+const accuracyTrendChartRef = ref(null)
+const hotspotChartRef = ref(null)
+const actionDistChartRef = ref(null)
+
+const claimsItems = ref([])
+const claimsTotal = ref(0)
+const claimsPage = ref(1)
+const claimsPageSize = 10
+const claimsActionFilter = ref('')
+const claimsLoading = ref(false)
 const dimensionScores = ref({})
 
 const dateRange = ref([])
@@ -652,10 +829,190 @@ function handleResize() {
   charts.forEach(c => c.resize())
 }
 
+function formatPercent(val) {
+  if (val == null || isNaN(val)) return '0%'
+  return (val * 100).toFixed(1) + '%'
+}
+
+function getActionTagType(action) {
+  const map = { pass: 'success', flag_for_review: 'warning', regenerate: 'danger', block_and_alert: 'danger' }
+  return map[action] || 'info'
+}
+
+function getActionLabel(action) {
+  const map = { pass: '通过', flag_for_review: '标记审核', regenerate: '重生成', block_and_alert: '阻止告警' }
+  return map[action] || action || '未知'
+}
+
+function getClaimRowClass(action) {
+  if (action === 'regenerate' || action === 'block_and_alert') return 'quality-row-warning'
+  return ''
+}
+
+async function loadAccuracyData() {
+  accuracyLoading.value = true
+  try {
+    const [summaryRes, trendRes, hotspotRes] = await Promise.all([
+      monitoringApi.accuracySummary(),
+      monitoringApi.accuracyTrend({ days: 7 }),
+      monitoringApi.hallucinationHotspots({ days: 30 }),
+    ])
+    if (summaryRes.code === 200) {
+      const s = summaryRes.data || {}
+      accuracyData.value = {
+        todayFaithfulness: (s.today || {}).faithfulness || 0,
+        todayHallucination: (s.today || {}).hallucination_rate || 0,
+        todayVerified: (s.today || {}).verified_count || 0,
+        faithfulnessChange: s.faithfulness_change || 0,
+        weekRegenerate: (s.week || {}).regenerate_count || 0,
+        weekBlocked: (s.week || {}).blocked_count || 0,
+      }
+    }
+    await nextTick()
+    renderAccuracyTrendChart(trendRes.code === 200 ? (trendRes.data || {}) : {})
+    renderHotspotChart(hotspotRes.code === 200 ? (hotspotRes.data || {}) : {})
+    renderActionDistChart(trendRes.code === 200 ? (trendRes.data || {}) : {})
+  } catch (e) {
+    console.error('Failed to load accuracy data:', e)
+  } finally {
+    accuracyLoading.value = false
+  }
+}
+
+async function loadClaims() {
+  claimsLoading.value = true
+  try {
+    const params = {
+      page: claimsPage.value,
+      per_page: claimsPageSize,
+    }
+    if (claimsActionFilter.value) {
+      params.action = claimsActionFilter.value
+    }
+    const res = await monitoringApi.accuracyClaims(params)
+    if (res.code === 200) {
+      claimsItems.value = (res.data || {}).items || []
+      claimsTotal.value = (res.data || {}).total || 0
+    }
+  } catch (e) {
+    console.error('Failed to load claims:', e)
+  } finally {
+    claimsLoading.value = false
+  }
+}
+
+function renderAccuracyTrendChart(trendData) {
+  if (!accuracyTrendChartRef.value) return
+  const chart = echarts.init(accuracyTrendChartRef.value)
+  charts.push(chart)
+
+  const trendList = trendData.trend || []
+  const dates = trendList.map(d => d.date)
+  const faithfulness = trendList.map(d => d.avg_faithfulness != null ? (d.avg_faithfulness * 100).toFixed(1) : 0)
+  const hallucination = trendList.map(d => d.avg_hallucination_rate != null ? (d.avg_hallucination_rate * 100).toFixed(1) : 0)
+
+  chart.setOption({
+    tooltip: { trigger: 'axis' },
+    legend: { data: ['忠实度(%)', '幻觉率(%)'], top: 0 },
+    grid: { left: '3%', right: '4%', bottom: '3%', containLabel: true },
+    xAxis: { type: 'category', data: dates, boundaryGap: false },
+    yAxis: { type: 'value', name: '%', min: 0, max: 100 },
+    series: [
+      {
+        name: '忠实度(%)',
+        type: 'line',
+        data: faithfulness,
+        smooth: true,
+        areaStyle: { color: 'rgba(103, 194, 58, 0.15)' },
+        lineStyle: { color: '#67c23a', width: 2 },
+        itemStyle: { color: '#67c23a' },
+      },
+      {
+        name: '幻觉率(%)',
+        type: 'line',
+        data: hallucination,
+        smooth: true,
+        areaStyle: { color: 'rgba(245, 108, 108, 0.15)' },
+        lineStyle: { color: '#f56c6c', width: 2 },
+        itemStyle: { color: '#f56c6c' },
+        markLine: {
+          silent: true,
+          data: [
+            { yAxis: 50, label: { formatter: '重生成阈值' }, lineStyle: { color: '#e6a23c', type: 'dashed' } },
+            { yAxis: 80, label: { formatter: '阻止阈值' }, lineStyle: { color: '#f56c6c', type: 'dashed' } },
+          ],
+        },
+      },
+    ],
+  })
+}
+
+function renderHotspotChart(hotspotData) {
+  if (!hotspotChartRef.value) return
+  const chart = echarts.init(hotspotChartRef.value)
+  charts.push(chart)
+
+  const hotspots = (hotspotData.hotspots || []).slice(0, 10)
+  const texts = hotspots.map(h => h.claim_prefix.length > 15 ? h.claim_prefix.substring(0, 15) + '...' : h.claim_prefix)
+  const freqs = hotspots.map(h => h.frequency)
+
+  chart.setOption({
+    tooltip: { trigger: 'axis' },
+    grid: { left: '3%', right: '4%', bottom: '3%', containLabel: true },
+    xAxis: { type: 'value', name: '频次' },
+    yAxis: { type: 'category', data: texts.reverse(), axisLabel: { fontSize: 11 } },
+    series: [{
+      type: 'bar',
+      data: freqs.reverse(),
+      itemStyle: { color: '#f56c6c' },
+      barWidth: 16,
+    }],
+  })
+}
+
+function renderActionDistChart(trendData) {
+  if (!actionDistChartRef.value) return
+  const chart = echarts.init(actionDistChartRef.value)
+  charts.push(chart)
+
+  const trendList = trendData.trend || []
+  let passCount = 0, flagCount = 0, regenCount = 0, blockCount = 0
+  trendList.forEach(d => {
+    passCount += (d.total_verified || 0) - (d.flagged_count || 0) - (d.regenerate_count || 0) - (d.blocked_count || 0)
+    flagCount += d.flagged_count || 0
+    regenCount += d.regenerate_count || 0
+    blockCount += d.blocked_count || 0
+  })
+
+  const data = [
+    { name: '通过', value: passCount, itemStyle: { color: '#67c23a' } },
+    { name: '标记审核', value: flagCount, itemStyle: { color: '#e6a23c' } },
+    { name: '重生成', value: regenCount, itemStyle: { color: '#f56c6c' } },
+    { name: '阻止告警', value: blockCount, itemStyle: { color: '#c45656' } },
+  ].filter(d => d.value > 0)
+
+  chart.setOption({
+    tooltip: { trigger: 'item', formatter: '{b}: {c} ({d}%)' },
+    series: [{
+      type: 'pie',
+      radius: ['40%', '70%'],
+      data,
+      label: { formatter: '{b}\n{c}', fontSize: 12 },
+    }],
+  })
+}
+
 onMounted(() => {
   initDateRange()
   loadData()
   window.addEventListener('resize', handleResize)
+})
+
+watch(activeTab, (newTab) => {
+  if (newTab === 'accuracy') {
+    loadAccuracyData()
+    loadClaims()
+  }
 })
 
 onBeforeUnmount(() => {
@@ -1109,5 +1466,66 @@ onBeforeUnmount(() => {
 
 .quality-row-warning {
   border-left: 3px solid #f56c6c;
+}
+
+.quality-tabs :deep(.el-tabs__header) {
+  margin-bottom: 20px;
+}
+
+.faithfulness-icon { background: #e8f5e9; color: #4caf50; }
+.hallucination-icon { background: #fce4ec; color: #e91e63; }
+.regenerate-icon { background: #fff3e0; color: #ff9800; }
+.blocked-icon { background: #fce4ec; color: #c45656; }
+
+.card-change {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 4px;
+}
+
+.change-up {
+  background: #f0f9eb;
+  color: #67c23a;
+}
+
+.change-down {
+  background: #fef0f0;
+  color: #f56c6c;
+}
+
+.claims-card {
+  border-radius: 12px;
+  margin-top: 16px;
+}
+
+.claims-filters {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.unsupported-section {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed #fde2e2;
+}
+
+.unsupported-claim {
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+  font-size: 12px;
+  color: #f56c6c;
+  line-height: 1.5;
+  margin-top: 4px;
+  padding: 4px 8px;
+  background: #fef0f0;
+  border-radius: 4px;
 }
 </style>

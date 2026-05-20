@@ -1,11 +1,12 @@
 """
-评估Pipeline - 编排RAGAS评估流程
+评估Pipeline - 编排RAGAS评估流程与检索评估
 
 功能：
 1. 单条评估：对单条QA对执行完整RAGAS评估
 2. 批量评估：对评测数据集执行批量评估
 3. 结果汇总：计算均值、百分位等统计指标
 4. 数据集管理：加载/校验评测数据集
+5. 检索评估：冗余率、Precision@K、Recall@K、MRR、NDCG
 """
 
 import json
@@ -73,11 +74,12 @@ class EvalDataset:
 
 
 class EvaluationPipeline:
-    """评估Pipeline - 编排RAGAS评估流程"""
+    """评估Pipeline - 编排RAGAS评估流程与检索评估"""
 
-    def __init__(self, llm=None, ragas_evaluator=None):
+    def __init__(self, llm=None, ragas_evaluator=None, retrieval_evaluator=None):
         self._llm = llm
         self._ragas_evaluator = ragas_evaluator
+        self._retrieval_evaluator = retrieval_evaluator
         self._results: Dict[str, Dict[str, Any]] = {}
 
     def run(self, dataset: Optional[EvalDataset] = None, dataset_id: str = "", qa_pairs: Optional[List[QAPair]] = None) -> Dict[str, Any]:
@@ -156,7 +158,7 @@ class EvaluationPipeline:
 
         self._results[eval_id] = result
         logger.info("Evaluation completed: %s, %d/%d pairs, quality=%.4f, duration=%.2fs",
-                     eval_id, len(single_results), len(pairs), overall_quality, duration)
+                    eval_id, len(single_results), len(pairs), overall_quality, duration)
 
         return result
 
@@ -177,7 +179,7 @@ class EvaluationPipeline:
 
         overall_quality = sum(metrics.values()) / len(metrics) if metrics else 0
 
-        return {
+        result = {
             "qa_id": qa.id,
             "query": qa.query,
             "generated_answer": answer[:500],
@@ -185,6 +187,12 @@ class EvaluationPipeline:
             "metrics": metrics,
             "context_count": len(contexts),
         }
+
+        retrieval_metrics = self._evaluate_retrieval(qa.query, contexts)
+        if retrieval_metrics:
+            result["retrieval_metrics"] = retrieval_metrics
+
+        return result
 
     def _retrieve_contexts(self, qa: QAPair) -> List[Dict[str, Any]]:
         """检索QA对相关的上下文"""
@@ -267,6 +275,52 @@ class EvaluationPipeline:
 
         return metrics
 
+    def _evaluate_retrieval(
+        self,
+        query: str,
+        contexts: List[Dict[str, Any]],
+        top_k: int = 5,
+        evaluation_mode: str = "embedding",
+    ) -> Optional[Dict[str, Any]]:
+        """
+        执行检索评估
+
+        优先使用注入的retrieval_evaluator，否则自动创建
+
+        Args:
+            query: 用户查询
+            contexts: 检索结果列表
+            top_k: 评估前K个结果
+            evaluation_mode: 评估模式，"embedding"（默认，零LLM调用）或"llm"（2次LLM调用）
+
+        Returns:
+            检索评估指标字典，评估失败返回None
+        """
+        if not contexts:
+            return None
+
+        evaluator = self._retrieval_evaluator
+        if evaluator is None:
+            try:
+                from app.core.retrieval_evaluator import RetrievalEvaluator
+                llm = self._llm
+                if evaluation_mode == "llm" and llm is None:
+                    from app.core.llm_client import LLMClient
+                    llm = LLMClient.get_instance()
+                evaluator = RetrievalEvaluator(llm=llm)
+            except Exception as e:
+                logger.warning("创建RetrievalEvaluator失败: %s", str(e))
+                return None
+
+        try:
+            return evaluator.evaluate(
+                query=query, results=contexts, top_k=top_k,
+                evaluation_mode=evaluation_mode,
+            )
+        except Exception as e:
+            logger.warning("检索评估失败: %s", str(e))
+            return None
+
     def get_result(self, evaluation_id: str) -> Optional[Dict[str, Any]]:
         """获取评估结果"""
         return self._results.get(evaluation_id)
@@ -292,10 +346,16 @@ class EvaluationPipeline:
 
         overall_quality = sum(metrics.values()) / len(metrics) if metrics else 0
 
-        return {
+        result = {
             "overall_quality": round(overall_quality, 4),
             "metrics": metrics,
         }
+
+        retrieval_metrics = self._evaluate_retrieval(query, contexts)
+        if retrieval_metrics:
+            result["retrieval_metrics"] = retrieval_metrics
+
+        return result
 
     def aggregate(self, results: List[Dict[str, Any]]) -> Dict[str, Any]:
         """汇总多条评估结果"""

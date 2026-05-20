@@ -12,24 +12,7 @@ import json
 from typing import Any, Dict, List, Optional
 
 from app.utils.logger import logger
-
-
-def _get_prompt_manager():
-    """获取PromptManager单例"""
-    try:
-        from app.core.prompt_manager import PromptManager
-        pm = PromptManager.get_instance()
-        if pm is None:
-            import os
-            prompts_dir = os.path.join(
-                os.path.dirname(os.path.dirname(__file__)), "prompts"
-            )
-            prompts_dir = os.path.normpath(prompts_dir)
-            pm = PromptManager(prompts_dir=prompts_dir)
-        return pm
-    except Exception as e:
-        logger.warning("Failed to get PromptManager: %s", str(e))
-        return None
+from app.utils.helpers import get_prompt_manager
 
 
 class RAGASEvaluator:
@@ -64,7 +47,7 @@ class RAGASEvaluator:
         评估检索到的上下文中与问题相关的比例
         """
         prompt = None
-        pm = _get_prompt_manager()
+        pm = get_prompt_manager()
         if pm:
             try:
                 context_list = "\n".join(f"- {ctx.get('content', '')}" for ctx in contexts)
@@ -105,7 +88,7 @@ class RAGASEvaluator:
         """
         context_text = "\n".join(ctx.get("content", "") for ctx in contexts)
         prompt = None
-        pm = _get_prompt_manager()
+        pm = get_prompt_manager()
         if pm:
             try:
                 prompt = pm.render(
@@ -137,7 +120,7 @@ class RAGASEvaluator:
         计算Answer Relevancy - 回答与问题的相关性
         """
         prompt = None
-        pm = _get_prompt_manager()
+        pm = get_prompt_manager()
         if pm:
             try:
                 prompt = pm.render(
@@ -168,33 +151,57 @@ class RAGASEvaluator:
         """
         计算Faithfulness - 回答对上下文的忠实度
 
-        检测回答是否基于上下文，而非幻觉
+        委托给AnswerVerifier执行声明级验证，复用其三层验证架构：
+        - Tier0: 关键词幻觉嫌疑检测（零成本）
+        - Tier1: Embedding声明-上下文匹配（零LLM）
+        - Tier2: LLM精准验证（仅可疑声明）
+
+        相比直接LLM评估，AnswerVerifier的优势：
+        1. 默认零LLM调用（tier1），性能更优
+        2. 声明级粒度，可定位具体幻觉声明
+        3. 三层渐进验证，兼顾精度和成本
         """
-        context_text = "\n".join(ctx.get("content", "") for ctx in contexts)
-        prompt = None
-        pm = _get_prompt_manager()
-        if pm:
-            try:
-                prompt = pm.render(
-                    "evaluation.ragas_metrics",
-                    {"context_text": context_text, "answer": answer},
-                    variant="faithfulness",
-                )
-            except Exception as e:
-                logger.warning("PromptManager render failed for faithfulness: %s", str(e))
-        if not prompt:
-            prompt = (
-                f"评估回答是否忠实于给定的上下文（即不包含幻觉）。\n\n"
-                f"上下文: {context_text}\n"
-                f"回答: {answer}\n\n"
-                f"请提取回答中的每个声明，并判断是否被上下文支持。用JSON格式回复：\n"
-                '{"claims": [{"claim": "声明内容", "supported": true/false}], "score": 0.0-1.0}'
+        try:
+            from app.core.answer_verifier import AnswerVerifier
+
+            context_text = "\n".join(ctx.get("content", "") for ctx in contexts)
+
+            verifier = AnswerVerifier()
+            result = verifier.verify(
+                query=query,
+                answer=answer,
+                context=context_text,
+                max_tier="tier2",
             )
 
-        result = self._llm.chat([{"role": "user", "content": prompt}], temperature=0.1)
-        content = result.get("content", "")
+            return result.get("faithfulness", 0.0)
+        except Exception as e:
+            logger.warning("AnswerVerifier执行失败，降级为LLM评估: %s", str(e))
+            return self._llm_faithfulness_fallback(query, answer, contexts)
+
+    def _llm_faithfulness_fallback(
+        self,
+        query: str,
+        answer: str,
+        contexts: List[Dict[str, Any]],
+    ) -> float:
+        """AnswerVerifier不可用时的LLM降级评估"""
+        if self._llm is None:
+            return 0.5
+
+        context_text = "\n".join(ctx.get("content", "") for ctx in contexts)
+        prompt = (
+            f"评估回答是否忠实于给定的上下文（即不包含幻觉）。\n\n"
+            f"上下文: {context_text}\n"
+            f"回答: {answer}\n\n"
+            f"请提取回答中的每个声明，并判断是否被上下文支持。用JSON格式回复：\n"
+            '{"claims": [{"claim": "声明内容", "supported": true/false}], "score": 0.0-1.0}'
+        )
 
         try:
+            result = self._llm.chat([{"role": "user", "content": prompt}], temperature=0.1)
+            content = result.get("content", "")
+
             if "{" in content and "}" in content:
                 json_str = content[content.index("{"):content.rindex("}") + 1]
                 parsed = json.loads(json_str)
@@ -207,7 +214,7 @@ class RAGASEvaluator:
         except (json.JSONDecodeError, ValueError):
             pass
 
-        return self._parse_score(content, default=0.5)
+        return 0.5
 
     def evaluate(
         self,

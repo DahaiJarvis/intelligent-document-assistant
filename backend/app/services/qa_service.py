@@ -212,12 +212,20 @@ class QAService:
 
         return registry
 
-    def _async_evaluate_quality(self, app, message_id: str, query: str, context: str, answer: str):
+    def _async_evaluate_quality(self, app, message_id: str, query: str, context: str, answer: str, sources: Optional[List[Dict]] = None):
         """
         异步执行质量评估，更新消息的quality_score和quality_level
 
         在后台线程中执行，不阻塞主请求响应
         需要手动推送Flask应用上下文
+
+        评估流程：
+        1. 声明级验证（AnswerVerifier）- 核心准确性评估
+        2. 关键词检测 + 安全检测 - 快速拦截
+        3. 语义相似度分析 - 补充评估
+        4. LLM-as-a-Judge - 精准评估（条件触发）
+        5. 质量反馈闭环 - 触发纠正动作
+        6. 准确性追踪 - 持久化验证结果
         """
         with app.app_context():
             try:
@@ -225,12 +233,18 @@ class QAService:
                     QualityScorer, KeywordDetector, ContentSafetyChecker,
                     SemanticSimilarityAnalyzer, LLMJudgeEvaluator,
                 )
+                from app.core.answer_verifier import AnswerVerifier
+                from app.core.quality_feedback_loop import QualityFeedbackLoop
+                from app.core.accuracy_tracker import AccuracyTracker
 
                 scorer = QualityScorer()
                 keyword_detector = KeywordDetector()
                 safety_checker = ContentSafetyChecker()
                 similarity_analyzer = SemanticSimilarityAnalyzer()
                 llm_judge = LLMJudgeEvaluator()
+                answer_verifier = AnswerVerifier()
+                feedback_loop = QualityFeedbackLoop()
+                accuracy_tracker = AccuracyTracker()
 
                 step1 = keyword_detector.detect(answer)
                 step2 = safety_checker.check(answer)
@@ -243,24 +257,35 @@ class QAService:
                 if not step2["passed"] and safety_score < 60:
                     overall_score = 0.0
                     quality_level = "E"
+                    verification_result = {"faithfulness": 0.0, "hallucination_rate": 0.0, "action": "block_and_alert", "unsupported_claims": []}
                     quality_details = {
                         "safety_score": safety_score,
                         "sensitive_flags": step2.get("flags", []),
                         "reason": "内容安全检测未通过",
                     }
                 else:
+                    verification_result = answer_verifier.verify(
+                        query=query,
+                        answer=answer,
+                        context=context,
+                        max_tier="tier1",
+                    )
+
+                    effective_context = context if context and context.strip() else ""
                     sim_aq = similarity_analyzer.calculate_answer_question_similarity(answer, query)
-                    sim_ac = similarity_analyzer.calculate_answer_context_similarity(answer, context or answer)
-                    min_sim = min(sim_aq, sim_ac)
+                    sim_ac = similarity_analyzer.calculate_answer_context_similarity(answer, effective_context) if effective_context else 0.0
+                    min_sim = min(sim_aq, sim_ac) if effective_context else sim_aq
 
                     llm_result = None
                     if llm_judge.should_trigger(similarity=min_sim):
-                        llm_result = llm_judge.evaluate(query, context or answer, answer)
+                        llm_result = llm_judge.evaluate(query, effective_context, answer)
 
-                    accuracy = self._compute_accuracy(scorer, step1, sim_ac, llm_result)
+                    accuracy = self._compute_accuracy(
+                        scorer, step1, sim_ac, llm_result, verification_result
+                    )
                     relevance = self._compute_relevance(scorer, sim_aq, llm_result)
-                    completeness = self._compute_completeness(scorer, answer, step1)
-                    clarity = self._compute_clarity(scorer, answer, step1)
+                    completeness = self._compute_completeness(scorer, answer, step1, verification_result, sim_aq)
+                    clarity = self._compute_clarity(scorer, answer, step1, llm_result)
 
                     overall_score = scorer.calculate_overall_score(
                         accuracy=accuracy,
@@ -283,6 +308,14 @@ class QAService:
                             "answer_question": round(sim_aq, 3),
                             "answer_context": round(sim_ac, 3),
                         },
+                        "verification": {
+                            "faithfulness": verification_result.get("faithfulness", 0.0),
+                            "hallucination_rate": verification_result.get("hallucination_rate", 0.0),
+                            "total_claims": verification_result.get("total_claims", 0),
+                            "supported_count": verification_result.get("supported_count", 0),
+                            "unsupported_count": verification_result.get("unsupported_count", 0),
+                            "action": verification_result.get("action", ""),
+                        },
                     }
                     if llm_result and "error" not in llm_result:
                         quality_details["llm_scores"] = {
@@ -291,6 +324,56 @@ class QAService:
                         if "reason" in llm_result:
                             quality_details["llm_reason"] = llm_result["reason"]
 
+                    feedback_result = feedback_loop.process_verification_result(
+                        verification_result=verification_result,
+                        query=query,
+                        answer=answer,
+                        context=context or "",
+                        message_id=message_id,
+                    )
+                    quality_details["feedback"] = {
+                        "diagnosis": feedback_result.get("diagnosis", {}),
+                        "action_codes": feedback_result.get("action_codes", []),
+                        "needs_regeneration": feedback_result.get("needs_regeneration", False),
+                        "needs_human_review": feedback_result.get("needs_human_review", False),
+                    }
+
+                    if feedback_result.get("needs_regeneration") and effective_context:
+                        regenerated = self._attempt_regenerate(
+                            query, effective_context, answer, feedback_result
+                        )
+                        if regenerated:
+                            quality_details["regenerated_answer"] = regenerated[:500]
+                            quality_details["regeneration_applied"] = True
+
+                    try:
+                        session = db.session.get(ChatMessage, message_id)
+                        session_id = session.session_id if session else ""
+                        kb_id = ""
+                        if session_id:
+                            chat_session = db.session.get(ChatSession, session_id)
+                            if chat_session:
+                                kb_id = chat_session.knowledge_base_id or ""
+                        accuracy_tracker.record_verification(
+                            message_id=message_id,
+                            session_id=session_id,
+                            query=query,
+                            answer=answer,
+                            verification_result=verification_result,
+                            kb_id=kb_id,
+                        )
+                    except Exception as track_err:
+                        logger.warning("记录准确性追踪失败: %s", str(track_err))
+
+                    try:
+                        retrieval_feedback = self._evaluate_and_feedback_retrieval(
+                            query, sources, kb_id,
+                        )
+                        if retrieval_feedback:
+                            quality_details["retrieval_feedback"] = retrieval_feedback
+                    except Exception as rf_err:
+                        logger.warning("检索质量反馈失败: %s", str(rf_err))
+
                 msg = db.session.get(ChatMessage, message_id)
                 if msg:
                     msg.quality_score = round(overall_score, 1)
@@ -298,20 +381,36 @@ class QAService:
                     msg.quality_details = json.dumps(quality_details, ensure_ascii=False)
                     db.session.commit()
                     logger.info(
-                        "Quality evaluation done: message_id=%s, score=%.1f, level=%s",
+                        "Quality evaluation done: message_id=%s, score=%.1f, level=%s, faithfulness=%.3f, hallucination=%.3f",
                         message_id, overall_score, quality_level,
+                        verification_result.get("faithfulness", 0.0),
+                        verification_result.get("hallucination_rate", 0.0),
                     )
             except Exception as e:
                 logger.warning("Async quality evaluation failed for message_id=%s: %s", message_id, str(e), exc_info=True)
 
     @staticmethod
-    def _compute_accuracy(scorer, step1, sim_ac, llm_result):
-        """计算准确性维度得分"""
-        hallucination_rate = 0.0
-        if step1.get("hallucination_suspect"):
-            hallucination_rate = 0.3
+    def _compute_accuracy(scorer, step1, sim_ac, llm_result, verification_result=None):
+        """
+        计算准确性维度得分
 
-        faithfulness = sim_ac * 100
+        基于声明级验证结果计算忠实度和幻觉率，替代纯语义相似度代理指标：
+        - 忠实度：声明级验证的faithfulness（被上下文支持的声明占比）
+        - 事实正确率：语义相似度（无参考答案时的代理指标）
+        - 幻觉率：声明级验证的hallucination_rate
+        """
+        if verification_result and verification_result.get("total_claims", 0) > 0:
+            faithfulness = verification_result.get("faithfulness", 0.0) * 100
+            hallucination_rate = verification_result.get("hallucination_rate", 0.0)
+        elif verification_result and verification_result.get("action") == "no_context":
+            faithfulness = 0.0
+            hallucination_rate = 0.5
+        else:
+            hallucination_rate = 0.0
+            if step1.get("hallucination_suspect"):
+                hallucination_rate = 0.3
+            faithfulness = sim_ac * 100
+
         factual_correctness = sim_ac * 100
 
         if llm_result and "accuracy" in llm_result:
@@ -332,21 +431,30 @@ class QAService:
         return scorer.calculate_relevance_score(answer_relevance, intent_match_rate)
 
     @staticmethod
-    def _compute_completeness(scorer, answer, step1):
-        """计算完整性维度得分"""
+    def _compute_completeness(scorer, answer, step1, verification_result=None, sim_aq=0.0):
+        """
+        计算完整性维度得分
+
+        综合多维度信号评估完整性：
+        - 信息覆盖率：基于声明级验证中supported比例和答案-问题语义相似度
+        - 答案完整度：基于文本长度和拒绝回答检测
+        """
         text_len = len(answer) if answer else 0
+
+        if verification_result and verification_result.get("total_claims", 0) > 0:
+            supported_ratio = verification_result.get("supported_count", 0) / verification_result["total_claims"]
+            info_coverage = supported_ratio * 60 + sim_aq * 40
+        else:
+            info_coverage = sim_aq * 50 + min(text_len / 200, 1.0) * 50
+
         if text_len < 20:
-            info_coverage = 20.0
             answer_completeness = 20.0
         elif text_len < 50:
-            info_coverage = 50.0
             answer_completeness = 50.0
         elif text_len < 100:
-            info_coverage = 70.0
-            answer_completeness = 65.0
+            answer_completeness = 70.0
         else:
-            info_coverage = 85.0
-            answer_completeness = 80.0
+            answer_completeness = 85.0
 
         if step1.get("refusal_detected"):
             info_coverage *= 0.3
@@ -355,31 +463,217 @@ class QAService:
         return scorer.calculate_completeness_score(info_coverage, answer_completeness)
 
     @staticmethod
-    def _compute_clarity(scorer, answer, step1):
-        """计算清晰度维度得分"""
-        text_len = len(answer) if answer else 0
-        logic_coherence = 75.0
-        readability = 75.0
+    def _compute_clarity(scorer, answer, step1, llm_result=None):
+        """
+        计算清晰度维度得分
 
+        综合多维度信号评估清晰度：
+        - 逻辑连贯性：优先使用LLM评估结果，其次基于重复率和文本结构
+        - 表达可读性：基于文本长度和重复率
+        """
+        text_len = len(answer) if answer else 0
+        repetition_ratio = step1.get("details", {}).get("repetition_ratio", 0) if step1 else 0
+
+        if llm_result and "clarity" in llm_result:
+            logic_coherence = llm_result["clarity"] / 5 * 100
+        else:
+            logic_coherence = 75.0
+            if text_len > 50:
+                logic_coherence = 80.0
+            if text_len > 200:
+                logic_coherence = 85.0
+            if repetition_ratio > 0.2:
+                logic_coherence *= 0.8
+
+        readability = 75.0
         if text_len > 50:
-            logic_coherence = 80.0
             readability = 80.0
         if text_len > 200:
-            logic_coherence = 85.0
             readability = 82.0
-
-        if step1.get("details", {}).get("repetition_ratio", 0) > 0.2:
-            logic_coherence *= 0.8
+        if repetition_ratio > 0.2:
             readability *= 0.7
 
         return scorer.calculate_clarity_score(logic_coherence, readability)
 
-    def _trigger_quality_evaluation(self, message_id: str, query: str, context: str, answer: str):
+    @staticmethod
+    def _quick_verify(
+        query: str,
+        answer: str,
+        context: str,
+    ) -> Dict[str, Any]:
+        """
+        同步快速验证 - 在返回答案前执行Tier0+Tier1验证（零LLM调用，约50-100ms）
+
+        仅使用关键词检测和Embedding匹配，不调用LLM。
+        用于在答案返回给用户之前拦截高幻觉率回答。
+
+        Returns:
+            {
+                "passed": bool,
+                "faithfulness": float,
+                "hallucination_rate": float,
+                "action": str,
+                "unsupported_claims": list,
+            }
+        """
+        if not answer or not context or not context.strip():
+            return {"passed": True, "faithfulness": 0.0, "hallucination_rate": 0.0, "action": "pass", "unsupported_claims": []}
+
+        try:
+            from app.core.answer_verifier import AnswerVerifier
+
+            verifier = AnswerVerifier()
+            result = verifier.verify(
+                query=query,
+                answer=answer,
+                context=context,
+                max_tier="tier1",
+            )
+
+            hallucination_rate = result.get("hallucination_rate", 0.0)
+            faithfulness = result.get("faithfulness", 0.0)
+            action = result.get("action", "pass")
+
+            passed = action not in ("regenerate", "block_and_alert")
+
+            return {
+                "passed": passed,
+                "faithfulness": faithfulness,
+                "hallucination_rate": hallucination_rate,
+                "action": action,
+                "unsupported_claims": result.get("unsupported_claims", []),
+            }
+        except Exception as e:
+            logger.warning("同步快速验证失败，放行: %s", str(e))
+            return {"passed": True, "faithfulness": 0.0, "hallucination_rate": 0.0, "action": "pass", "unsupported_claims": []}
+
+    @staticmethod
+    def _attempt_regenerate(
+        query: str,
+        context: str,
+        original_answer: str,
+        feedback_result: Dict[str, Any],
+    ) -> Optional[str]:
+        """
+        尝试重生成答案 - 当幻觉率过高时使用更严格的Prompt重新生成
+
+        仅在异步评估中执行，重生成结果记录到quality_details中，
+        不直接替换用户已看到的原始答案（避免前端已展示的内容突变）。
+
+        Returns:
+            重生成后的答案，失败返回None
+        """
+        try:
+            from app.core.llm_client import LLMClient
+
+            llm = LLMClient.get_instance()
+            if llm is None:
+                return None
+
+            actions = feedback_result.get("actions", [])
+            regenerate_hint = ""
+            for action in actions:
+                if action.get("action_type") == "regenerate":
+                    regenerate_hint = action.get("detail", {}).get("regenerate_prompt_hint", "")
+                    break
+
+            strict_prompt = (
+                f"请严格基于以下参考资料回答问题。如果参考资料中没有相关信息，请明确说明，不要编造。\n\n"
+                f"参考资料：\n{context[:2000]}\n\n"
+                f"用户问题：{query}\n\n"
+            )
+            if regenerate_hint:
+                strict_prompt += f"特别要求：{regenerate_hint}\n\n"
+            strict_prompt += "请给出准确、完整的回答，确保每一条信息都能在参考资料中找到依据。"
+
+            result = llm.chat(
+                [{"role": "user", "content": strict_prompt}], temperature=0.3
+            )
+            regenerated = result.get("content", "").strip()
+
+            if regenerated and len(regenerated) > 20:
+                logger.info(
+                    "答案重生成成功: query=%s, original_len=%d, regenerated_len=%d",
+                    query[:50], len(original_answer), len(regenerated),
+                )
+                return regenerated
+
+            return None
+        except Exception as e:
+            logger.warning("答案重生成失败: %s", str(e))
+            return None
+
+    @staticmethod
+    def _evaluate_and_feedback_retrieval(
+        query: str,
+        sources: Optional[List[Dict]],
+        kb_id: str,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        评估检索质量并反馈到检索策略
+
+        流程：
+        1. 使用RetrievalEvaluator评估检索指标（embedding模式，零LLM调用）
+        2. 使用RetrievalQualityFeedback分析指标，生成调整建议
+        3. 将反馈应用到自适应权重学习器，影响后续检索
+
+        Args:
+            query: 用户查询
+            sources: 检索结果来源列表
+            kb_id: 知识库ID
+
+        Returns:
+            检索质量反馈结果，包含诊断、建议、权重调整等
+        """
+        if not sources or not query:
+            return None
+
+        try:
+            from app.core.retrieval_evaluator import RetrievalEvaluator
+            from app.core.retrieval_quality_feedback import RetrievalQualityFeedback
+
+            evaluator = RetrievalEvaluator()
+            metrics = evaluator.evaluate(
+                query=query,
+                results=sources,
+                top_k=min(len(sources), 5),
+                evaluation_mode="embedding",
+            )
+
+            feedback = RetrievalQualityFeedback()
+            feedback_result = feedback.analyze(
+                query=query,
+                retrieval_metrics=metrics,
+                sources=sources,
+            )
+
+            has_issue = any(feedback_result.get("diagnosis", {}).values())
+            if has_issue:
+                feedback.apply_to_adaptive_learner(feedback_result, kb_id)
+
+            return {
+                "metrics": {
+                    "redundancy_rate": metrics.get("redundancy_rate", 0.0),
+                    "precision": metrics.get("precision@5", metrics.get("precision@3", 0.0)),
+                    "recall": metrics.get("recall@5", metrics.get("recall@3", 0.0)),
+                    "mrr": metrics.get("mrr", 0.0),
+                    "ndcg": metrics.get("ndcg", 0.0),
+                },
+                "diagnosis": feedback_result.get("diagnosis", {}),
+                "suggestions": feedback_result.get("suggestions", []),
+                "weight_adjustments": feedback_result.get("weight_adjustments", {}),
+                "parameter_adjustments": feedback_result.get("parameter_adjustments", {}),
+            }
+        except Exception as e:
+            logger.warning("检索质量评估与反馈失败: %s", str(e))
+            return None
+
+    def _trigger_quality_evaluation(self, message_id: str, query: str, context: str, answer: str, sources: Optional[List[Dict]] = None):
         """触发异步质量评估"""
         app = current_app._get_current_object()
         thread = threading.Thread(
             target=self._async_evaluate_quality,
-            args=(app, message_id, query, context, answer),
+            args=(app, message_id, query, context, answer, sources),
             daemon=True,
         )
         thread.start()
@@ -482,6 +776,32 @@ class QAService:
             file_contexts=file_contexts,
         )
 
+        response_text = result.get("response", "")
+        context_text = result.get("context", "")
+
+        verify_result = self._quick_verify(
+            query=sanitized_query,
+            answer=response_text,
+            context=context_text,
+        )
+
+        if not verify_result["passed"]:
+            logger.warning(
+                "同步快速验证未通过: hallucination_rate=%.2f, action=%s, 尝试重生成",
+                verify_result["hallucination_rate"],
+                verify_result["action"],
+            )
+            regenerated = self._attempt_regenerate(
+                query=sanitized_query,
+                context=context_text,
+                original_answer=response_text,
+                feedback_result={"actions": [{"action_type": "regenerate", "detail": {"regenerate_prompt_hint": "请严格基于参考资料回答，不要编造信息"}}]},
+            )
+            if regenerated and len(regenerated) > 20:
+                result["response"] = regenerated
+                response_text = regenerated
+                logger.info("同步验证触发重生成成功，使用重生成答案")
+
         sources_json = json.dumps(result.get("sources", []), ensure_ascii=False)
         retrieval_source_types = list(set(
             s.get("source", "unknown") for s in result.get("sources", []) if isinstance(s, dict)
@@ -515,11 +835,11 @@ class QAService:
         self._trigger_quality_evaluation(
             message_id=assistant_message.id,
             query=sanitized_query,
-            context=result.get("response", ""),
-            answer=result.get("response", ""),
+            context=context_text,
+            answer=response_text,
+            sources=result.get("sources", []),
         )
 
-        response_text = result.get("response", "")
         filtered_response, filter_stats = self._defense_pipeline.filter_output(response_text)
         if any(filter_stats.values()):
             logger.info("Output filtered: %s", filter_stats)
@@ -587,7 +907,10 @@ class QAService:
         full_response = ""
         route_type = "rag"
         sources = []
+        stream_context = ""
         stream_error = False
+
+        yield {"type": "thinking", "data": {"step": "retrieval", "text": "正在检索相关文档..."}}
 
         try:
             for event in self._smart_router.route_stream(
@@ -605,35 +928,83 @@ class QAService:
                 if event_type == "route":
                     yield event
                 elif event_type == "sources":
-                    sources = event_data
+                    sources = event_data if isinstance(event_data, list) else []
+                    source_count = len(sources)
+                    logger.info("Stream sources event: type=%s, count=%d", type(event_data).__name__, source_count)
+                    if source_count > 0:
+                        yield {"type": "thinking", "data": {"step": "retrieval_done", "text": f"检索到{source_count}个相关片段，正在生成答案..."}}
+                    else:
+                        yield {"type": "thinking", "data": {"step": "retrieval_done", "text": "正在基于已有知识生成答案..."}}
                     yield event
                 elif event_type == "content":
                     text = event_data.get("text", "")
                     full_response += text
-                    yield event
                 elif event_type == "done":
                     route_type = event_data.get("route_type", route_type)
-                    if event_data.get("sources"):
-                        sources = event_data["sources"]
-                    yield event
+                    done_sources = event_data.get("sources")
+                    if done_sources and isinstance(done_sources, list):
+                        if not sources:
+                            sources = done_sources
+                            source_count = len(sources)
+                            yield {"type": "thinking", "data": {"step": "retrieval_done", "text": f"检索到{source_count}个相关片段，正在生成答案..."}}
+                    if event_data.get("context"):
+                        stream_context = event_data["context"]
                 elif event_type == "error":
                     stream_error = True
                     yield event
-                else:
+                elif event_type in ("thought", "plan", "act", "observe", "tool_result", "respond"):
                     yield event
         except Exception as e:
             logger.error("Stream generation failed: %s", str(e), exc_info=True)
             if not full_response:
                 full_response = "抱歉，生成回答时出现错误，请稍后重试。"
-                yield {"type": "content", "data": {"text": full_response}}
-            yield {"type": "done", "data": {"route_type": route_type}}
             stream_error = True
 
-        try:
-            filtered_full_response, filter_stats = self._defense_pipeline.filter_output(full_response)
-            if any(filter_stats.values()):
-                logger.info("Stream output filtered: %s", filter_stats)
+        if not full_response and not stream_error:
+            full_response = "抱歉，未能生成有效回答，请重新提问。"
 
+        filtered_full_response, filter_stats = self._defense_pipeline.filter_output(full_response)
+        if any(filter_stats.values()):
+            logger.info("Stream output filtered: %s", filter_stats)
+
+        final_answer = filtered_full_response
+
+        if route_type == "rag" and stream_context and filtered_full_response:
+            yield {"type": "thinking", "data": {"step": "verification", "text": "正在验证答案准确性..."}}
+
+            verify_result = self._quick_verify(
+                query=sanitized_query,
+                answer=filtered_full_response,
+                context=stream_context,
+            )
+
+            if not verify_result["passed"]:
+                logger.warning(
+                    "流式快速验证未通过: hallucination_rate=%.2f, action=%s, 尝试重生成",
+                    verify_result["hallucination_rate"],
+                    verify_result["action"],
+                )
+                yield {"type": "thinking", "data": {"step": "regenerating", "text": "答案准确性不足，正在重新生成..."}}
+
+                regenerated = self._attempt_regenerate(
+                    query=sanitized_query,
+                    context=stream_context,
+                    original_answer=filtered_full_response,
+                    feedback_result={"actions": [{"action_type": "regenerate", "detail": {"regenerate_prompt_hint": "请严格基于参考资料回答，不要编造信息"}}]},
+                )
+                if regenerated and len(regenerated) > 20:
+                    final_answer = regenerated
+                    logger.info("流式验证触发重生成成功，使用重生成答案")
+            else:
+                yield {"type": "thinking", "data": {"step": "verified", "text": "答案验证通过，正在输出..."}}
+
+        chunk_size = 4
+        for i in range(0, len(final_answer), chunk_size):
+            yield {"type": "content", "data": {"text": final_answer[i:i + chunk_size]}}
+
+        yield {"type": "done", "data": {"route_type": route_type, "sources": sources}}
+
+        try:
             sources_json = json.dumps(sources, ensure_ascii=False)
             retrieval_source_types = list(set(
                 s.get("source", "unknown") for s in sources if isinstance(s, dict)
@@ -642,7 +1013,7 @@ class QAService:
             assistant_message = ChatMessage(
                 session_id=session_id,
                 role="assistant",
-                content=filtered_full_response,
+                content=final_answer,
                 sources=sources_json,
                 route_type=route_type,
                 retrieval_sources=retrieval_sources_json,
@@ -650,7 +1021,7 @@ class QAService:
             db.session.add(assistant_message)
 
             llm_stats = self._llm.get_stats()
-            estimated_tokens = len(full_response) // 2
+            estimated_tokens = len(final_answer) // 2
             token_usage = TokenUsage(
                 user_id=user_id,
                 session_id=session_id,
@@ -667,8 +1038,9 @@ class QAService:
             self._trigger_quality_evaluation(
                 message_id=assistant_message.id,
                 query=sanitized_query,
-                context=filtered_full_response,
-                answer=filtered_full_response,
+                context=stream_context,
+                answer=final_answer,
+                sources=sources,
             )
 
             yield {

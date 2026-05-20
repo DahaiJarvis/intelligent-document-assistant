@@ -19,24 +19,7 @@ from typing import Dict, List, Optional, Any
 from app.utils.logger import logger
 from app.core.embedding_manager import EmbeddingManager
 from app.core.llm_client import LLMClient
-
-
-def _get_prompt_manager():
-    """获取PromptManager单例"""
-    try:
-        from app.core.prompt_manager import PromptManager
-        pm = PromptManager.get_instance()
-        if pm is None:
-            import os
-            prompts_dir = os.path.join(
-                os.path.dirname(os.path.dirname(__file__)), "prompts"
-            )
-            prompts_dir = os.path.normpath(prompts_dir)
-            pm = PromptManager(prompts_dir=prompts_dir)
-        return pm
-    except Exception as e:
-        logger.warning("Failed to get PromptManager: %s", str(e))
-        return None
+from app.utils.helpers import get_prompt_manager
 
 
 class QualityScorer:
@@ -301,13 +284,7 @@ class KeywordDetector:
         "无法检索",
     ]
 
-    HALLUCINATION_SUSPECT_PATTERNS = [
-        "根据我的知识",
-        "一般来说",
-        "通常情况下",
-        "据我所知",
-        "众所周知",
-    ]
+    HALLUCINATION_SUSPECT_PATTERNS = None
 
     MIN_LENGTH = 50
     MAX_LENGTH = 5000
@@ -349,7 +326,7 @@ class KeywordDetector:
                     flags.append("refusal")
                 break
 
-        for pattern in self.HALLUCINATION_SUSPECT_PATTERNS:
+        for pattern in self._get_hallucination_patterns():
             if pattern in answer:
                 details["hallucination_suspect"] = True
                 if "hallucination_suspect" not in flags:
@@ -369,6 +346,18 @@ class KeywordDetector:
 
         passed = len(flags) == 0
         return {"passed": passed, "flags": flags, "details": details}
+
+    @staticmethod
+    def _get_hallucination_patterns():
+        """获取幻觉嫌疑关键词列表，复用AnswerVerifier的统一列表"""
+        try:
+            from app.core.answer_verifier import AnswerVerifier
+            return AnswerVerifier.HALLUCINATION_KEYWORDS
+        except Exception:
+            return [
+                "根据我的知识", "一般来说", "通常情况下", "据我所知",
+                "众所周知", "一般认为", "可以说",
+            ]
 
     @staticmethod
     def _calculate_repetition_ratio(text: str) -> float:
@@ -518,14 +507,8 @@ class SemanticSimilarityAnalyzer:
             if not vec_a or not vec_b:
                 return 0.0
 
-            dot_product = sum(a * b for a, b in zip(vec_a, vec_b))
-            norm_a = math.sqrt(sum(a * a for a in vec_a))
-            norm_b = math.sqrt(sum(b * b for b in vec_b))
-
-            if norm_a == 0 or norm_b == 0:
-                return 0.0
-
-            return round(dot_product / (norm_a * norm_b), 4)
+            from app.utils.helpers import cosine_similarity
+            return cosine_similarity(vec_a, vec_b)
         except Exception as e:
             logger.warning("计算语义相似度失败: %s", str(e))
             return 0.0
@@ -579,7 +562,7 @@ AI回答：{answer}
             四维度评分字典，或包含error的字典
         """
         prompt = None
-        pm = _get_prompt_manager()
+        pm = get_prompt_manager()
         if pm:
             try:
                 prompt = pm.render(

@@ -2,6 +2,7 @@
 data/
 inter/
 docs/
+newDocs/
 
 # Python
 __pycache__/

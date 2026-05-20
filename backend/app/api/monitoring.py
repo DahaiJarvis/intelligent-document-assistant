@@ -87,10 +87,25 @@ def health_check():
         logger.warning("Health check: database unhealthy - %s", str(e))
 
     try:
-        from app.core.deep_fusion_retriever import DeepFusionRetriever
-        retriever = DeepFusionRetriever.get_instance()
-        if retriever is not None:
-            checks["vector_store"] = "healthy"
+        from app.core.vector_store import VectorStore
+        vs = VectorStore.get_instance()
+        if vs is not None:
+            if vs._use_milvus and vs._milvus_adapter:
+                try:
+                    ok = vs._milvus_adapter.ping() if hasattr(vs._milvus_adapter, 'ping') else True
+                    checks["vector_store"] = "healthy" if ok else "unhealthy"
+                except Exception:
+                    checks["vector_store"] = "unhealthy"
+            else:
+                chroma_client = getattr(vs, '_client', None)
+                if chroma_client and hasattr(chroma_client, 'heartbeat'):
+                    try:
+                        chroma_client.heartbeat()
+                        checks["vector_store"] = "healthy"
+                    except Exception:
+                        checks["vector_store"] = "unhealthy"
+                else:
+                    checks["vector_store"] = "degraded"
     except Exception as e:
         logger.warning("Health check: vector_store unhealthy - %s", str(e))
 
@@ -111,6 +126,140 @@ def health_check():
             "service": "intelligent-document-assistant",
             "version": os.environ.get("APP_VERSION", "1.0.0"),
             "checks": checks,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        },
+    })
+
+
+@monitoring_bp.route("/vector-store/diagnose", methods=["GET"])
+@admin_required
+def vector_store_diagnose():
+    """向量存储诊断接口
+
+    诊断Milvus/ChromaDB连接状态、collection是否存在、数据量等，
+    帮助管理员定位检索返回空结果的原因。
+
+    查询参数：
+    - kb_id: 知识库ID（可选，指定后检查该知识库的collection详情）
+    """
+    kb_id = request.args.get("kb_id", "")
+    result = {
+        "milvus": {"available": False, "detail": ""},
+        "chromadb": {"available": False, "detail": ""},
+        "embedding": {"available": False, "detail": ""},
+        "retriever": {"available": False, "detail": ""},
+        "knowledge_base": None,
+    }
+
+    try:
+        from app.core.vector_store import VectorStore
+        vs = VectorStore.get_instance()
+        if vs is None:
+            result["retriever"]["detail"] = "VectorStore实例不存在"
+        else:
+            result["retriever"]["available"] = True
+            result["retriever"]["detail"] = "VectorStore实例正常"
+
+            if vs._use_milvus and vs._milvus_adapter:
+                try:
+                    milvus_ok = vs._milvus_adapter.ping() if hasattr(vs._milvus_adapter, 'ping') else True
+                    result["milvus"]["available"] = milvus_ok
+                    result["milvus"]["detail"] = "Milvus连接正常" if milvus_ok else "Milvus ping失败"
+                except Exception as e:
+                    result["milvus"]["detail"] = f"Milvus连接异常: {str(e)}"
+            else:
+                result["milvus"]["detail"] = "未启用Milvus，使用ChromaDB"
+
+            try:
+                chroma_client = vs._get_client() if hasattr(vs, '_get_client') else getattr(vs, '_client', None)
+                if chroma_client and hasattr(chroma_client, 'heartbeat'):
+                    chroma_client.heartbeat()
+                    result["chromadb"]["available"] = True
+                    result["chromadb"]["detail"] = "ChromaDB连接正常"
+                else:
+                    result["chromadb"]["detail"] = "ChromaDB客户端创建失败"
+            except Exception as e:
+                result["chromadb"]["detail"] = f"ChromaDB连接异常: {str(e)}"
+
+            if kb_id:
+                try:
+                    collection_name = f"kb_{kb_id}"
+                    if vs._use_milvus and vs._milvus_adapter:
+                        try:
+                            from pymilvus import utility
+                            exists = utility.has_collection(collection_name)
+                            if exists:
+                                from pymilvus import Collection
+                                coll = Collection(collection_name)
+                                result["knowledge_base"] = {
+                                    "kb_id": kb_id,
+                                    "engine": "milvus",
+                                    "collection": collection_name,
+                                    "exists": True,
+                                    "entity_count": coll.num_entities,
+                                }
+                            else:
+                                result["knowledge_base"] = {
+                                    "kb_id": kb_id,
+                                    "engine": "milvus",
+                                    "collection": collection_name,
+                                    "exists": False,
+                                    "entity_count": 0,
+                                    "hint": "collection不存在，文档可能未索引到Milvus",
+                                }
+                        except Exception as e:
+                            result["knowledge_base"] = {
+                                "kb_id": kb_id,
+                                "engine": "milvus",
+                                "exists": False,
+                                "error": str(e),
+                            }
+                    else:
+                        try:
+                            collection = vs.get_or_create_collection(kb_id)
+                            count = collection.count() if hasattr(collection, 'count') else -1
+                            result["knowledge_base"] = {
+                                "kb_id": kb_id,
+                                "engine": "chromadb",
+                                "exists": True,
+                                "entity_count": count,
+                            }
+                        except Exception as e:
+                            result["knowledge_base"] = {
+                                "kb_id": kb_id,
+                                "engine": "chromadb",
+                                "exists": False,
+                                "error": str(e),
+                                "hint": "collection获取失败，文档可能未索引到ChromaDB",
+                            }
+                except Exception as e:
+                    result["knowledge_base"] = {
+                        "kb_id": kb_id,
+                        "error": str(e),
+                    }
+    except Exception as e:
+        result["retriever"]["detail"] = f"VectorStore初始化异常: {str(e)}"
+
+    try:
+        em = EmbeddingManager.get_instance()
+        if em is not None:
+            test_emb = em.get_embedding("测试")
+            result["embedding"]["available"] = test_emb is not None and len(test_emb) > 0
+            result["embedding"]["detail"] = f"Embedding正常, 维度={len(test_emb)}" if test_emb else "Embedding返回空"
+        else:
+            result["embedding"]["detail"] = "EmbeddingManager实例不存在"
+    except Exception as e:
+        result["embedding"]["detail"] = f"Embedding异常: {str(e)}"
+
+    all_ok = result["retriever"]["available"] and (
+        result["milvus"]["available"] or result["chromadb"]["available"]
+    ) and result["embedding"]["available"]
+
+    return jsonify({
+        "code": 200,
+        "data": {
+            "status": "healthy" if all_ok else "unhealthy",
+            "components": result,
             "timestamp": datetime.now(timezone.utc).isoformat(),
         },
     })
@@ -216,6 +365,117 @@ def list_audit_logs():
         per_page=per_page,
     )
     return jsonify({"code": 200, "data": result})
+
+
+@monitoring_bp.route("/accuracy/summary", methods=["GET"])
+@admin_required
+def accuracy_summary():
+    """
+    准确性概览 - 仪表盘顶部卡片数据
+
+    返回今日/本周的忠实度、幻觉率、验证次数等核心指标
+    """
+    from app.core.accuracy_tracker import AccuracyTracker
+
+    tracker = AccuracyTracker()
+    summary = tracker.get_accuracy_summary()
+
+    return jsonify({"code": 200, "data": summary})
+
+
+@monitoring_bp.route("/accuracy/trend", methods=["GET"])
+@admin_required
+def accuracy_trend():
+    """
+    准确性趋势 - 忠实度/幻觉率时间序列
+
+    查询参数：
+    - days: 查询天数，默认7
+    - kb_id: 按知识库筛选（可选）
+    """
+    from app.core.accuracy_tracker import AccuracyTracker
+
+    days = request.args.get("days", 7, type=int)
+    kb_id = request.args.get("kb_id", "")
+
+    tracker = AccuracyTracker()
+    trend = tracker.get_accuracy_trend(days=days, kb_id=kb_id)
+
+    return jsonify({"code": 200, "data": trend})
+
+
+@monitoring_bp.route("/accuracy/claims", methods=["GET"])
+@admin_required
+def accuracy_claims():
+    """
+    声明级验证详情 - 每条声明的验证结果
+
+    查询参数：
+    - message_id: 按消息ID筛选（可选）
+    - session_id: 按会话ID筛选（可选）
+    - action: 按动作类型筛选（可选）
+    - min_hallucination: 最低幻觉率（可选）
+    - page: 页码，默认1
+    - per_page: 每页条数，默认20
+    """
+    from app.core.accuracy_tracker import AccuracyTracker
+
+    tracker = AccuracyTracker()
+    details = tracker.get_claim_details(
+        message_id=request.args.get("message_id", ""),
+        session_id=request.args.get("session_id", ""),
+        action=request.args.get("action", ""),
+        min_hallucination=request.args.get("min_hallucination", 0.0, type=float),
+        page=request.args.get("page", 1, type=int),
+        per_page=request.args.get("per_page", 20, type=int),
+    )
+
+    return jsonify({"code": 200, "data": details})
+
+
+@monitoring_bp.route("/accuracy/hallucination-hotspots", methods=["GET"])
+@admin_required
+def hallucination_hotspots():
+    """
+    幻觉热力分布 - 识别高频幻觉模式
+
+    查询参数：
+    - days: 查询天数，默认30
+    """
+    from app.core.accuracy_tracker import AccuracyTracker
+
+    days = request.args.get("days", 30, type=int)
+
+    tracker = AccuracyTracker()
+    hotspots = tracker.get_hallucination_hotspots(days=days)
+
+    return jsonify({"code": 200, "data": hotspots})
+
+
+@monitoring_bp.route("/accuracy/feedback-history", methods=["GET"])
+@admin_required
+def accuracy_feedback_history():
+    """
+    质量反馈闭环历史 - 纠正动作记录
+
+    查询参数：
+    - limit: 返回条数，默认50
+    """
+    from app.core.quality_feedback_loop import QualityFeedbackLoop
+
+    limit = request.args.get("limit", 50, type=int)
+
+    loop = QualityFeedbackLoop()
+    history = loop.get_action_history(limit=limit)
+    effectiveness = loop.get_correction_effectiveness()
+
+    return jsonify({
+        "code": 200,
+        "data": {
+            "history": history,
+            "effectiveness": effectiveness,
+        },
+    })
 
 
 @monitoring_bp.route("/alerts/rules", methods=["GET"])

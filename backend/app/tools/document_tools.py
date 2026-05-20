@@ -24,24 +24,7 @@ from app.tools.base_tool import BaseTool
 from app.core.llm_client import LLMClient
 from app.core.deep_fusion_retriever import DeepFusionRetriever
 from app.utils.logger import logger
-
-
-def _get_prompt_manager():
-    """获取PromptManager单例"""
-    try:
-        from app.core.prompt_manager import PromptManager
-        pm = PromptManager.get_instance()
-        if pm is None:
-            import os
-            prompts_dir = os.path.join(
-                os.path.dirname(os.path.dirname(__file__)), "prompts"
-            )
-            prompts_dir = os.path.normpath(prompts_dir)
-            pm = PromptManager(prompts_dir=prompts_dir)
-        return pm
-    except Exception as e:
-        logger.warning("Failed to get PromptManager: %s", str(e))
-        return None
+from app.utils.helpers import get_prompt_manager
 
 
 class DocumentSummaryTool(BaseTool):
@@ -84,7 +67,7 @@ class DocumentSummaryTool(BaseTool):
         }
 
         prompt = None
-        pm = _get_prompt_manager()
+        pm = get_prompt_manager()
         if pm:
             try:
                 prompt_id_map = {"brief": "document.summary_brief", "detailed": "document.summary_detailed", "key_points": "document.summary_key_points"}
@@ -160,7 +143,7 @@ class DocumentCompareTool(BaseTool):
         focus_text = f"\n请特别关注：{focus}" if focus else ""
 
         prompt = None
-        pm = _get_prompt_manager()
+        pm = get_prompt_manager()
         if pm:
             try:
                 prompt = pm.render(
@@ -250,7 +233,7 @@ class ReportGeneratorTool(BaseTool):
         }
 
         prompt = None
-        pm = _get_prompt_manager()
+        pm = get_prompt_manager()
         if pm:
             try:
                 variant_map = {"research": "", "analysis": "analysis", "summary": "summary"}

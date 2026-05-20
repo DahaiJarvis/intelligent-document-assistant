@@ -1458,6 +1458,7 @@ async function submitNegativeFeedback() {
 
 .step-dot.route { background: #4f46e5; }
 .step-dot.thought { background: #8b5cf6; }
+.step-dot.thinking { background: #3b82f6; }
 .step-dot.plan { background: #f59e0b; }
 .step-dot.act { background: #10b981; }
 .step-dot.tool_result { background: #06b6d4; }
@@ -1474,6 +1475,7 @@ async function submitNegativeFeedback() {
 
 .step-dot.route .dot-pulse { color: #4f46e5; }
 .step-dot.thought .dot-pulse { color: #8b5cf6; }
+.step-dot.thinking .dot-pulse { color: #3b82f6; }
 .step-dot.act .dot-pulse { color: #10b981; }
 .step-dot.respond .dot-pulse { color: #10b981; }
 

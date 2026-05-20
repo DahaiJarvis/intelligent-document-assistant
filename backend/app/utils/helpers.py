@@ -14,6 +14,7 @@
 """
 
 import hashlib
+import math
 import os
 import random
 import re
@@ -123,4 +124,57 @@ def exponential_backoff_with_jitter(
     if jitter:
         delay = random.uniform(0, delay)
     return delay
+
+
+def cosine_similarity(vec_a: list, vec_b: list) -> float:
+    """
+    计算两个向量的余弦相似度
+
+    公式: cos(a, b) = (a . b) / (||a|| * ||b||)
+
+    Args:
+        vec_a: 向量A
+        vec_b: 向量B
+
+    Returns:
+        余弦相似度，0.0-1.0之间，异常时返回0.0
+    """
+    if not vec_a or not vec_b or len(vec_a) != len(vec_b):
+        return 0.0
+    dot_product = sum(a * b for a, b in zip(vec_a, vec_b))
+    norm_a = math.sqrt(sum(a * a for a in vec_a))
+    norm_b = math.sqrt(sum(b * b for b in vec_b))
+    if norm_a == 0 or norm_b == 0:
+        return 0.0
+    return round(dot_product / (norm_a * norm_b), 4)
+
+
+def get_prompt_manager():
+    """
+    获取PromptManager单例
+
+    统一的PromptManager获取逻辑，避免在多个模块中重复实现。
+    获取流程：
+    1. 尝试获取已初始化的PromptManager实例
+    2. 如果未初始化，则创建新实例
+    3. 失败时返回None，使用硬编码模板
+
+    Returns:
+        PromptManager实例或None
+    """
+    try:
+        from app.core.prompt_manager import PromptManager
+        pm = PromptManager.get_instance()
+        if pm is None:
+            import os
+            prompts_dir = os.path.join(
+                os.path.dirname(os.path.dirname(__file__)), "prompts"
+            )
+            prompts_dir = os.path.normpath(prompts_dir)
+            pm = PromptManager(prompts_dir=prompts_dir)
+        return pm
+    except Exception as e:
+        from app.utils.logger import logger
+        logger.warning("Failed to get PromptManager: %s", str(e))
+        return None
 

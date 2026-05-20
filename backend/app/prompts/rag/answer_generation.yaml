@@ -1,7 +1,7 @@
 prompt_id: rag.answer_generation
 name: "RAG回答生成"
-description: "基于检索上下文生成回答的核心Prompt，支持4种场景变体"
-version: "1.0.0"
+description: "基于检索上下文生成回答的核心Prompt，支持6种场景变体"
+version: "1.1.0"
 default_variant: "normal"
 template: |
   请基于以下参考资料回答用户问题。如果参考资料中没有相关信息，请明确说明。
@@ -23,11 +23,14 @@ tags:
   - answer_generation
 variants:
   degradation:
-    description: "检索结果相关性较低时的降级回答"
+    description: "检索结果相关性较低时的降级回答（有检索结果但相关性不足）"
     template: |
       请基于以下参考资料回答用户问题。
 
-      重要提示：当前检索结果与您的问题相关性较低，以下参考资料可能不能直接回答您的问题。请优先明确告知用户未找到直接相关的信息，然后可以基于参考资料中可能相关的部分进行推测性回答，但必须明确标注哪些是推测内容。切勿基于不相关内容编造答案。
+      提示：当前检索结果与您问题的相关性可能不够充分，但其中可能包含部分有价值的信息。请按以下原则回答：
+      1. 优先从参考资料中提取与问题相关的内容进行回答，并标注来源编号（如[来源1]）
+      2. 如果参考资料中的信息不足以完整回答问题，请明确说明哪些部分来自检索结果，哪些部分是基于通用知识的补充
+      3. 不要编造参考资料中不存在的信息
 
       {{ref_text}}
 
@@ -35,21 +38,41 @@ variants:
 
       请给出诚实、准确的回答。
   no_context:
-    description: "无检索结果时的回答"
+    description: "未选知识库且无检索结果时的回答"
     template: |
       用户问题：{{query}}
 
-      请根据你的知识回答。请注意，当前没有检索到相关的知识库内容，回答可能不够准确。如果不确定，请明确说明。
+      请根据你的知识回答。如果不确定，请明确说明。
+    variables:
+      - name: query
+        description: "用户问题"
+        required: true
+  kb_no_context:
+    description: "选了知识库但无检索结果时的回答"
+    template: |
+      用户问题：{{query}}
+
+      当前知识库中未检索到与您问题相关的内容，请明确告知用户未找到相关信息，不要基于通用知识编造答案。建议用户尝试换一种方式提问或检查知识库中的文档。
     variables:
       - name: query
         description: "用户问题"
         required: true
   degradation_no_context:
-    description: "检索降级且无检索结果时的回答"
+    description: "选了知识库但检索降级且无检索结果时的回答"
     template: |
       用户问题：{{query}}
 
-      当前没有检索到与您问题相关的知识库内容。请明确告知用户未找到相关信息，避免编造答案。如果可以根据通用知识回答，请明确说明这是基于通用知识而非知识库内容。
+      当前知识库中没有检索到与您问题相关的内容。请明确告知用户未找到相关信息，避免编造答案。如果可以根据通用知识回答，请明确说明这是基于通用知识而非知识库内容。
+    variables:
+      - name: query
+        description: "用户问题"
+        required: true
+  no_kb_no_context:
+    description: "未选知识库且检索降级无检索结果时的回答"
+    template: |
+      用户问题：{{query}}
+
+      当前没有检索到与您问题相关的内容。请明确告知用户未找到相关信息，避免编造答案。如果可以根据通用知识回答，请明确说明。
     variables:
       - name: query
         description: "用户问题"

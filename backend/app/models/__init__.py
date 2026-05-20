@@ -29,6 +29,7 @@ from app.models.department import Department, department_members
 from app.models.kb_permission import KBPermission
 from app.models.workflow import Workflow, WorkflowExecution
 from app.models.document_permission import DocumentPermission, PermissionChangeLog
+from app.models.accuracy_record import AccuracyRecord, AccuracyDailyStats
 
 __all__ = [
     "User",
@@ -48,4 +49,6 @@ __all__ = [
     "WorkflowExecution",
     "DocumentPermission",
     "PermissionChangeLog",
+    "AccuracyRecord",
+    "AccuracyDailyStats",
 ]

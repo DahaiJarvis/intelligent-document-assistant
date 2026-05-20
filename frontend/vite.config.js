@@ -18,7 +18,7 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
-      '/api/qa/ask/stream': {
+      '/api/v1/qa/ask/stream': {
         target: 'http://localhost:5000',
         changeOrigin: true,
         configure: (proxy) => {

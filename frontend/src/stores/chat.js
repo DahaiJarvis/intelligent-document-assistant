@@ -231,6 +231,16 @@ export const useChatStore = defineStore('chat', () => {
         }
         break
 
+      case 'thinking':
+        agentSteps.value.push({
+          type: 'thinking',
+          label: formatThinkingLabel(eventData.step),
+          detail: eventData.text || '',
+          step: eventData.step,
+          timestamp: Date.now(),
+        })
+        break
+
       case 'thought':
         agentSteps.value.push({
           type: 'thought',
@@ -362,6 +372,18 @@ export const useChatStore = defineStore('chat', () => {
       if (f.url) URL.revokeObjectURL(f.url)
     })
     pendingFiles.value = []
+  }
+
+  function formatThinkingLabel(step) {
+    const labelMap = {
+      retrieval: '文档检索',
+      retrieval_done: '检索完成',
+      generation: '答案生成',
+      verification: '准确性验证',
+      verified: '验证通过',
+      regenerating: '重新生成',
+    }
+    return labelMap[step] || '处理中'
   }
 
   function formatRouteDetail(data) {

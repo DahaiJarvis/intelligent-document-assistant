@@ -158,20 +158,8 @@ class LLMRelationExtractor:
 
     def _get_prompt_manager(self):
         """获取PromptManager单例"""
-        try:
-            from app.core.prompt_manager import PromptManager
-            pm = PromptManager.get_instance()
-            if pm is None:
-                import os
-                prompts_dir = os.path.join(
-                    os.path.dirname(os.path.dirname(__file__)), "prompts"
-                )
-                prompts_dir = os.path.normpath(prompts_dir)
-                pm = PromptManager(prompts_dir=prompts_dir)
-            return pm
-        except Exception as e:
-            logger.warning("Failed to get PromptManager: %s", str(e))
-            return None
+        from app.utils.helpers import get_prompt_manager as _gpm
+        return _gpm()
 
     def extract_relations(
         self,

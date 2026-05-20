@@ -41,34 +41,7 @@ from app.core.llm_client import LLMClient
 from app.core.tool_registry import AgentToolRegistry
 from app.core.tracing import get_trace_id
 from app.utils.logger import logger
-
-
-def _get_prompt_manager():
-    """
-    获取PromptManager单例
-
-    获取流程：
-    1. 尝试获取已初始化的PromptManager实例
-    2. 如果未初始化，则创建新实例
-    3. 失败时返回None，使用硬编码模板
-
-    Returns:
-        PromptManager实例或None
-    """
-    try:
-        from app.core.prompt_manager import PromptManager
-        pm = PromptManager.get_instance()
-        if pm is None:
-            import os
-            prompts_dir = os.path.join(
-                os.path.dirname(os.path.dirname(__file__)), "prompts"
-            )
-            prompts_dir = os.path.normpath(prompts_dir)
-            pm = PromptManager(prompts_dir=prompts_dir)
-        return pm
-    except Exception as e:
-        logger.warning("Failed to get PromptManager: %s", str(e))
-        return None
+from app.utils.helpers import get_prompt_manager
 
 
 class SmartRouter:
@@ -350,7 +323,33 @@ class SmartRouter:
                 )
 
         file_context_str = self._build_file_context(file_contexts)
-        prompt = self._build_rag_prompt(query, context, file_context_str, has_degradation=has_degradation)
+
+        if not sources and not file_context_str:
+            if knowledge_base_id:
+                no_result_msg = (
+                    "抱歉，在当前知识库中未检索到与您问题相关的内容。"
+                    "可能的原因：\n"
+                    "1. 知识库中尚未上传相关文档\n"
+                    "2. 文档尚未完成索引处理\n"
+                    "3. 向量存储服务异常，请联系管理员检查\n\n"
+                    "建议：请确认知识库中是否有相关文档，或尝试换一种方式提问。"
+                )
+            else:
+                no_result_msg = (
+                    "抱歉，未找到与您问题相关的参考资料。"
+                    "建议：请选择一个知识库后再提问，或尝试换一种方式提问。"
+                )
+            logger.warning("RAG query: no sources and no file context for query='%s', kb_id=%s", query[:50], knowledge_base_id)
+            return {
+                "response": no_result_msg,
+                "route_type": "rag",
+                "sources": [],
+                "context": "",
+                "token_count": 0,
+                "trace_id": get_trace_id(),
+            }
+
+        prompt = self._build_rag_prompt(query, context, file_context_str, has_degradation=has_degradation, knowledge_base_id=knowledge_base_id)
         messages = [{"role": "user", "content": prompt}]
         result = self._llm.chat(messages, temperature=0.7)
 
@@ -358,6 +357,7 @@ class SmartRouter:
             "response": result.get("content", ""),
             "route_type": "rag",
             "sources": sources,
+            "context": context,
             "token_count": result.get("total_tokens", 0),
             "trace_id": get_trace_id(),
         }
@@ -415,7 +415,28 @@ class SmartRouter:
                 yield {"type": "sources", "data": sources}
 
         file_context_str = self._build_file_context(file_contexts)
-        prompt = self._build_rag_prompt(query, context, file_context_str, has_degradation=has_degradation)
+
+        if not sources and not file_context_str:
+            if knowledge_base_id:
+                no_result_msg = (
+                    "抱歉，在当前知识库中未检索到与您问题相关的内容。"
+                    "可能的原因：\n"
+                    "1. 知识库中尚未上传相关文档\n"
+                    "2. 文档尚未完成索引处理\n"
+                    "3. 向量存储服务异常，请联系管理员检查\n\n"
+                    "建议：请确认知识库中是否有相关文档，或尝试换一种方式提问。"
+                )
+            else:
+                no_result_msg = (
+                    "抱歉，未找到与您问题相关的参考资料。"
+                    "建议：请选择一个知识库后再提问，或尝试换一种方式提问。"
+                )
+            logger.warning("RAG stream: no sources and no file context for query='%s', kb_id=%s", query[:50], knowledge_base_id)
+            yield {"type": "content", "data": {"text": no_result_msg}}
+            yield {"type": "done", "data": {"response": no_result_msg, "route_type": "rag", "sources": [], "context": ""}}
+            return
+
+        prompt = self._build_rag_prompt(query, context, file_context_str, has_degradation=has_degradation, knowledge_base_id=knowledge_base_id)
         messages = [{"role": "user", "content": prompt}]
 
         full_response = ""
@@ -429,7 +450,7 @@ class SmartRouter:
                 full_response = "抱歉，生成回答时出现错误，请稍后重试。"
                 yield {"type": "content", "data": {"text": full_response}}
 
-        yield {"type": "done", "data": {"response": full_response, "route_type": "rag", "sources": sources}}
+        yield {"type": "done", "data": {"response": full_response, "route_type": "rag", "sources": sources, "context": context}}
 
     def _handle_kb_metadata_query(
         self, query: str, knowledge_base_id: str,
@@ -481,7 +502,7 @@ class SmartRouter:
                 kb_info += f"  {i + 1}. {doc.original_filename}（类型: {doc.file_type}，大小: {file_size_mb}MB，分块数: {doc.chunk_count}，状态: {doc.status}）\n"
 
             prompt = None
-            pm = _get_prompt_manager()
+            pm = get_prompt_manager()
             if pm:
                 try:
                     prompt = pm.render(
@@ -755,7 +776,7 @@ class SmartRouter:
         date_info = f"当前日期：{now.strftime('%Y年%m月%d日')}（{weekdays[now.weekday()]}）"
 
         chitchat_system = None
-        pm = _get_prompt_manager()
+        pm = get_prompt_manager()
         if pm:
             try:
                 chitchat_system = pm.render(
@@ -820,6 +841,7 @@ class SmartRouter:
                 all_results = []
                 for kb_id in kb_ids:
                     results = self._retriever.retrieve(kb_id, query, top_k=top_k, filter_metadata=filter_metadata)
+                    logger.info("Retrieved %d results from kb_id=%s for query='%s'", len(results), kb_id, query[:50])
                     all_results.extend(results)
                 has_degradation, all_results = self._filter_degradation_marker(all_results)
                 all_results.sort(key=lambda x: x.get("score", 0), reverse=True)
@@ -828,7 +850,7 @@ class SmartRouter:
                     f"[来源{i+1}] {r.get('content', '')}" for i, r in enumerate(sources)
                 )
             except Exception as e:
-                logger.error("RAG retrieval failed: %s", str(e))
+                logger.error("RAG retrieval failed: %s", str(e), exc_info=True)
 
         return context, sources, has_degradation
 
@@ -1189,7 +1211,7 @@ class SmartRouter:
         return has_degradation, filtered
 
     @staticmethod
-    def _build_rag_prompt(query: str, context: str, file_context: str = "", has_degradation: bool = False) -> str:
+    def _build_rag_prompt(query: str, context: str, file_context: str = "", has_degradation: bool = False, knowledge_base_id: Optional[str] = None) -> str:
         """
         构建RAG提示词
 
@@ -1212,6 +1234,7 @@ class SmartRouter:
             context: 知识库检索结果上下文
             file_context: 文件上下文
             has_degradation: 是否处于降级模式
+            knowledge_base_id: 知识库ID，用于区分是否选了知识库
 
         Returns:
             构建好的提示词字符串
@@ -1224,7 +1247,7 @@ class SmartRouter:
         if context:
             sections.append(f"知识库检索结果：\n{context}")
 
-        pm = _get_prompt_manager()
+        pm = get_prompt_manager()
         if pm:
             try:
                 if has_degradation:
@@ -1235,16 +1258,28 @@ class SmartRouter:
                             {"ref_text": ref_text, "query": query},
                             variant="degradation",
                         )
+                    if knowledge_base_id:
+                        return pm.render(
+                            "rag.answer_generation",
+                            {"query": query},
+                            variant="degradation_no_context",
+                        )
                     return pm.render(
                         "rag.answer_generation",
                         {"query": query},
-                        variant="degradation_no_context",
+                        variant="no_kb_no_context",
                     )
                 if sections:
                     ref_text = "\n\n".join(sections)
                     return pm.render(
                         "rag.answer_generation",
                         {"ref_text": ref_text, "query": query},
+                    )
+                if knowledge_base_id:
+                    return pm.render(
+                        "rag.answer_generation",
+                        {"query": query},
+                        variant="kb_no_context",
                     )
                 return pm.render(
                     "rag.answer_generation",
@@ -1259,9 +1294,10 @@ class SmartRouter:
                 ref_text = "\n\n".join(sections)
                 return (
                     f"请基于以下参考资料回答用户问题。\n\n"
-                    f"重要提示：当前检索结果与您的问题相关性较低，以下参考资料可能不能直接回答您的问题。"
-                    f"请优先明确告知用户未找到直接相关的信息，然后可以基于参考资料中可能相关的部分进行推测性回答，"
-                    f"但必须明确标注哪些是推测内容。切勿基于不相关内容编造答案。\n\n"
+                    f"提示：当前检索结果与您问题的相关性可能不够充分，但其中可能包含部分有价值的信息。请按以下原则回答：\n"
+                    f"1. 优先从参考资料中提取与问题相关的内容进行回答，并标注来源编号（如[来源1]）\n"
+                    f"2. 如果参考资料中的信息不足以完整回答问题，请明确说明哪些部分来自检索结果，哪些部分是基于通用知识的补充\n"
+                    f"3. 不要编造参考资料中不存在的信息\n\n"
                     f"{ref_text}\n\n"
                     f"用户问题：{query}\n\n"
                     f"请给出诚实、准确的回答。"
@@ -1281,10 +1317,15 @@ class SmartRouter:
                 f"用户问题：{query}\n\n"
                 f"请给出准确、完整的回答，并在适当位置引用来源编号（如[来源1]）或文件名。"
             )
+        if knowledge_base_id:
+            return (
+                f"用户问题：{query}\n\n"
+                f"当前知识库中未检索到与您问题相关的内容，请明确告知用户未找到相关信息，"
+                f"不要基于通用知识编造答案。建议用户尝试换一种方式提问或检查知识库中的文档。"
+            )
         return (
             f"用户问题：{query}\n\n"
-            f"请根据你的知识回答。请注意，当前没有检索到相关的知识库内容，"
-            f"回答可能不够准确。如果不确定，请明确说明。"
+            f"请根据你的知识回答。如果不确定，请明确说明。"
         )
 
     def _resolve_kb_ids(self, knowledge_base_id: Optional[str], user_id: Optional[str], has_files: bool) -> List[str]:

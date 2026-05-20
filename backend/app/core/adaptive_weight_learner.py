@@ -218,6 +218,44 @@ class AdaptiveWeightLearner(SingletonService):
             message_id, feedback, self._current_weights,
         )
 
+    def apply_quality_adjustments(
+        self,
+        weight_adjustments: Dict[str, float],
+        knowledge_base_id: str = "",
+    ) -> bool:
+        """
+        应用检索质量反馈的权重调整
+
+        与record_feedback不同，此方法接收检索质量评估产生的权重调整量，
+        而非用户正/负反馈。正调整增加alpha（提升权重），负调整增加beta（降低权重）。
+
+        Args:
+            weight_adjustments: 各检索源的权重调整量，如 {"vector": +0.1, "bm25": -0.05}
+            knowledge_base_id: 知识库ID
+
+        Returns:
+            是否成功应用
+        """
+        if not weight_adjustments:
+            return True
+
+        for source, delta in weight_adjustments.items():
+            if source not in RETRIEVAL_SOURCES:
+                continue
+            if delta > 0:
+                self._alpha[source] = self._alpha.get(source, 1.0) + abs(delta) * 2
+            elif delta < 0:
+                self._beta[source] = self._beta.get(source, 1.0) + abs(delta) * 2
+
+        self._normalize_weights()
+        self._save_weights()
+
+        logger.info(
+            "Quality adjustments applied: kb=%s, adjustments=%s, weights=%s",
+            knowledge_base_id, weight_adjustments, self._current_weights,
+        )
+        return True
+
     def _update_uniform(self, is_positive: bool) -> None:
         """无来源信息时均匀更新所有来源"""
         delta = self._learning_rate

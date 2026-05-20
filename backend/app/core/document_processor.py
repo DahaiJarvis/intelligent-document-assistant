@@ -575,15 +575,9 @@ class DocumentProcessor(SingletonService):
 
     @staticmethod
     def _cosine_similarity(vec1: List[float], vec2: List[float]) -> float:
-        """计算两个向量的余弦相似度"""
-        if not vec1 or not vec2 or len(vec1) != len(vec2):
-            return 0.0
-        dot = sum(a * b for a, b in zip(vec1, vec2))
-        norm1 = sum(a * a for a in vec1) ** 0.5
-        norm2 = sum(b * b for b in vec2) ** 0.5
-        if norm1 == 0 or norm2 == 0:
-            return 0.0
-        return dot / (norm1 * norm2)
+        """计算两个向量的余弦相似度，复用公共工具函数"""
+        from app.utils.helpers import cosine_similarity
+        return cosine_similarity(vec1, vec2)
 
     def _split_by_semantic_breaks(
         self,
@@ -1167,6 +1161,7 @@ class DocumentProcessor(SingletonService):
         1. 连续乱码字符（如\ufffd\ufffd\ufffd）
         2. 字符间多余空格（如"中 国 人" → "中国人"）
         3. PDF编码异常（如CMap映射错误产生的乱码片段）
+        4. PyPDF2不支持/UniGB-UTF16-H等编码产生的Latin-1乱码
         """
         text = re.sub(r"\ufffd{2,}", "", text)
 
@@ -1178,7 +1173,51 @@ class DocumentProcessor(SingletonService):
 
         text = re.sub(r"[\u0000-\u0008\u000b\u000c\u000e-\u001f]", "", text)
 
+        text = DocumentProcessor._fix_pypdf2_latin1_garbled(text)
+
         return text
+
+    @staticmethod
+    def _fix_pypdf2_latin1_garbled(text: str) -> str:
+        """
+        修复PyPDF2因不支持CJK字体编码（如/UniGB-UTF16-H）产生的Latin-1乱码
+
+        原理：PyPDF2将GBK编码的字节以Latin-1方式读取，
+        导致中文字符变成Latin-1范围内的字符组合。
+        例如："知乎知学堂" → "ÖªºõÖªÑ§ÌÃ"
+
+        修复策略：
+        1. 检测文本中是否存在典型的Latin-1乱码模式（连续的Latin-1扩展字符）
+        2. 将疑似乱码片段尝试从Latin-1编码回字节，再用GBK解码
+        3. 如果GBK解码成功且结果为合法中文，则替换
+
+        注意：此方法仅能修复纯Latin-1乱码（如Öªºõ），无法修复混合ASCII的乱码（如wåNNwå[fX）。
+        根本解决方案是安装pymupdf: pip install pymupdf
+        """
+        latin1_garbled_pattern = re.compile(
+            r'[\u00a0-\u00ff]{2,}',
+        )
+
+        if not latin1_garbled_pattern.search(text):
+            return text
+
+        def try_fix_segment(match):
+            segment = match.group(0)
+            try:
+                raw_bytes = segment.encode("latin-1")
+                decoded = raw_bytes.decode("gbk")
+                chinese_chars = sum(
+                    1 for c in decoded
+                    if '\u4e00' <= c <= '\u9fff' or '\u3000' <= c <= '\u303f'
+                )
+                if chinese_chars / max(len(decoded), 1) > 0.5:
+                    return decoded
+                return segment
+            except (UnicodeDecodeError, UnicodeEncodeError):
+                return segment
+
+        result = latin1_garbled_pattern.sub(try_fix_segment, text)
+        return result
 
     def _parse_pdf(self, file_path: str) -> str:
         try:
@@ -1192,7 +1231,7 @@ class DocumentProcessor(SingletonService):
             doc.close()
             return "\n\n".join(texts)
         except ImportError:
-            logger.warning("pymupdf not installed, fallback to PyPDF2")
+            logger.warning("pymupdf not installed, fallback to PyPDF2 (may produce garbled text for CJK fonts)")
             try:
                 from PyPDF2 import PdfReader
                 reader = PdfReader(file_path)
@@ -1201,10 +1240,27 @@ class DocumentProcessor(SingletonService):
                     page_text = page.extract_text()
                     if page_text:
                         texts.append(page_text)
-                return "\n\n".join(texts)
+                result = "\n\n".join(texts)
+                if DocumentProcessor._has_latin1_garbled(result):
+                    logger.warning(
+                        "PyPDF2 produced garbled text for %s (CJK font encoding not supported). "
+                        "Install pymupdf for correct CJK text extraction: pip install pymupdf",
+                        file_path,
+                    )
+                return result
             except ImportError:
                 logger.warning("pymupdf and PyPDF2 both not installed")
                 return ""
+
+    @staticmethod
+    def _has_latin1_garbled(text: str) -> bool:
+        """检测文本中是否存在PyPDF2产生的Latin-1乱码模式"""
+        latin1_extended_count = sum(1 for c in text if '\u00c0' <= c <= '\u00ff')
+        total_chars = len(text)
+        if total_chars == 0:
+            return False
+        ratio = latin1_extended_count / total_chars
+        return ratio > 0.05
 
     def _parse_docx(self, file_path: str) -> str:
         try:

@@ -467,13 +467,20 @@ class VectorStore(SingletonService):
         # 降级方案：使用ChromaDB检索
         # 参数校验
         if not knowledge_base_id:
+            logger.warning("Vector search skipped: knowledge_base_id is empty")
             return []
 
         if not query_embedding:
+            logger.warning("Vector search skipped: query_embedding is None for kb_id=%s", knowledge_base_id)
             return []
 
         try:
             collection = self.get_or_create_collection(knowledge_base_id)
+            collection_count = collection.count() if hasattr(collection, 'count') else -1
+            logger.info(
+                "Vector search: kb_id=%s, embedding_dim=%d, top_k=%d, collection_count=%d, use_milvus=%s",
+                knowledge_base_id, len(query_embedding), top_k, collection_count, self._use_milvus,
+            )
             
             # 构建ChromaDB查询参数
             kwargs = {
@@ -494,9 +501,6 @@ class VectorStore(SingletonService):
             search_results = []
             if results and results["ids"] and results["ids"][0]:
                 for i, doc_id in enumerate(results["ids"][0]):
-                    # ChromaDB返回的是距离，需要转换为相似度分数
-                    # 余弦距离 = 1 - 余弦相似度
-                    # 相似度分数 = (2 - distance) / 2，范围[0, 1]
                     score = max(0.0, (2.0 - results["distances"][0][i]) / 2.0) if results["distances"] else 0.0
                     search_results.append({
                         "id": doc_id,
@@ -506,11 +510,146 @@ class VectorStore(SingletonService):
                         "source": "vector",
                     })
 
+            logger.info("Vector search result: kb_id=%s, found=%d results", knowledge_base_id, len(search_results))
             return search_results
 
         except Exception as e:
-            logger.error("Vector search failed: %s", str(e))
+            error_msg = str(e)
+            if "dimension" in error_msg.lower():
+                logger.error(
+                    "Vector search dimension mismatch for kb_id=%s: %s. "
+                    "This usually means the embedding model has changed. "
+                    "Please re-index the knowledge base documents to fix this issue.",
+                    knowledge_base_id, error_msg,
+                )
+                return self._search_with_dimension_adaptation(
+                    knowledge_base_id, query_embedding, top_k, filter_metadata, document_ids,
+                )
+            logger.error("Vector search failed: kb_id=%s, error=%s", knowledge_base_id, error_msg, exc_info=True)
             return []
+
+    def _search_with_dimension_adaptation(
+        self,
+        knowledge_base_id: str,
+        query_embedding: List[float],
+        top_k: int,
+        filter_metadata: Optional[Dict] = None,
+        document_ids: Optional[List[str]] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        维度不匹配时的自适应检索
+
+        当查询向量维度与集合维度不匹配时，尝试检测集合维度
+        并使用正确维度重新生成查询向量进行检索。
+
+        Args:
+            knowledge_base_id: 知识库ID
+            query_embedding: 原始查询向量
+            top_k: 返回结果数量
+            filter_metadata: 元数据过滤条件
+            document_ids: 文档ID列表
+
+        Returns:
+            检索结果列表
+        """
+        try:
+            collection_dim = self.get_collection_dimension(knowledge_base_id)
+            query_dim = len(query_embedding)
+
+            if collection_dim is None or collection_dim == 0:
+                logger.warning("Cannot determine collection dimension for kb_%s, returning empty", knowledge_base_id)
+                return []
+
+            if collection_dim == query_dim:
+                logger.info("Dimension match after adaptation check for kb_%s, retrying search", knowledge_base_id)
+                return self._execute_chroma_search(knowledge_base_id, query_embedding, top_k, filter_metadata, document_ids)
+
+            logger.warning(
+                "Dimension mismatch for kb_%s: collection=%d vs query=%d. "
+                "Documents need to be re-indexed with the current embedding model.",
+                knowledge_base_id, collection_dim, query_dim,
+            )
+            return []
+        except Exception as e:
+            logger.error("Dimension adaptation failed for kb_%s: %s", knowledge_base_id, str(e))
+            return []
+
+    def get_collection_dimension(self, knowledge_base_id: str) -> Optional[int]:
+        """
+        获取知识库向量集合的实际维度
+
+        通过peek方法获取集合中的一条数据来检测实际维度。
+
+        Args:
+            knowledge_base_id: 知识库ID
+
+        Returns:
+            向量维度，如果集合为空或无法检测则返回None
+        """
+        try:
+            collection = self.get_or_create_collection(knowledge_base_id)
+            collection_count = collection.count() if hasattr(collection, 'count') else 0
+            if collection_count == 0:
+                return None
+            peek_result = collection.peek(limit=1)
+            if peek_result and peek_result.get("embeddings") and peek_result["embeddings"]:
+                return len(peek_result["embeddings"][0])
+            return None
+        except Exception as e:
+            logger.error("Failed to get collection dimension for kb_%s: %s", knowledge_base_id, str(e))
+            return None
+
+    def _execute_chroma_search(
+        self,
+        knowledge_base_id: str,
+        query_embedding: List[float],
+        top_k: int,
+        filter_metadata: Optional[Dict] = None,
+        document_ids: Optional[List[str]] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        执行ChromaDB向量检索（内部方法）
+
+        Args:
+            knowledge_base_id: 知识库ID
+            query_embedding: 查询向量
+            top_k: 返回结果数量
+            filter_metadata: 元数据过滤条件
+            document_ids: 文档ID列表
+
+        Returns:
+            检索结果列表
+        """
+        collection = self.get_or_create_collection(knowledge_base_id)
+        kwargs = {
+            "query_embeddings": [query_embedding],
+            "n_results": top_k,
+        }
+        if filter_metadata:
+            chroma_where = self._convert_to_chroma_where(filter_metadata)
+            if chroma_where:
+                kwargs["where"] = chroma_where
+        if document_ids:
+            chroma_where = self._convert_to_chroma_where({"document_id": {"$in": document_ids}})
+            if chroma_where:
+                if "where" in kwargs:
+                    kwargs["where"] = {"$and": [kwargs["where"], chroma_where]}
+                else:
+                    kwargs["where"] = chroma_where
+
+        results = collection.query(**kwargs)
+        search_results = []
+        if results and results["ids"] and results["ids"][0]:
+            for i, doc_id in enumerate(results["ids"][0]):
+                score = max(0.0, (2.0 - results["distances"][0][i]) / 2.0) if results["distances"] else 0.0
+                search_results.append({
+                    "id": doc_id,
+                    "content": results["documents"][0][i] if results["documents"] else "",
+                    "metadata": results["metadatas"][0][i] if results["metadatas"] else {},
+                    "score": score,
+                    "source": "vector",
+                })
+        return search_results
 
     @staticmethod
     def _convert_to_chroma_where(filter_metadata: Dict) -> Optional[Dict]:

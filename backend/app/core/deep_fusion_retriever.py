@@ -458,7 +458,7 @@ class DeepFusionRetriever(SingletonService):
         # 当原始查询较短（<10字符）时，生成伪文档进行向量检索
         # 伪文档是LLM生成的"假设性回答"，用于提升短查询的检索效果
         if enable_rewrite and self._enable_rewrite and len(query) < 10:
-            pseudo_doc = self._query_rewriter.expand_query(query, include_pseudo_doc=True).get("pseudo_document")
+            pseudo_doc = self._query_rewriter._generate_hyde(query)
             if pseudo_doc and "vector" in available_strategies:
                 pseudo_vector = available_strategies["vector"].retrieve(
                     knowledge_base_id, pseudo_doc, top_k,
@@ -474,10 +474,20 @@ class DeepFusionRetriever(SingletonService):
 
         # === 步骤7：RRF融合排序 ===
         _fuse_start = time.monotonic()
-        # 融合时取top_k*2，为后续重排序留出余量
-        fused_results = self._reciprocal_rank_fusion(result_lists, top_k * 2)
+        # 融合时取top_k*3，为文档多样性平衡和重排序留出余量
+        fused_results = self._reciprocal_rank_fusion(result_lists, top_k * 3)
         _fuse_ms = (time.monotonic() - _fuse_start) * 1000
         logger.debug("RRF fusion completed in %.1fms", _fuse_ms)
+
+        # === 步骤7.5：文档多样性平衡 ===
+        # 确保检索结果覆盖多篇文档，避免单篇文档的chunk占满所有位置
+        # 当一个问题需要多篇文档联合回答时，此步骤保证每篇文档都有代表
+        fused_results = self._balance_document_diversity(fused_results, top_k * 2)
+        logger.debug(
+            "Document diversity balanced: %d results from %d documents",
+            len(fused_results),
+            len(set(r.get("metadata", {}).get("document_id", "unknown") for r in fused_results)),
+        )
 
         # === 步骤8：文档ID过滤 ===
         # 支持按document_id精确过滤和$in批量过滤
@@ -627,14 +637,26 @@ class DeepFusionRetriever(SingletonService):
         per_path_timeout = self._retrieval_timeout_seconds / max(len(futures), 1)
 
         # 等待所有检索任务完成，超时的自动跳过
-        for future in as_completed(futures, timeout=self._retrieval_timeout_seconds):
-            source_name = futures[future]
-            try:
-                result = future.result(timeout=per_path_timeout)
-                if result is not None:
-                    result_lists.append(result)
-            except Exception as e:
-                logger.warning("Parallel retrieval failed for %s: %s", source_name, str(e))
+        try:
+            for future in as_completed(futures, timeout=self._retrieval_timeout_seconds):
+                source_name = futures[future]
+                try:
+                    result = future.result(timeout=per_path_timeout)
+                    if result is not None:
+                        result_lists.append(result)
+                except Exception as e:
+                    logger.warning("Parallel retrieval failed for %s: %s", source_name, str(e))
+        except TimeoutError:
+            logger.warning("Parallel retrieval timed out, collected %d result lists so far", len(result_lists))
+            for future in futures:
+                if future.done():
+                    source_name = futures[future]
+                    try:
+                        result = future.result(timeout=0)
+                        if result is not None and not any(rl[0] == source_name for rl in result_lists):
+                            result_lists.append(result)
+                    except Exception:
+                        pass
 
         return result_lists
 
@@ -754,10 +776,46 @@ class DeepFusionRetriever(SingletonService):
                 filter_metadata=filter_metadata,
             )
             if graphrag_results:
-                return ("graphrag", graphrag_results, weights.get("graphrag", 0.2))
+                normalized = self._normalize_graphrag_results(graphrag_results)
+                return ("graphrag", normalized, weights.get("graphrag", 0.2))
         except Exception as e:
             logger.warning("GraphRAG retrieval failed: %s", str(e))
         return None
+
+    @staticmethod
+    def _normalize_graphrag_results(
+        results: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """将GraphRAG社区检索结果归一化为统一格式
+
+        GraphRAG返回的社区结果字段为community_id/summary/doc_ids，
+        与RRF融合和其他下游环节期望的id/content/metadata格式不一致，
+        需要在此处进行格式转换。
+
+        Args:
+            results: GraphRAG原始检索结果列表
+
+        Returns:
+            归一化后的结果列表，包含id/content/metadata/score/source
+        """
+        normalized = []
+        for r in results:
+            community_id = r.get("community_id", "")
+            normalized.append({
+                "id": f"graphrag_community_{community_id}",
+                "content": r.get("summary", "") or r.get("topic", ""),
+                "metadata": {
+                    "community_id": community_id,
+                    "topic": r.get("topic", ""),
+                    "key_entities": r.get("key_entities", []),
+                    "doc_ids": r.get("doc_ids", []),
+                    "entity_count": r.get("entity_count", 0),
+                    "source_type": "graphrag_community",
+                },
+                "score": r.get("score", 0.0),
+                "source": "graphrag",
+            })
+        return normalized
 
     def _encrypt_content(self, content: str, kb_id: str) -> str:
         """加密文档内容
@@ -814,16 +872,50 @@ class DeepFusionRetriever(SingletonService):
         """向量语义检索
 
         将查询文本向量化后，在向量存储中搜索最相似的文档。
-        用于纠正策略中的补充检索。
+        用于纠正策略中的补充检索。检查降级状态，已降级时跳过。
+        当维度不匹配时，自动检测集合维度并使用正确维度重新生成查询向量。
         """
+        if self._degradation_manager and self._degradation_manager.is_degraded("vector"):
+            return []
         from app.core.tracing import Span
         with Span("retriever.vector_search", attributes={"kb_id": knowledge_base_id}):
             try:
                 query_embedding = self._embedding_manager.get_embedding(query)
-                return self._vector_store.search(
+                results = self._vector_store.search(
                     knowledge_base_id, query_embedding, top_k,
                     filter_metadata=filter_metadata,
                 )
+                if results:
+                    return results
+
+                collection_dim = self._vector_store.get_collection_dimension(knowledge_base_id)
+                if collection_dim is not None and collection_dim != len(query_embedding):
+                    logger.info(
+                        "Dimension mismatch detected: collection=%d, query=%d. "
+                        "Re-embedding query with collection dimension for kb_%s",
+                        collection_dim, len(query_embedding), knowledge_base_id,
+                    )
+                    original_dim = self._embedding_manager._dimension
+                    try:
+                        self._embedding_manager._dimension = collection_dim
+                        adapted_embedding = self._embedding_manager.get_embedding(query)
+                        if len(adapted_embedding) == collection_dim:
+                            results = self._vector_store.search(
+                                knowledge_base_id, adapted_embedding, top_k,
+                                filter_metadata=filter_metadata,
+                            )
+                            if results:
+                                logger.info(
+                                    "Dimension adaptation succeeded for kb_%s, got %d results",
+                                    knowledge_base_id, len(results),
+                                )
+                                return results
+                    except Exception as adapt_err:
+                        logger.warning("Dimension adaptation failed: %s", str(adapt_err))
+                    finally:
+                        self._embedding_manager._dimension = original_dim
+
+                return []
             except Exception as e:
                 logger.error("Vector search failed: %s", str(e))
                 return []
@@ -852,8 +944,10 @@ class DeepFusionRetriever(SingletonService):
         """知识图谱实体关系检索
 
         基于实体关系匹配的检索，适合结构化知识查询。
-        用于纠正策略中的补充检索。
+        用于纠正策略中的补充检索。检查降级状态，已降级时跳过。
         """
+        if self._degradation_manager and self._degradation_manager.is_degraded("kg"):
+            return []
         from app.core.tracing import Span
         with Span("retriever.kg_search", attributes={"kb_id": knowledge_base_id}):
             try:
@@ -877,10 +971,11 @@ class DeepFusionRetriever(SingletonService):
             try:
                 if not self._graphrag_engine:
                     return []
-                return self._graphrag_engine.search_communities(
+                raw_results = self._graphrag_engine.search_communities(
                     knowledge_base_id, query, top_k,
                     filter_metadata=filter_metadata,
                 )
+                return self._normalize_graphrag_results(raw_results) if raw_results else []
             except Exception as e:
                 logger.error("GraphRAG search failed: %s", str(e))
                 return []
@@ -946,7 +1041,13 @@ class DeepFusionRetriever(SingletonService):
         # 遍历每路检索结果，计算RRF分数
         for source_name, results, weight in result_lists:
             for rank, doc in enumerate(results, start=1):
-                doc_id = doc["id"]
+                doc_id = doc.get("id")
+                if not doc_id:
+                    logger.warning(
+                        "RRF fusion: document without 'id' field skipped, source=%s, keys=%s",
+                        source_name, list(doc.keys()),
+                    )
+                    continue
                 # RRF公式：score = weight / (k + rank)
                 rrf_score = weight / (self._rrf_k + rank)
 
@@ -1004,6 +1105,70 @@ class DeepFusionRetriever(SingletonService):
         upper = min(lower + 1, len(sorted_vals) - 1)
         frac = idx - lower
         return sorted_vals[lower] * (1 - frac) + sorted_vals[upper] * frac
+
+    @staticmethod
+    def _balance_document_diversity(
+        results: List[Dict[str, Any]],
+        max_results: int,
+        max_chunks_per_doc: int = 3,
+    ) -> List[Dict[str, Any]]:
+        """文档多样性平衡 - 确保检索结果覆盖多篇文档
+
+        解决的问题：当一篇文档的多个chunk与查询高度相关时，
+        它们会占满所有检索位置，导致其他文档的相关chunk被挤掉。
+        对于需要多篇文档联合回答的问题，这会导致答案不完整。
+
+        算法：轮询分配法
+        1. 按文档ID分组，每组内按分数排序
+        2. 轮询从每个文档组中取1个chunk，直到达到max_results
+        3. 每个文档最多取max_chunks_per_doc个chunk
+        4. 优先取分数高的chunk
+
+        效果：假设top_k=5，有3篇文档的chunk被检索到，
+        分配结果可能是：文档A 2个 + 文档B 2个 + 文档C 1个，
+        而不是文档A 5个 + 文档B 0个 + 文档C 0个。
+
+        Args:
+            results: RRF融合后的结果列表（已按分数降序排列）
+            max_results: 最终保留的最大结果数
+            max_chunks_per_doc: 每篇文档最多保留的chunk数
+
+        Returns:
+            平衡后的结果列表
+        """
+        if not results or max_results <= 0:
+            return results
+
+        doc_groups: Dict[str, List[Dict[str, Any]]] = {}
+        for r in results:
+            doc_id = r.get("metadata", {}).get("document_id", "unknown")
+            if doc_id not in doc_groups:
+                doc_groups[doc_id] = []
+            doc_groups[doc_id].append(r)
+
+        for doc_id in doc_groups:
+            doc_groups[doc_id].sort(key=lambda x: x.get("score", 0), reverse=True)
+
+        balanced = []
+        doc_ids = list(doc_groups.keys())
+        doc_pick_count: Dict[str, int] = {did: 0 for did in doc_ids}
+        active_docs = list(doc_ids)
+
+        while len(balanced) < max_results and active_docs:
+            next_active = []
+            for doc_id in active_docs:
+                if len(balanced) >= max_results:
+                    break
+                picked = doc_pick_count[doc_id]
+                if picked < max_chunks_per_doc and picked < len(doc_groups[doc_id]):
+                    balanced.append(doc_groups[doc_id][picked])
+                    doc_pick_count[doc_id] += 1
+                    next_active.append(doc_id)
+            if not next_active:
+                break
+            active_docs = next_active
+
+        return balanced
 
     @staticmethod
     def _get_dynamic_weights(query: str, use_graphrag: bool = True) -> Dict[str, float]:
@@ -1142,17 +1307,6 @@ class DeepFusionRetriever(SingletonService):
                 filter_metadata=filter_metadata,
             )
 
-            # 纠正后再次评估（如果LLM调用次数未达上限）
-            if llm_call_count < self._self_rag_max_llm_calls:
-                final_score, final_reason = self._evaluate_relevance(query, current_results)
-                llm_call_count += 1
-                logger.info(
-                    "Self-RAG post-correction evaluation: score=%.2f, reason=%s, llm_calls=%d",
-                    final_score, final_reason, llm_call_count,
-                )
-                if final_score >= self._relevance_threshold:
-                    return current_results
-
         logger.info(
             "Self-RAG completed after %d rounds, %d LLM calls: returning current results",
             self._max_correction_rounds, llm_call_count,
@@ -1227,12 +1381,13 @@ class DeepFusionRetriever(SingletonService):
                 "用户查询：{query}\n\n"
                 "检索结果：\n{docs}\n\n"
                 "请从以下维度评估：\n"
-                "1. 语义相关性：检索文档是否与查询主题相关(0-1分)\n"
-                "2. 信息充分性：检索文档是否包含足够信息回答问题(0-1分)\n"
+                "1. 语义相关性：检索文档是否与查询主题相关(0-1分)。只要文档涉及查询所涉及的主题或关键词，就应给出较高分数\n"
+                "2. 信息有用性：检索文档是否包含对回答问题有帮助的信息(0-1分)。即使只包含部分相关细节，也应给予一定分数\n"
                 "3. 内容可信度：检索文档内容是否自洽(0-1分)\n\n"
+                "注意：检索结果是文档片段，不要求完整回答问题。只要包含与问题相关的信息即可给予较高分数。\n\n"
                 "请按以下格式输出(不要输出其他内容)：\n"
                 "相关性:0.X\n"
-                "充分性:0.X\n"
+                "有用性:0.X\n"
                 "可信度:0.X\n"
                 "综合:0.X\n"
                 "原因:一句话说明"
@@ -1283,7 +1438,7 @@ class DeepFusionRetriever(SingletonService):
         else:
             # 没有"综合"分数，取三个维度的平均值
             scores = []
-            for dim in ["相关性", "充分性", "可信度"]:
+            for dim in ["相关性", "有用性", "充分性", "可信度"]:
                 dim_match = re.search(rf"{dim}\s*[:：]\s*([0-1]?\.\d+)", content)
                 if dim_match:
                     scores.append(float(dim_match.group(1)))

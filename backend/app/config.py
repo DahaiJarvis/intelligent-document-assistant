@@ -128,7 +128,7 @@ class Config:
     DASHSCOPE_API_KEY = os.environ.get("DASHSCOPE_API_KEY", "")
     DASHSCOPE_MODEL_NAME = os.environ.get("DASHSCOPE_MODEL_NAME", "qwen-plus")
     DASHSCOPE_EMBEDDING_MODEL = os.environ.get(
-        "DASHSCOPE_EMBEDDING_MODEL", "text-embedding-v2"
+        "DASHSCOPE_EMBEDDING_MODEL", "text-embedding-v3"
     )
 
     # LLM供应商选择和降级配置

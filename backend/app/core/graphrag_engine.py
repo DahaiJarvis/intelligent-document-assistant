@@ -677,6 +677,30 @@ class GraphRAGEngine(SingletonService):
 
         return stats
 
+    def search(
+        self,
+        knowledge_base_id: str,
+        query: str,
+        top_k: int = 5,
+        filter_metadata: Optional[Dict] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        GraphRAG检索入口方法
+
+        对外统一接口，委托给search_communities实现。
+        与RetrievalStrategy调用接口保持一致。
+
+        Args:
+            knowledge_base_id: 知识库ID
+            query: 查询文本
+            top_k: 返回最相关的K个社区
+            filter_metadata: 元数据过滤条件
+
+        Returns:
+            社区检索结果列表
+        """
+        return self.search_communities(knowledge_base_id, query, top_k, filter_metadata=filter_metadata)
+
     def search_communities(
         self,
         knowledge_base_id: str,

@@ -1,0 +1,187 @@
+prompt_id: evaluation.retrieval_metrics
+name: "检索评估指标集"
+description: "无标注数据场景下的检索质量评估Prompt，包含批量相关性判断+分档评分、批量Recall评估"
+version: "2.0.0"
+default_variant: "batch_judge_and_score"
+template: |
+  对以下文档与用户查询的相关性进行评估。
+
+  用户查询: {{query}}
+
+  {{docs_text}}
+  评估标准：
+  - relevant: 该文档是否包含与查询直接相关的信息（true/false）
+  - score: 相关性分档（0=不相关, 1=部分相关, 2=高度相关）
+
+  严格按以下JSON格式回复，不要输出其他内容：
+  {"documents": [{"index": 1, "relevant": true/false, "score": 0/1/2}, ...]}
+variables:
+  - name: query
+    description: "用户查询"
+    required: true
+  - name: docs_text
+    description: "文档列表文本"
+    required: true
+  - name: doc_count
+    description: "文档数量"
+    required: true
+tags:
+  - evaluation
+  - retrieval
+variants:
+  batch_judge_and_score:
+    description: "批量相关性判断+分档评分（1次LLM调用覆盖Precision@K/MRR/NDCG）"
+    template: |
+      对以下{{doc_count}}个文档与用户查询的相关性进行评估。
+
+      用户查询: {{query}}
+
+      {{docs_text}}
+      评估标准：
+      - relevant: 该文档是否包含与查询直接相关的信息
+        - true: 文档包含直接回答或解释查询的信息
+        - false: 文档与查询主题无关，或仅提及关键词但无实质内容
+      - score: 相关性分档
+        - 0 = 不相关：文档与查询完全无关
+        - 1 = 部分相关：文档包含部分相关信息，但不足以直接回答查询
+        - 2 = 高度相关：文档直接回答了查询或提供了关键信息
+
+      严格按以下JSON格式回复，不要输出其他内容：
+      {"documents": [{"index": 1, "relevant": true, "score": 2}, {"index": 2, "relevant": false, "score": 0}, ...]}
+    variables:
+      - name: query
+        description: "用户查询"
+        required: true
+      - name: docs_text
+        description: "文档列表文本（格式：[文档1]: 内容\\n[文档2]: 内容\\n...）"
+        required: true
+      - name: doc_count
+        description: "文档数量"
+        required: true
+  batch_recall_evaluate:
+    description: "批量Recall评估（1次LLM调用覆盖关键信息点提取+覆盖检查）"
+    template: |
+      评估检索结果对用户问题的信息覆盖程度。
+
+      用户问题: {{query}}
+
+      检索结果:
+      {{context_text}}
+
+      请完成以下两步评估：
+      1. 列出回答该问题需要涉及的3-8个关键信息点
+      2. 判断每个信息点是否被检索结果覆盖
+
+      判断标准：
+      - 覆盖(covered=true)：检索结果中包含能支撑该信息点的具体内容
+      - 未覆盖(covered=false)：检索结果中没有与该信息点相关的内容
+
+      要求：
+      - 每个信息点应该是回答该问题不可或缺的关键内容
+      - 信息点之间应该相互独立，不重叠
+      - 信息点应该具体，不要过于笼统
+
+      严格按以下JSON格式回复，不要输出其他内容：
+      {"key_points": [{"point": "信息点描述", "covered": true}, {"point": "信息点描述", "covered": false}, ...]}
+    variables:
+      - name: query
+        description: "用户查询"
+        required: true
+      - name: context_text
+        description: "检索上下文文本"
+        required: true
+  relevance_judgment:
+    description: "相关性二分类判断（单文档，已弃用，保留兼容）"
+    template: |
+      判断以下文档是否与用户查询相关。
+
+      用户查询: {{query}}
+      文档[{{index}}]内容: {{content}}
+
+      判断标准：
+      - 相关：文档包含直接回答或解释查询的信息
+      - 不相关：文档与查询主题无关，或仅提及查询关键词但无实质内容
+
+      严格按以下JSON格式回复，不要输出其他内容：
+      {"relevant": true/false, "reason": "简短理由"}
+    variables:
+      - name: query
+        description: "用户查询"
+        required: true
+      - name: content
+        description: "文档内容"
+        required: true
+      - name: index
+        description: "文档序号"
+        required: false
+  relevance_scoring:
+    description: "相关性分档评分(0/1/2)（单文档，已弃用，保留兼容）"
+    template: |
+      对以下文档与用户查询的相关性进行分档评分。
+
+      用户查询: {{query}}
+      文档[{{index}}]内容: {{content}}
+
+      评分标准：
+      0 = 不相关：文档与查询完全无关
+      1 = 部分相关：文档包含部分相关信息，但不足以直接回答查询
+      2 = 高度相关：文档直接回答了查询或提供了关键信息
+
+      严格按以下JSON格式回复，不要输出其他内容：
+      {"score": 0/1/2, "reason": "简短理由"}
+    variables:
+      - name: query
+        description: "用户查询"
+        required: true
+      - name: content
+        description: "文档内容"
+        required: true
+      - name: index
+        description: "文档序号"
+        required: false
+  key_points_extraction:
+    description: "提取回答查询所需的关键信息点（已弃用，保留兼容）"
+    template: |
+      列出回答以下问题需要涉及的关键信息点（3-8个）。
+
+      问题: {{query}}
+
+      要求：
+      - 每个信息点应该是回答该问题不可或缺的关键内容
+      - 信息点之间应该相互独立，不重叠
+      - 信息点应该具体，不要过于笼统
+
+      严格按以下JSON格式回复，不要输出其他内容：
+      {"key_points": ["信息点1", "信息点2", ...]}
+    variables:
+      - name: query
+        description: "用户查询"
+        required: true
+  coverage_check:
+    description: "检查检索上下文对关键信息点的覆盖情况（已弃用，保留兼容）"
+    template: |
+      检查以下检索上下文覆盖了哪些关键信息点。
+
+      问题: {{query}}
+      关键信息点:
+      {{points_str}}
+
+      检索上下文:
+      {{context_text}}
+
+      判断标准：
+      - 覆盖：上下文中包含能够支撑该信息点的具体内容
+      - 未覆盖：上下文中没有与该信息点相关的内容，或仅有模糊提及
+
+      严格按以下JSON格式回复，不要输出其他内容：
+      {"covered_points": ["被覆盖的信息点1", ...], "uncovered_points": ["未覆盖的信息点1", ...]}
+    variables:
+      - name: query
+        description: "用户查询"
+        required: true
+      - name: context_text
+        description: "检索上下文文本"
+        required: true
+      - name: points_str
+        description: "关键信息点列表文本"
+        required: true

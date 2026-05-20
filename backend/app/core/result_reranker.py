@@ -643,21 +643,8 @@ class ResultReranker(SingletonService):
         计算两个文档的相似度（用于MMR的多样性计算）
 
         计算策略：
-        1. 优先使用嵌入余弦相似度（语义级）
-           - 通过EmbeddingManager获取文档向量
-           - 计算余弦相似度
-           - 能捕获语义层面的相似性
-
+        1. 优先使用嵌入余弦相似度（语义级），复用helpers.cosine_similarity
         2. 降级到Jaccard相似度（词级）
-           - 嵌入不可用时使用
-           - 基于词集合的交集/并集
-           - 仅匹配字面词汇，无法捕获语义
-
-        余弦相似度公式：
-        cos(θ) = (A·B) / (|A|*|B|)
-
-        Jaccard相似度公式：
-        J(A,B) = |A∩B| / |A∪B|
 
         Args:
             doc1: 文档1内容
@@ -666,35 +653,22 @@ class ResultReranker(SingletonService):
         Returns:
             相似度分数 [0.0, 1.0]，1.0表示完全相同
         """
-        # 策略1：尝试使用嵌入余弦相似度（语义级）
         try:
             from app.core.embedding_manager import EmbeddingManager
-            # 获取EmbeddingManager单例
+            from app.utils.helpers import cosine_similarity
+
             em = EmbeddingManager.get_instance()
-            # 获取两个文档的向量表示（截断到512字符避免过长）
             vec1 = em.get_embedding(doc1[:512])
             vec2 = em.get_embedding(doc2[:512])
-            
-            # 检查向量是否有效
+
             if vec1 and vec2 and len(vec1) == len(vec2):
-                # 计算点积（分子）
-                dot = sum(a * b for a, b in zip(vec1, vec2))
-                # 计算向量的模（分母）
-                norm1 = sum(a * a for a in vec1) ** 0.5
-                norm2 = sum(b * b for b in vec2) ** 0.5
-                # 计算余弦相似度
-                if norm1 > 0 and norm2 > 0:
-                    return dot / (norm1 * norm2)
+                return cosine_similarity(vec1, vec2)
         except Exception:
-            # 嵌入不可用，降级到Jaccard相似度
             pass
 
-        # 策略2：Jaccard相似度（词级）
-        # 空文档检查
         if not doc1 or not doc2:
             return 0.0
 
-        # 将文档转换为小写词集合
         set1 = set(doc1.lower().split())
         set2 = set(doc2.lower().split())
 
