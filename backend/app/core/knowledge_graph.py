@@ -952,17 +952,62 @@ class KnowledgeGraph(SingletonService):
     def _load_doc_contents_from_vector_store(
         self, knowledge_base_id: str, doc_ids: List[str]
     ) -> Dict[str, str]:
-        """从VectorStore按需加载文档原文，避免在图谱中冗余存储"""
+        """从VectorStore按需加载文档原文，避免在图谱中冗余存储
+
+        加载后自动进行解密处理，确保返回明文内容。
+        当加密服务启用时，向量库中存储的是加密内容，需要解密后才能使用。
+        """
         if not doc_ids:
             return {}
         try:
             from app.core.vector_store import VectorStore
             vs = VectorStore.get_instance()
             docs = vs.get_documents_by_ids(knowledge_base_id, doc_ids)
+
+            # 对加密内容进行解密
+            docs = self._decrypt_doc_contents(docs, knowledge_base_id)
+
             return {d.get("id", ""): d.get("content", "") for d in docs if d.get("content")}
         except Exception as e:
             logger.warning("Failed to load doc contents from vector store: %s", str(e))
             return {}
+
+    def _decrypt_doc_contents(
+        self, docs: List[Dict[str, Any]], kb_id: str
+    ) -> List[Dict[str, Any]]:
+        """对从向量库加载的文档内容进行解密
+
+        通过DeepFusionRetriever获取加密服务实例，与检索路径保持一致的解密逻辑。
+        解密失败时保留原始内容并记录警告日志，不影响后续处理。
+
+        Args:
+            docs: 从向量库加载的文档列表
+            kb_id: 知识库ID，用作解密密钥的派生参数
+
+        Returns:
+            解密后的文档列表
+        """
+        try:
+            from app.core.deep_fusion_retriever import DeepFusionRetriever
+            retriever = DeepFusionRetriever.get_instance()
+            encryption_service = getattr(retriever, '_encryption_service', None)
+        except Exception:
+            encryption_service = None
+
+        if not encryption_service or not docs:
+            return docs
+
+        decrypted = []
+        for doc_data in docs:
+            item = dict(doc_data)
+            content = item.get("content", "")
+            if content:
+                try:
+                    item["content"] = encryption_service.decrypt_text(content, kb_id=kb_id)
+                except Exception as e:
+                    logger.warning("KG doc content decryption failed: %s", str(e))
+            decrypted.append(item)
+        return decrypted
 
     def _extract_entities_enhanced(self, text: str) -> List[Dict]:
         """

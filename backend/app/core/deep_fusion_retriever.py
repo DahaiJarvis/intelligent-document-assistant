@@ -479,14 +479,22 @@ class DeepFusionRetriever(SingletonService):
         _fuse_ms = (time.monotonic() - _fuse_start) * 1000
         logger.debug("RRF fusion completed in %.1fms", _fuse_ms)
 
-        # === 步骤7.5：文档多样性平衡 ===
+        # === 步骤7.5：文档多样性平衡（三阶段混合分配）===
         # 确保检索结果覆盖多篇文档，避免单篇文档的chunk占满所有位置
         # 当一个问题需要多篇文档联合回答时，此步骤保证每篇文档都有代表
-        fused_results = self._balance_document_diversity(fused_results, top_k * 2)
+        # 采用"分数优先+多样性保障"策略，避免低分chunk挤占高分chunk名额
+        _diversity_before = len(fused_results)
+        _doc_count_before = len(set(r.get("metadata", {}).get("document_id", "unknown") for r in fused_results))
+        fused_results = self._balance_document_diversity(
+            fused_results, top_k * 2, max_chunks_per_doc=None
+        )
+        _doc_count_after = len(set(r.get("metadata", {}).get("document_id", "unknown") for r in fused_results))
         logger.debug(
-            "Document diversity balanced: %d results from %d documents",
+            "Document diversity balanced (3-phase hybrid): %d→%d results, %d→%d documents covered",
+            _diversity_before,
             len(fused_results),
-            len(set(r.get("metadata", {}).get("document_id", "unknown") for r in fused_results)),
+            _doc_count_before,
+            _doc_count_after,
         )
 
         # === 步骤8：文档ID过滤 ===
@@ -1110,7 +1118,9 @@ class DeepFusionRetriever(SingletonService):
     def _balance_document_diversity(
         results: List[Dict[str, Any]],
         max_results: int,
-        max_chunks_per_doc: int = 3,
+        max_chunks_per_doc: Optional[int] = None,
+        priority_ratio: float = 0.6,
+        min_score_ratio: float = 0.3,
     ) -> List[Dict[str, Any]]:
         """文档多样性平衡 - 确保检索结果覆盖多篇文档
 
@@ -1118,20 +1128,25 @@ class DeepFusionRetriever(SingletonService):
         它们会占满所有检索位置，导致其他文档的相关chunk被挤掉。
         对于需要多篇文档联合回答的问题，这会导致答案不完整。
 
-        算法：轮询分配法
-        1. 按文档ID分组，每组内按分数排序
-        2. 轮询从每个文档组中取1个chunk，直到达到max_results
-        3. 每个文档最多取max_chunks_per_doc个chunk
-        4. 优先取分数高的chunk
+        算法：三阶段混合分配法（Score-Priority Hybrid Allocation）
+        Phase 1 - 优先分配（priority_ratio比例名额）：
+            按全局分数从高到低取，每文档不超过max_chunks_per_doc
+        Phase 2 - 多样性分配（确保覆盖）：
+            对Phase1中尚未出现的文档，取其最高分chunk（需满足分数阈值）
+        Phase 3 - 填充分配（剩余名额）：
+            继续按全局分数从高到低取，补满剩余位置
 
         效果：假设top_k=5，有3篇文档的chunk被检索到，
-        分配结果可能是：文档A 2个 + 文档B 2个 + 文档C 1个，
+        分配结果可能是：文档A 3个 + 文档B 1个 + 文档C 1个，
         而不是文档A 5个 + 文档B 0个 + 文档C 0个。
+        同时与纯轮询相比，A的高分chunk不会被B/C的低分chunk挤占。
 
         Args:
             results: RRF融合后的结果列表（已按分数降序排列）
             max_results: 最终保留的最大结果数
-            max_chunks_per_doc: 每篇文档最多保留的chunk数
+            max_chunks_per_doc: 每篇文档最多保留的chunk数，None表示自适应计算
+            priority_ratio: 优先分配阶段占比，默认0.6（60%名额）
+            min_score_ratio: 多样性分配阶段最低分数比例，默认0.3（低于全局最高分30%的文档不参与多样性分配）
 
         Returns:
             平衡后的结果列表
@@ -1139,6 +1154,7 @@ class DeepFusionRetriever(SingletonService):
         if not results or max_results <= 0:
             return results
 
+        # --- 第0步：按文档ID分组，组内按分数降序 ---
         doc_groups: Dict[str, List[Dict[str, Any]]] = {}
         for r in results:
             doc_id = r.get("metadata", {}).get("document_id", "unknown")
@@ -1149,24 +1165,66 @@ class DeepFusionRetriever(SingletonService):
         for doc_id in doc_groups:
             doc_groups[doc_id].sort(key=lambda x: x.get("score", 0), reverse=True)
 
-        balanced = []
-        doc_ids = list(doc_groups.keys())
-        doc_pick_count: Dict[str, int] = {did: 0 for did in doc_ids}
-        active_docs = list(doc_ids)
+        # 单文档场景：无需多样性平衡，直接截断
+        if len(doc_groups) <= 1:
+            sole_doc_id = list(doc_groups.keys())[0]
+            return doc_groups[sole_doc_id][:max_results]
 
-        while len(balanced) < max_results and active_docs:
-            next_active = []
-            for doc_id in active_docs:
-                if len(balanced) >= max_results:
-                    break
-                picked = doc_pick_count[doc_id]
-                if picked < max_chunks_per_doc and picked < len(doc_groups[doc_id]):
-                    balanced.append(doc_groups[doc_id][picked])
-                    doc_pick_count[doc_id] += 1
-                    next_active.append(doc_id)
-            if not next_active:
+        # --- 自适应计算max_chunks_per_doc ---
+        if max_chunks_per_doc is None:
+            num_docs = len(doc_groups)
+            if num_docs <= 2:
+                max_chunks_per_doc = max_results
+            elif num_docs <= 5:
+                max_chunks_per_doc = max(3, max_results // num_docs + 1)
+            else:
+                max_chunks_per_doc = max(2, max_results // num_docs + 1)
+
+        # --- 构建全局分数排序列表，用于Phase1和Phase3 ---
+        all_sorted: List[Dict[str, Any]] = sorted(
+            results, key=lambda x: x.get("score", 0), reverse=True
+        )
+
+        # --- 计算分数阈值（用于Phase2过滤无关文档）---
+        max_score = all_sorted[0].get("score", 0) if all_sorted else 0
+        score_threshold = max_score * min_score_ratio
+
+        # --- Phase 1：优先分配 - 按全局分数取priority_ratio比例名额 ---
+        priority_slots = max(1, int(max_results * priority_ratio))
+        doc_pick_count: Dict[str, int] = {did: 0 for did in doc_groups}
+        balanced: List[Dict[str, Any]] = []
+        selected_ids: set = set()
+
+        for r in all_sorted:
+            if len(balanced) >= priority_slots:
                 break
-            active_docs = next_active
+            doc_id = r.get("metadata", {}).get("document_id", "unknown")
+            if doc_pick_count[doc_id] < max_chunks_per_doc:
+                balanced.append(r)
+                doc_pick_count[doc_id] += 1
+                selected_ids.add(doc_id)
+
+        # --- Phase 2：多样性分配 - 确保每篇相关文档至少1个chunk ---
+        for doc_id, chunks in doc_groups.items():
+            if len(balanced) >= max_results:
+                break
+            if doc_id in selected_ids:
+                continue
+            # 分数过滤：低于阈值的文档视为与查询不相关，不参与多样性分配
+            if chunks[0].get("score", 0) < score_threshold:
+                continue
+            balanced.append(chunks[0])
+            doc_pick_count[doc_id] += 1
+            selected_ids.add(doc_id)
+
+        # --- Phase 3：填充分配 - 按全局分数补满剩余名额 ---
+        for r in all_sorted:
+            if len(balanced) >= max_results:
+                break
+            doc_id = r.get("metadata", {}).get("document_id", "unknown")
+            if doc_pick_count[doc_id] < max_chunks_per_doc and r not in balanced:
+                balanced.append(r)
+                doc_pick_count[doc_id] += 1
 
         return balanced
 

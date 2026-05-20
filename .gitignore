@@ -3,6 +3,7 @@ data/
 inter/
 docs/
 newDocs/
+.codeBuddy/
 
 # Python
 __pycache__/

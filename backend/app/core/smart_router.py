@@ -846,6 +846,8 @@ class SmartRouter:
                 has_degradation, all_results = self._filter_degradation_marker(all_results)
                 all_results.sort(key=lambda x: x.get("score", 0), reverse=True)
                 sources = all_results[:10]
+                # 对检索结果进行内容质量检测，标记加密残留和乱码
+                sources = self._detect_sources_quality(sources)
                 context = "\n\n".join(
                     f"[来源{i+1}] {r.get('content', '')}" for i, r in enumerate(sources)
                 )
@@ -904,9 +906,13 @@ class SmartRouter:
             vector_id_to_chunk_index = {c.vector_id: c.chunk_index for c in chunks if c.vector_id}
             doc_contents.sort(key=lambda d: vector_id_to_chunk_index.get(d.get("id", ""), 0))
 
+            # 对从向量库直接加载的内容进行解密（与检索路径保持一致）
+            kb_id = chunks[0].knowledge_base_id
+            decrypted_contents = self._decrypt_loaded_contents(doc_contents, kb_id)
+
             sources = []
             context_parts = []
-            for i, doc_data in enumerate(doc_contents):
+            for i, doc_data in enumerate(decrypted_contents):
                 content = doc_data.get("content", "")
                 if not content:
                     continue
@@ -922,6 +928,9 @@ class SmartRouter:
             if not context_parts:
                 return None
 
+            # 对直接加载的结果进行内容质量检测
+            sources = self._detect_sources_quality(sources)
+
             logger.info(
                 "Direct loaded %d chunks for documents: %s",
                 len(context_parts), document_ids,
@@ -933,6 +942,59 @@ class SmartRouter:
         except Exception as e:
             logger.error("Direct load document chunks failed: %s", str(e))
             return None
+
+    def _decrypt_loaded_contents(
+        self, doc_contents: List[Dict[str, Any]], kb_id: str
+    ) -> List[Dict[str, Any]]:
+        """
+        对从向量库直接加载的内容进行解密
+
+        当启用加密时，向量库中存储的是加密内容，直接加载的文档chunk
+        需要经过解密才能用于LLM生成和前端展示。该方法与检索路径中的
+        _decrypt_results保持一致的解密逻辑。
+
+        Args:
+            doc_contents: 从向量库加载的文档内容列表
+            kb_id: 知识库ID，用作解密密钥的派生参数
+
+        Returns:
+            解密后的文档内容列表
+        """
+        encryption_service = getattr(self._retriever, '_encryption_service', None)
+        if not encryption_service or not doc_contents:
+            return doc_contents
+
+        decrypted = []
+        for doc_data in doc_contents:
+            item = dict(doc_data)
+            content = item.get("content", "")
+            if content:
+                try:
+                    item["content"] = encryption_service.decrypt_text(content, kb_id=kb_id)
+                except Exception as e:
+                    logger.warning("Direct load content decryption failed: %s", str(e))
+            decrypted.append(item)
+        return decrypted
+
+    def _detect_sources_quality(self, sources: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """
+        对检索结果进行内容质量检测
+
+        检测加密残留和PDF乱码等异常内容，在metadata中添加
+        content_quality标记，供前端展示友好提示。
+
+        Args:
+            sources: 检索结果列表
+
+        Returns:
+            添加了质量标签的检索结果列表
+        """
+        try:
+            from app.core.content_quality_detector import ContentQualityDetector
+            return ContentQualityDetector.detect_sources_quality(sources)
+        except Exception as e:
+            logger.warning("Content quality detection failed: %s", str(e))
+            return sources
 
     def _rewrite_query_with_context(self, query: str, session_id: Optional[str]) -> Optional[str]:
         """

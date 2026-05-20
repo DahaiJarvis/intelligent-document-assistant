@@ -343,6 +343,14 @@
             第 {{ sourcePreviewMeta.chunk_index + 1 }} 段
           </span>
         </div>
+        <el-alert
+          v-if="sourcePreviewQuality !== 'normal'"
+          :title="sourcePreviewQualityTip"
+          type="warning"
+          :closable="false"
+          show-icon
+          class="source-quality-alert"
+        />
         <div class="source-preview-text" v-html="renderMarkdown(sourcePreviewContent)"></div>
       </div>
     </el-dialog>
@@ -413,6 +421,22 @@ const sourcePreviewVisible = ref(false)
 const sourcePreviewTitle = ref('')
 const sourcePreviewContent = ref('')
 const sourcePreviewMeta = ref(null)
+const sourcePreviewQuality = ref('normal')
+
+// 根据内容质量等级生成提示文案
+const sourcePreviewQualityTip = computed(() => {
+  const quality = sourcePreviewQuality.value
+  if (quality === 'encrypted') {
+    return '该内容可能未正确解密，显示的文本为加密数据，请联系管理员检查加密配置'
+  }
+  if (quality === 'garbled') {
+    return '该内容可能存在编码异常（如PDF字体解析问题），部分文字无法正常显示'
+  }
+  if (quality === 'suspicious') {
+    return '该内容可能存在显示异常，实际内容与展示内容可能不一致'
+  }
+  return ''
+})
 
 const feedbackDialogVisible = ref(false)
 const feedbackReason = ref('')
@@ -776,6 +800,11 @@ function handleSourceClick(src, index) {
     chapter_title: chapter,
     chunk_index: chunkIndex,
   }
+
+  // 提取内容质量检测结果
+  const contentQuality = meta.content_quality || {}
+  sourcePreviewQuality.value = contentQuality.quality || 'normal'
+
   sourcePreviewVisible.value = true
 }
 
@@ -1826,6 +1855,10 @@ async function submitNegativeFeedback() {
 
 .source-preview-meta .meta-item .el-icon {
   font-size: 13px;
+}
+
+.source-quality-alert {
+  margin-bottom: 12px;
 }
 
 .source-preview-text {
