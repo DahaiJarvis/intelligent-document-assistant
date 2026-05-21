@@ -516,8 +516,12 @@ class QAService:
                 "unsupported_claims": list,
             }
         """
-        if not answer or not context or not context.strip():
-            return {"passed": True, "faithfulness": 0.0, "hallucination_rate": 0.0, "action": "pass", "unsupported_claims": []}
+        if not answer or not answer.strip():
+            return {"passed": False, "faithfulness": 0.0, "hallucination_rate": 1.0, "action": "block_and_alert", "unsupported_claims": []}
+
+        if not context or not context.strip():
+            logger.warning("Quick verify: no context provided, answer may be hallucinated")
+            return {"passed": False, "faithfulness": 0.0, "hallucination_rate": 1.0, "action": "block_and_alert", "unsupported_claims": []}
 
         try:
             from app.core.answer_verifier import AnswerVerifier
@@ -527,7 +531,7 @@ class QAService:
                 query=query,
                 answer=answer,
                 context=context,
-                max_tier="tier1",
+                max_tier="tier2",
             )
 
             hallucination_rate = result.get("hallucination_rate", 0.0)
@@ -544,8 +548,8 @@ class QAService:
                 "unsupported_claims": result.get("unsupported_claims", []),
             }
         except Exception as e:
-            logger.warning("同步快速验证失败，放行: %s", str(e))
-            return {"passed": True, "faithfulness": 0.0, "hallucination_rate": 0.0, "action": "pass", "unsupported_claims": []}
+            logger.warning("同步快速验证异常，保守拦截: %s", str(e))
+            return {"passed": False, "faithfulness": 0.0, "hallucination_rate": 0.5, "action": "flag_for_review", "unsupported_claims": []}
 
     @staticmethod
     def _attempt_regenerate(
@@ -801,6 +805,12 @@ class QAService:
                 result["response"] = regenerated
                 response_text = regenerated
                 logger.info("同步验证触发重生成成功，使用重生成答案")
+            else:
+                if verify_result["action"] == "block_and_alert":
+                    fallback_msg = "抱歉，基于当前检索到的参考资料，无法给出准确回答。建议您尝试换一种方式提问，或确认知识库中是否包含相关文档。"
+                    result["response"] = fallback_msg
+                    response_text = fallback_msg
+                    logger.warning("重生成失败且幻觉率极高，使用兜底回复替代原始答案")
 
         sources_json = json.dumps(result.get("sources", []), ensure_ascii=False)
         retrieval_source_types = list(set(
@@ -819,13 +829,17 @@ class QAService:
         db.session.add(assistant_message)
 
         if result.get("token_count", 0) > 0:
+            completion_tokens = result.get("token_count", 0)
+            # 基于completion_tokens估算prompt_tokens
+            # RAG场景中prompt包含检索上下文，通常约为completion的2-3倍
+            estimated_prompt_tokens = int(completion_tokens * 2.5)
             token_usage = TokenUsage(
                 user_id=user_id,
                 session_id=session_id,
                 model_name=current_app.config.get("DASHSCOPE_MODEL_NAME", "qwen-plus"),
-                prompt_tokens=0,
-                completion_tokens=result.get("token_count", 0),
-                total_tokens=result.get("token_count", 0),
+                prompt_tokens=estimated_prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=estimated_prompt_tokens + completion_tokens,
                 request_type=result.get("route_type", "qa"),
             )
             db.session.add(token_usage)
@@ -909,6 +923,7 @@ class QAService:
         sources = []
         stream_context = ""
         stream_error = False
+        content_already_streamed = False  # 标记是否已向前端流式推送过content
 
         yield {"type": "thinking", "data": {"step": "retrieval", "text": "正在检索相关文档..."}}
 
@@ -926,6 +941,12 @@ class QAService:
                 event_data = event.get("data", {})
 
                 if event_type == "route":
+                    # 从route事件中提前获取意图，用于判断后续content是否需要缓冲
+                    intent = event_data.get("intent", "")
+                    if intent in ("tool_call",):
+                        route_type = "agent"
+                    elif intent == "chitchat":
+                        route_type = "chitchat"
                     yield event
                 elif event_type == "sources":
                     sources = event_data if isinstance(event_data, list) else []
@@ -937,8 +958,15 @@ class QAService:
                         yield {"type": "thinking", "data": {"step": "retrieval_done", "text": "正在基于已有知识生成答案..."}}
                     yield event
                 elif event_type == "content":
-                    text = event_data.get("text", "")
-                    full_response += text
+                    # RAG路径的content在验证后统一输出，先缓存不推送
+                    # Agent和Chitchat路径的content直接推送（无需验证）
+                    if route_type == "rag":
+                        full_response += event_data.get("text", "")
+                    else:
+                        text = event_data.get("text", "")
+                        full_response += text
+                        yield event
+                        content_already_streamed = True
                 elif event_type == "done":
                     route_type = event_data.get("route_type", route_type)
                     done_sources = event_data.get("sources")
@@ -949,6 +977,9 @@ class QAService:
                             yield {"type": "thinking", "data": {"step": "retrieval_done", "text": f"检索到{source_count}个相关片段，正在生成答案..."}}
                     if event_data.get("context"):
                         stream_context = event_data["context"]
+                    # Agent/Chitchat路径直接转发done事件
+                    if route_type in ("agent", "chitchat") and content_already_streamed:
+                        yield event
                 elif event_type == "error":
                     stream_error = True
                     yield event
@@ -969,6 +1000,7 @@ class QAService:
 
         final_answer = filtered_full_response
 
+        # RAG路径：验证后统一输出content，避免原始答案+重生成答案重复展示
         if route_type == "rag" and stream_context and filtered_full_response:
             yield {"type": "thinking", "data": {"step": "verification", "text": "正在验证答案准确性..."}}
 
@@ -995,12 +1027,19 @@ class QAService:
                 if regenerated and len(regenerated) > 20:
                     final_answer = regenerated
                     logger.info("流式验证触发重生成成功，使用重生成答案")
+                else:
+                    if verify_result["action"] == "block_and_alert":
+                        final_answer = "抱歉，基于当前检索到的参考资料，无法给出准确回答。建议您尝试换一种方式提问，或确认知识库中是否包含相关文档。"
+                        logger.warning("流式重生成失败且幻觉率极高，使用兜底回复替代原始答案")
             else:
                 yield {"type": "thinking", "data": {"step": "verified", "text": "答案验证通过，正在输出..."}}
 
-        chunk_size = 4
-        for i in range(0, len(final_answer), chunk_size):
-            yield {"type": "content", "data": {"text": final_answer[i:i + chunk_size]}}
+        # RAG路径：验证后统一流式输出最终答案
+        # Agent/Chitchat路径：content已在上方直接推送，此处不重复输出
+        if not content_already_streamed:
+            chunk_size = 4
+            for i in range(0, len(final_answer), chunk_size):
+                yield {"type": "content", "data": {"text": final_answer[i:i + chunk_size]}}
 
         yield {"type": "done", "data": {"route_type": route_type, "sources": sources}}
 
@@ -1021,14 +1060,19 @@ class QAService:
             db.session.add(assistant_message)
 
             llm_stats = self._llm.get_stats()
-            estimated_tokens = len(final_answer) // 2
+            # 基于LLM统计和回答长度综合估算Token消耗
+            # 流式输出无法精确统计，使用回答长度/字符Token比估算completion_tokens
+            # 中文字符约1.5 token/字，英文字符约0.25 token/字，取中间值0.5
+            estimated_completion_tokens = max(len(final_answer) // 2, 1)
+            estimated_prompt_tokens = int(estimated_completion_tokens * 2.5)  # Prompt通常约为completion的2-3倍
+            estimated_total_tokens = estimated_prompt_tokens + estimated_completion_tokens
             token_usage = TokenUsage(
                 user_id=user_id,
                 session_id=session_id,
                 model_name=current_app.config.get("DASHSCOPE_MODEL_NAME", "qwen-plus"),
-                prompt_tokens=0,
-                completion_tokens=estimated_tokens,
-                total_tokens=estimated_tokens,
+                prompt_tokens=estimated_prompt_tokens,
+                completion_tokens=estimated_completion_tokens,
+                total_tokens=estimated_total_tokens,
                 request_type=route_type,
             )
             db.session.add(token_usage)

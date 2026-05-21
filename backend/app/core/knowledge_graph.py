@@ -1107,6 +1107,7 @@ class KnowledgeGraph(SingletonService):
             实体列表
         """
         entities = []  # 存储提取的实体
+        seen_names = set()
         # 正则模式列表：(正则表达式, 实体类型)
         patterns = [
             # 匹配组织机构：2-8个中文 + 公司/集团/机构/部门/系统/平台
@@ -1115,6 +1116,10 @@ class KnowledgeGraph(SingletonService):
             (r"[\u4e00-\u9fff]{2,6}(?:技术|方法|算法|模型|框架)", "technology"),
             # 匹配问题/挑战：2-6个中文 + 问题/挑战/难点/风险
             (r"[\u4e00-\u9fff]{2,6}(?:问题|挑战|难点|风险)", "problem"),
+            # 匹配中文专有名词：知名品牌/地名等（2-4个中文字符的专有名词）
+            (r"[\u4e00-\u9fff]{2,4}(?:乐园|度假区|酒店|小镇|世界|公园|景区|中心|广场)", "location"),
+            # 匹配人群类别：儿童/老人/情侣等
+            (r"(?:儿童|老人|情侣|家庭|学生|小朋友|小孩|青少年|成人|游客|用户|客户)", "person_group"),
             # 匹配英文专有名词：首字母大写的单词序列
             (r"[A-Z][a-z]+(?: [A-Z][a-z]+)*", "proper_noun"),
             # 匹配缩写：2个或以上的大写字母
@@ -1128,9 +1133,30 @@ class KnowledgeGraph(SingletonService):
             for match in matches:
                 # 清洗实体名称，去除前缀和噪声
                 cleaned = KnowledgeGraph._clean_rule_entity_name(match)
-                # 只保留长度>=2的实体
-                if cleaned and len(cleaned) >= 2:
+                # 只保留长度>=2的实体，且去重
+                if cleaned and len(cleaned) >= 2 and cleaned not in seen_names:
+                    seen_names.add(cleaned)
                     entities.append({"name": cleaned, "type": entity_type})
+
+        # 使用jieba分词提取中文专有名词（补充正则无法匹配的品牌名等）
+        try:
+            import jieba
+            import jieba.posseg as pseg
+            for word, flag in pseg.cut(text):
+                if flag in ('nr', 'ns', 'nt', 'nz', 'eng') and len(word) >= 2 and word not in seen_names:
+                    seen_names.add(word)
+                    entity_type = "proper_noun"
+                    if flag == 'nr':
+                        entity_type = "person"
+                    elif flag == 'ns':
+                        entity_type = "location"
+                    elif flag == 'nt':
+                        entity_type = "organization"
+                    elif flag == 'nz':
+                        entity_type = "proper_noun"
+                    entities.append({"name": word, "type": entity_type})
+        except ImportError:
+            pass
 
         return entities
 

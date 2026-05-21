@@ -198,6 +198,70 @@ class EmbeddingManager(SingletonService):
         if mode in ("auto", "local", "api"):
             self._mode = mode
 
+    def get_current_model_info(self) -> Dict[str, Any]:
+        """
+        获取当前实际使用的embedding模型信息
+
+        在mode=auto时，需要确定实际使用的引擎（local或api）。
+        此方法用于文档入库时记录模型信息，检索时匹配模型。
+
+        Returns:
+            包含model/mode/dimension的字典
+        """
+        self._ensure_configured()
+        actual_mode = self._mode
+        if actual_mode == "auto":
+            if self._ensure_local_model():
+                actual_mode = "local"
+            else:
+                actual_mode = "api"
+
+        model_name = self._model_name
+        if actual_mode == "local":
+            model_name = self._local_model_name
+
+        return {
+            "embedding_model": model_name,
+            "embedding_mode": actual_mode,
+            "embedding_dimension": self._dimension,
+        }
+
+    def get_embedding_with_mode(self, text: str, mode: str) -> List[float]:
+        """
+        使用指定模式生成embedding，用于检索时匹配文档入库时的模型
+
+        Args:
+            text: 待向量化的文本
+            mode: 嵌入模式（local/api）
+
+        Returns:
+            浮点数列表
+        """
+        self._ensure_configured()
+        original_mode = self._mode
+        try:
+            self._mode = mode
+            return self._compute_embedding(text)
+        finally:
+            self._mode = original_mode
+
+    def can_use_mode(self, mode: str) -> bool:
+        """
+        检查是否能使用指定的嵌入模式
+
+        Args:
+            mode: 嵌入模式（local/api）
+
+        Returns:
+            True表示可以使用该模式
+        """
+        self._ensure_configured()
+        if mode == "api":
+            return bool(self._api_key)
+        elif mode == "local":
+            return self._ensure_local_model()
+        return False
+
     def get_embedding(self, text: str) -> List[float]:
         """
         获取单个文本的向量表示

@@ -78,6 +78,7 @@ class DeepFusionRetriever(SingletonService):
         self._embedding_manager = EmbeddingManager.get_instance()
         # _query_rewriter: 查询改写器，用于查询扩展和HyDE
         self._query_rewriter = QueryRewriter.get_instance()
+        self._configure_query_rewriter_llm()
         # _result_reranker: 结果重排序器，用于精排
         self._result_reranker = ResultReranker.get_instance()
 
@@ -94,6 +95,10 @@ class DeepFusionRetriever(SingletonService):
         self._relevance_threshold = 0.5       # 相关性阈值，低于此值触发纠正
         self._max_correction_rounds = 2       # 最大纠正轮数
         self._self_rag_max_llm_calls = 2      # Self-RAG最大LLM调用次数（控制成本）
+
+        # === 条件性查询改写参数 ===
+        self._rewrite_score_threshold = 0.6   # 原始查询top1分数低于此值时触发改写
+        self._rewrite_min_results = 3         # 原始查询结果数少于此值时触发改写
 
         # === 自适应权重 ===
         self._use_adaptive_weights = True     # 是否启用自适应权重
@@ -252,6 +257,25 @@ class DeepFusionRetriever(SingletonService):
             logger.warning("EncryptionService init failed: %s", str(e))
             self._encryption_service = None
 
+    def _configure_query_rewriter_llm(self) -> None:
+        """配置查询改写器的LLM客户端
+
+        QueryRewriter需要LLM来执行HyDE、查询扩展等改写策略。
+        初始化时LLMClient可能尚未完成配置，因此采用延迟注入方式：
+        首次尝试获取已配置的LLMClient实例，如果不可用则
+        在首次检索时再次尝试配置。
+        """
+        try:
+            from app.core.llm_client import LLMClient
+            llm = LLMClient.get_instance()
+            if llm and not llm._mock_mode:
+                self._query_rewriter.configure(llm=llm)
+                logger.info("QueryRewriter configured with LLMClient")
+            else:
+                logger.info("LLMClient not ready or in mock mode, QueryRewriter will use rule-based fallback")
+        except Exception as e:
+            logger.warning("Failed to configure QueryRewriter LLM: %s", str(e))
+
     def _register_strategies(self) -> None:
         """注册检索策略到策略注册表
 
@@ -406,70 +430,97 @@ class DeepFusionRetriever(SingletonService):
                 weights = self._get_dynamic_weights(query, use_graphrag)
 
         # === 步骤3：查询改写 ===
-        # search_query: 改写后的查询（可能和原查询相同）
+        # search_query: 改写后的查询（用于向量检索，可能是HyDE假设性文档）
+        # keyword_query: 原始查询（用于BM25/KG/GraphRAG等关键词检索，保持原始意图）
         # expanded_queries: 扩展查询列表（同义查询）
         search_query = query
+        keyword_query = query  # BM25/KG/GraphRAG始终使用原始查询
         expanded_queries = []
 
-        if enable_rewrite and self._enable_rewrite:
-            _rewrite_start = time.monotonic()
-            rewrite_result = self._query_rewriter.rewrite(query)
-            search_query = rewrite_result.get("rewritten_query", query)
-            expanded_queries = rewrite_result.get("expanded_queries", [])
-            _rewrite_ms = (time.monotonic() - _rewrite_start) * 1000
-            logger.debug(
-                "Query rewritten: %s -> %s (strategy=%s, cost=%.1fms)",
-                query[:50], search_query[:50], rewrite_result.get("strategy"), _rewrite_ms,
-            )
-
-        # === 步骤4：并行多路检索 ===
-        result_lists = []
-
+        # === 步骤3：先用原始查询并行多路检索 ===
         from app.core.retrieval_strategies import StrategyRegistry
-
-        # 获取当前可用的检索策略（某些策略可能因初始化失败而不可用）
         available_strategies = StrategyRegistry.get_available()
 
         _parallel_start = time.monotonic()
         result_lists = self._parallel_retrieve(
             available_strategies, knowledge_base_id, search_query, top_k,
             use_knowledge_graph, use_graphrag, weights, filter_metadata,
+            keyword_query=keyword_query,
         )
         _parallel_ms = (time.monotonic() - _parallel_start) * 1000
-        logger.debug("Parallel retrieval completed in %.1fms, %d result lists", _parallel_ms, len(result_lists))
+        logger.debug("Initial parallel retrieval completed in %.1fms, %d result lists", _parallel_ms, len(result_lists))
 
-        # === 步骤5：扩展查询补充检索 ===
-        # 对每个扩展查询，分别执行向量检索和BM25检索
-        # 权重乘以0.5，因为扩展查询的可信度低于原始查询
-        for eq in expanded_queries[:3]:
-            if "vector" in available_strategies:
-                eq_vector = available_strategies["vector"].retrieve(
-                    knowledge_base_id, eq, top_k,
-                    filter_metadata=filter_metadata,
-                )
-                if eq_vector:
-                    result_lists.append(("vector_expanded", eq_vector, weights.get("vector", 0.4) * 0.5))
-            if "bm25" in available_strategies:
-                eq_bm25 = available_strategies["bm25"].retrieve(knowledge_base_id, eq, top_k, filter_metadata=filter_metadata)
-                if eq_bm25:
-                    result_lists.append(("bm25_expanded", eq_bm25, weights.get("bm25", 0.25) * 0.5))
+        # === 步骤3.5：条件性查询改写 ===
+        # 先评估原始查询的检索结果质量，仅在结果不足时触发改写
+        # 避免对清晰查询做无意义改写，减少LLM调用和噪声引入
+        need_rewrite = False
+        if enable_rewrite and self._enable_rewrite:
+            need_rewrite = self._should_trigger_rewrite(result_lists, query)
 
-        # === 步骤6：伪文档检索（HyDE策略） ===
-        # 当原始查询较短（<10字符）时，生成伪文档进行向量检索
-        # 伪文档是LLM生成的"假设性回答"，用于提升短查询的检索效果
-        if enable_rewrite and self._enable_rewrite and len(query) < 10:
-            pseudo_doc = self._query_rewriter._generate_hyde(query)
-            if pseudo_doc and "vector" in available_strategies:
-                pseudo_vector = available_strategies["vector"].retrieve(
-                    knowledge_base_id, pseudo_doc, top_k,
-                    filter_metadata=filter_metadata,
+        if need_rewrite:
+            if self._query_rewriter._llm is None:
+                self._configure_query_rewriter_llm()
+            _rewrite_start = time.monotonic()
+            rewrite_result = self._query_rewriter.rewrite(query)
+            rewritten_query = rewrite_result.get("rewritten_query", query)
+            expanded_queries = rewrite_result.get("expanded_queries", [])
+            _rewrite_ms = (time.monotonic() - _rewrite_start) * 1000
+            logger.info(
+                "Query rewrite triggered (insufficient initial results): %s -> %s (strategy=%s, cost=%.1fms)",
+                query[:50], rewritten_query[:50], rewrite_result.get("strategy"), _rewrite_ms,
+            )
+
+            # 用改写后的查询补充检索（不替换原始结果，而是追加）
+            if rewritten_query != query:
+                _supp_start = time.monotonic()
+                supp_results = self._parallel_retrieve(
+                    available_strategies, knowledge_base_id, rewritten_query, top_k,
+                    use_knowledge_graph, use_graphrag, weights, filter_metadata,
+                    keyword_query=keyword_query,
                 )
-                if pseudo_vector:
-                    # 伪文档权重更低（*0.3），因为其内容是假设性的
-                    result_lists.append(("vector_pseudo", pseudo_vector, weights.get("vector", 0.4) * 0.3))
+                # 补充检索结果降权（乘以0.7），优先信任原始查询的结果
+                for item in supp_results:
+                    name, results, w = item
+                    result_lists.append((f"{name}_rewritten", results, w * 0.7))
+                _supp_ms = (time.monotonic() - _supp_start) * 1000
+                logger.debug("Supplemental retrieval after rewrite completed in %.1fms", _supp_ms)
+
+            # 扩展查询补充检索
+            for eq in expanded_queries[:3]:
+                if "vector" in available_strategies:
+                    eq_vector = available_strategies["vector"].retrieve(
+                        knowledge_base_id, eq, top_k,
+                        filter_metadata=filter_metadata,
+                    )
+                    if eq_vector:
+                        result_lists.append(("vector_expanded", eq_vector, weights.get("vector", 0.4) * 0.5))
+                if "bm25" in available_strategies:
+                    eq_bm25 = available_strategies["bm25"].retrieve(knowledge_base_id, eq, top_k, filter_metadata=filter_metadata)
+                    if eq_bm25:
+                        result_lists.append(("bm25_expanded", eq_bm25, weights.get("bm25", 0.25) * 0.5))
+
+            # 短查询（<10字符）时生成HyDE伪文档补充检索
+            if len(query) < 10:
+                pseudo_doc = self._query_rewriter._generate_hyde(query)
+                if pseudo_doc and "vector" in available_strategies:
+                    pseudo_vector = available_strategies["vector"].retrieve(
+                        knowledge_base_id, pseudo_doc, top_k,
+                        filter_metadata=filter_metadata,
+                    )
+                    if pseudo_vector:
+                        result_lists.append(("vector_pseudo", pseudo_vector, weights.get("vector", 0.4) * 0.3))
+        else:
+            if enable_rewrite and self._enable_rewrite:
+                logger.debug("Query rewrite skipped: initial retrieval results sufficient for query='%s'", query[:50])
 
         # 所有检索路径都没有结果，直接返回空列表
         if not result_lists:
+            logger.warning(
+                "All retrieval paths returned no results for kb=%s, query='%s'. "
+                "Possible causes: knowledge base is empty, vector store is unavailable, "
+                "or all retrieval paths timed out.",
+                knowledge_base_id, query[:50],
+            )
             return []
 
         # === 步骤7：RRF融合排序 ===
@@ -562,6 +613,57 @@ class DeepFusionRetriever(SingletonService):
 
         return fused_results
 
+    def _should_trigger_rewrite(
+        self,
+        result_lists: List[Tuple[str, List[Dict[str, Any]], float]],
+        query: str,
+    ) -> bool:
+        """
+        判断是否需要触发查询改写
+
+        策略：先用原始查询检索，评估检索结果质量，仅在结果不足时触发改写。
+        避免对清晰查询做无意义改写，减少LLM调用和噪声引入。
+
+        触发条件（满足任一）：
+        1. 所有检索路径均无结果
+        2. 最高分结果分数低于阈值
+        3. 有效结果数量少于最低要求
+        4. 查询过短（<5字符），原始查询语义信息不足
+
+        Args:
+            result_lists: 原始查询的多路检索结果
+            query: 原始查询文本
+
+        Returns:
+            True表示需要触发改写，False表示原始查询检索结果充足
+        """
+        if not result_lists:
+            logger.debug("Rewrite triggered: no results from initial retrieval")
+            return True
+
+        if len(query) < 5:
+            logger.debug("Rewrite triggered: query too short (%d chars)", len(query))
+            return True
+
+        all_results = []
+        for _, results, _ in result_lists:
+            all_results.extend(results)
+
+        if not all_results:
+            logger.debug("Rewrite triggered: all result lists empty")
+            return True
+
+        max_score = max((r.get("score", 0) for r in all_results), default=0)
+        if max_score < self._rewrite_score_threshold:
+            logger.debug("Rewrite triggered: top score %.3f < threshold %.3f", max_score, self._rewrite_score_threshold)
+            return True
+
+        if len(all_results) < self._rewrite_min_results:
+            logger.debug("Rewrite triggered: result count %d < minimum %d", len(all_results), self._rewrite_min_results)
+            return True
+
+        return False
+
     def _parallel_retrieve(
         self,
         available_strategies: Dict,
@@ -572,6 +674,7 @@ class DeepFusionRetriever(SingletonService):
         use_graphrag: bool,
         weights: Dict[str, float],
         filter_metadata: Optional[Dict[str, Any]],
+        keyword_query: Optional[str] = None,
     ) -> List[Tuple[str, List[Dict[str, Any]], float]]:
         """
         并行执行多路检索
@@ -583,19 +686,24 @@ class DeepFusionRetriever(SingletonService):
         Args:
             available_strategies: 可用的检索策略注册表
             knowledge_base_id: 知识库ID
-            search_query: 检索查询文本
+            search_query: 检索查询文本（用于向量检索，可能是HyDE改写后的查询）
             top_k: 返回结果数量
             use_knowledge_graph: 是否启用知识图谱检索
             use_graphrag: 是否启用GraphRAG检索
             weights: 各路检索权重
             filter_metadata: 元数据过滤条件
+            keyword_query: 关键词检索查询文本（用于BM25/KG/GraphRAG，保持原始查询意图）
+                           如果为None，则所有策略使用search_query
 
         Returns:
             (source_name, results, weight) 元组列表
         """
+        # 关键词检索使用原始查询，确保BM25等关键词匹配策略的精确性
+        effective_keyword_query = keyword_query or search_query
+
         futures = {}
 
-        # 提交向量检索任务
+        # 提交向量检索任务（使用search_query，可能包含HyDE改写后的查询）
         if "vector" in available_strategies:
             vector_strategy = available_strategies["vector"]
             future = self._parallel_executor.submit(
@@ -605,17 +713,17 @@ class DeepFusionRetriever(SingletonService):
             )
             futures[future] = "vector"
 
-        # 提交BM25检索任务
+        # 提交BM25检索任务（使用keyword_query，保持原始查询的关键词精确匹配）
         if "bm25" in available_strategies:
             bm25_strategy = available_strategies["bm25"]
             future = self._parallel_executor.submit(
                 self._safe_bm25_retrieve,
-                bm25_strategy, knowledge_base_id, search_query, top_k,
+                bm25_strategy, knowledge_base_id, effective_keyword_query, top_k,
                 weights, filter_metadata,
             )
             futures[future] = "bm25"
 
-        # 提交知识图谱检索任务（需检查降级状态）
+        # 提交知识图谱检索任务（使用keyword_query，实体匹配需要原始查询）
         if use_knowledge_graph and "kg" in available_strategies:
             if self._degradation_manager and self._degradation_manager.is_degraded("kg"):
                 # 知识图谱已降级，跳过
@@ -624,17 +732,17 @@ class DeepFusionRetriever(SingletonService):
                 kg_strategy = available_strategies["kg"]
                 future = self._parallel_executor.submit(
                     self._safe_kg_retrieve,
-                    kg_strategy, knowledge_base_id, search_query, top_k,
+                    kg_strategy, knowledge_base_id, effective_keyword_query, top_k,
                     weights, filter_metadata,
                 )
                 futures[future] = "kg"
 
-        # 提交GraphRAG社区检索任务
+        # 提交GraphRAG社区检索任务（使用keyword_query，社区匹配需要原始意图）
         if use_graphrag and self._use_graphrag and "graphrag" in available_strategies:
             graphrag_strategy = available_strategies["graphrag"]
             future = self._parallel_executor.submit(
                 self._safe_graphrag_retrieve,
-                graphrag_strategy, knowledge_base_id, search_query, top_k,
+                graphrag_strategy, knowledge_base_id, effective_keyword_query, top_k,
                 weights, filter_metadata,
             )
             futures[future] = "graphrag"
@@ -1573,25 +1681,15 @@ class DeepFusionRetriever(SingletonService):
                 filter_metadata=filter_metadata,
             )
 
-            # 查询扩展后重新评估
-            if self._evaluate_relevance(query, corrected_results)[0] >= self._relevance_threshold:
-                logger.info("Self-RAG correction succeeded via query expansion")
-                return corrected_results
+            # 查询扩展后直接返回，不再额外调用LLM评估以控制成本
+            # 下一轮Self-RAG循环会自动评估
+            logger.info("Self-RAG query expansion applied, deferring evaluation to next round")
 
-            # 查询扩展不够，再尝试切换检索模式
-            corrected_results = self._strategy_switch_retrieval(
-                knowledge_base_id, query, corrected_results, top_k, weights,
-                filter_metadata=filter_metadata,
-            )
+        else:
+            # 几乎不相关：直接降级回答
+            corrected_results = self._strategy_degradation(query, corrected_results)
+            logger.info("Self-RAG applied degradation strategy (low relevance score=%.2f)", relevance_score)
 
-            # 切换检索模式后重新评估
-            if self._evaluate_relevance(query, corrected_results)[0] >= self._relevance_threshold:
-                logger.info("Self-RAG correction succeeded via retrieval switch")
-                return corrected_results
-
-        # 几乎不相关或所有策略都失败：降级回答
-        corrected_results = self._strategy_degradation(query, corrected_results)
-        logger.info("Self-RAG applied degradation strategy")
         return corrected_results
 
     def _strategy_query_expansion(
@@ -1788,6 +1886,9 @@ class DeepFusionRetriever(SingletonService):
         chunk_contents = [doc.get("content", "") for doc in documents]
         embeddings = self._embedding_manager.get_embeddings(chunk_contents)
 
+        # 获取当前embedding模型信息，写入文档元数据，检索时用于匹配模型
+        model_info = self._embedding_manager.get_current_model_info()
+
         # 对文档内容进行加密，并构建向量存储所需的文档格式
         encrypted_documents = []
         vector_docs = []
@@ -1797,21 +1898,31 @@ class DeepFusionRetriever(SingletonService):
             encrypted_content = self._encrypt_content(content, knowledge_base_id)
             encrypted_doc = dict(doc)
             encrypted_doc["content"] = encrypted_content
+            # 合并元数据：原始元数据 + embedding模型信息
+            metadata = dict(doc.get("metadata", {}))
+            metadata.update(model_info)
             encrypted_documents.append(encrypted_doc)
             # 构建向量文档：包含嵌入向量、加密内容、元数据
             vector_docs.append({
                 "id": doc["id"],
                 "embedding": embeddings[i] if i < len(embeddings) else [],
                 "content": encrypted_content,
-                "metadata": doc.get("metadata", {}),
+                "metadata": metadata,
             })
 
         # 同步构建向量索引
         added = self._vector_store.add_documents(knowledge_base_id, vector_docs)
         stats["vector_docs"] = added
 
-        # 同步构建BM25索引
-        self._bm25_index.build_index(knowledge_base_id, encrypted_documents)
+        # 同步构建BM25索引（使用原始明文内容，BM25基于关键词匹配需要明文分词）
+        bm25_documents = []
+        for i, doc in enumerate(documents):
+            bm25_doc = dict(doc)
+            metadata = dict(doc.get("metadata", {}))
+            metadata.update(model_info)
+            bm25_doc["metadata"] = metadata
+            bm25_documents.append(bm25_doc)
+        self._bm25_index.build_index(knowledge_base_id, bm25_documents)
         stats["bm25_docs"] = len(documents)
 
         # 清除该知识库的缓存（索引更新后旧缓存失效）

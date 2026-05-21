@@ -579,7 +579,12 @@ class ResultReranker(SingletonService):
             重排序后的结果列表，按规则调整后的分数降序排列
         """
         # 将查询分词，转换为小写集合
-        query_terms = set(query.lower().split())
+        # 中文使用jieba分词，英文使用空格分割，确保关键词匹配有效
+        try:
+            import jieba
+            query_terms = set(t.strip().lower() for t in jieba.cut(query) if t.strip())
+        except ImportError:
+            query_terms = set(query.lower().split())
         # 存储带加分的结果
         scored_results = []
 

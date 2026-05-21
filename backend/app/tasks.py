@@ -778,3 +778,57 @@ def check_degradation_recovery() -> Dict[str, Any]:
             if state.get("status") == "degraded" and name not in recovered
         ],
     }
+
+
+@celery.task(name="tasks.check_bm25_index_health")
+def check_bm25_index_health() -> Dict[str, Any]:
+    """
+    BM25索引健康检查定时任务
+
+    遍历所有知识库，检查BM25索引与数据库的一致性，
+    发现不一致时自动触发异步重建。
+
+    建议每30分钟执行。
+    Celery Beat配置示例：
+        'check-bm25-index-health': {
+            'task': 'tasks.check_bm25_index_health',
+            'schedule': 1800,
+        }
+    """
+    from app.models.knowledge_base import KnowledgeBase
+    from app.core.bm25_index import BM25Index
+
+    kb_list = KnowledgeBase.query.all()
+    bm25 = BM25Index.get_instance()
+
+    checked = 0
+    unhealthy = []
+    rebuilt = []
+
+    for kb in kb_list:
+        checked += 1
+        health = bm25.check_index_health(kb.id)
+        if not health["healthy"]:
+            unhealthy.append({
+                "kb_id": kb.id,
+                "index_exists": health["index_exists"],
+                "index_doc_count": health["index_doc_count"],
+                "db_chunk_count": health["db_chunk_count"],
+                "diff_ratio": health["diff_ratio"],
+            })
+            if health["needs_rebuild"]:
+                bm25.ensure_index(kb.id)
+                rebuilt.append(kb.id)
+
+    if unhealthy:
+        logger.warning(
+            "BM25 health check: %d/%d unhealthy, %d triggered rebuild",
+            len(unhealthy), checked, len(rebuilt),
+        )
+
+    return {
+        "checked": checked,
+        "unhealthy_count": len(unhealthy),
+        "unhealthy_details": unhealthy,
+        "rebuild_triggered": rebuilt,
+    }

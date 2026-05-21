@@ -83,6 +83,8 @@ class BM25Index(SingletonService):
         self._b = 0.75
         self._jieba_available = False
         self._persist_dir = "data/bm25_index"
+        self._rebuild_lock = threading.Lock()
+        self._rebuilding_kbs: set = set()
         self._init_jieba()
         logger.info("BM25Index initialized (jieba=%s)", self._jieba_available)
 
@@ -208,7 +210,8 @@ class BM25Index(SingletonService):
                 if self._load_index(knowledge_base_id):
                     index = self._indexes.get(knowledge_base_id)
                 if index is None:
-                    logger.warning("BM25 index not found for kb_%s", knowledge_base_id)
+                    logger.warning("BM25 index not found for kb_%s, triggering async rebuild", knowledge_base_id)
+                    self._async_rebuild_index(knowledge_base_id)
                     return []
             self._indexes.move_to_end(knowledge_base_id)
 
@@ -286,8 +289,11 @@ class BM25Index(SingletonService):
         """
         index = self._indexes.get(knowledge_base_id)
         if index is None:
-            self.build_index(knowledge_base_id, documents)
-            return
+            if self._load_index(knowledge_base_id):
+                index = self._indexes.get(knowledge_base_id)
+            if index is None:
+                self.build_index(knowledge_base_id, documents)
+                return
 
         corpus = index["corpus"]
         doc_lengths = index["doc_lengths"]
@@ -333,6 +339,7 @@ class BM25Index(SingletonService):
         index["N"] = N
         index["doc_contents"] = doc_contents
         index["doc_metadatas"] = doc_metadatas
+        self._persist_index(knowledge_base_id)
 
     def delete_documents(self, knowledge_base_id: str, document_ids: List[str]) -> None:
         """
@@ -350,7 +357,10 @@ class BM25Index(SingletonService):
         """
         index = self._indexes.get(knowledge_base_id)
         if index is None:
-            return
+            if self._load_index(knowledge_base_id):
+                index = self._indexes.get(knowledge_base_id)
+            if index is None:
+                return
 
         df = defaultdict(int, index.get("df", {}))
         for doc_id in document_ids:
@@ -382,16 +392,148 @@ class BM25Index(SingletonService):
         index["idf"] = idf
         index["avgdl"] = avgdl
         index["N"] = N
+        self._persist_index(knowledge_base_id)
 
     def delete_index(self, knowledge_base_id: str) -> None:
         """
         删除整个知识库的BM25索引
+
+        同时删除内存缓存和磁盘持久化文件。
 
         Args:
             knowledge_base_id: 知识库ID
         """
         with self._indexes_lock:
             self._indexes.pop(knowledge_base_id, None)
+        file_path = os.path.join(self._persist_dir, f"bm25_{knowledge_base_id}.json")
+        if os.path.exists(file_path):
+            try:
+                os.remove(file_path)
+            except Exception as e:
+                logger.warning("Failed to delete BM25 persist file for kb_%s: %s", knowledge_base_id, str(e))
+
+    def check_index_health(self, knowledge_base_id: str) -> Dict[str, Any]:
+        """
+        检查BM25索引健康状态
+
+        通过对比数据库ChunkRegistry记录与BM25索引中的文档数量，
+        判断索引是否存在数据不一致问题。
+
+        检查维度：
+        1. 索引是否存在（内存/磁盘）
+        2. BM25索引文档数 vs DB中bm25_indexed=True的分块数
+        3. 差异比例是否超过阈值
+
+        Args:
+            knowledge_base_id: 知识库ID
+
+        Returns:
+            健康检查结果，包含：
+            - healthy: 是否健康
+            - index_exists: 索引是否存在
+            - index_doc_count: BM25索引中的文档数
+            - db_chunk_count: DB中已索引的分块数
+            - diff_ratio: 差异比例（0~1，0表示完全一致）
+            - needs_rebuild: 是否需要重建
+        """
+        result = {
+            "healthy": True,
+            "index_exists": False,
+            "index_doc_count": 0,
+            "db_chunk_count": 0,
+            "diff_ratio": 0.0,
+            "needs_rebuild": False,
+        }
+
+        with self._indexes_lock:
+            index = self._indexes.get(knowledge_base_id)
+            if index is None:
+                if self._load_index(knowledge_base_id):
+                    index = self._indexes.get(knowledge_base_id)
+
+        if index is not None:
+            result["index_exists"] = True
+            result["index_doc_count"] = index.get("N", 0)
+
+        try:
+            from app.models.chunk_registry import ChunkRegistry
+            db_chunk_count = ChunkRegistry.query.filter_by(
+                knowledge_base_id=knowledge_base_id,
+                bm25_indexed=True,
+                index_status="indexed",
+            ).count()
+            result["db_chunk_count"] = db_chunk_count
+        except Exception as e:
+            logger.warning("Failed to query ChunkRegistry for health check kb_%s: %s", knowledge_base_id, str(e))
+            return result
+
+        if not result["index_exists"]:
+            if db_chunk_count > 0:
+                result["healthy"] = False
+                result["needs_rebuild"] = True
+            return result
+
+        index_count = result["index_doc_count"]
+        if db_chunk_count == 0 and index_count == 0:
+            return result
+
+        if db_chunk_count == 0 and index_count > 0:
+            result["diff_ratio"] = 1.0
+            result["healthy"] = False
+            result["needs_rebuild"] = True
+            return result
+
+        diff = abs(index_count - db_chunk_count)
+        result["diff_ratio"] = diff / max(db_chunk_count, 1)
+
+        if result["diff_ratio"] > 0.1:
+            result["healthy"] = False
+            result["needs_rebuild"] = True
+
+        return result
+
+    def ensure_index(self, knowledge_base_id: str) -> bool:
+        """
+        确保指定知识库的BM25索引可用
+
+        供外部服务主动调用，在检索前确保索引已就绪。
+        如果索引不存在或不健康，触发异步重建。
+
+        适用场景：
+        1. 知识库文档处理完成后，主动确保BM25索引可用
+        2. 检索服务启动时的预热
+        3. 定时健康检查任务
+
+        Args:
+            knowledge_base_id: 知识库ID
+
+        Returns:
+            索引当前是否可用（True=可用，False=正在重建或无法构建）
+        """
+        with self._indexes_lock:
+            if knowledge_base_id in self._indexes:
+                return True
+
+        if self._load_index(knowledge_base_id):
+            return True
+
+        health = self.check_index_health(knowledge_base_id)
+        if health["needs_rebuild"]:
+            logger.info(
+                "BM25 index unhealthy for kb_%s (index_exists=%s, index_count=%d, db_count=%d, diff_ratio=%.2f), triggering rebuild",
+                knowledge_base_id,
+                health["index_exists"],
+                health["index_doc_count"],
+                health["db_chunk_count"],
+                health["diff_ratio"],
+            )
+            self._async_rebuild_index(knowledge_base_id)
+            return False
+
+        if not health["index_exists"] and health["db_chunk_count"] == 0:
+            return False
+
+        return health["index_exists"]
 
     def shutdown(self) -> None:
         """
@@ -484,25 +626,170 @@ class BM25Index(SingletonService):
             logger.error("Failed to load BM25 index for kb_%s: %s", knowledge_base_id, str(e))
             return False
 
+    def _async_rebuild_index(self, knowledge_base_id: str) -> None:
+        """
+        异步重建BM25索引
+
+        在后台线程中执行索引重建，避免阻塞检索请求。
+        使用_rebuilding_kbs集合防止同一知识库的重复重建任务。
+
+        场景：检索时发现索引不存在，触发异步重建，
+        当前检索请求返回空结果，后续请求可命中重建后的索引。
+
+        Args:
+            knowledge_base_id: 知识库ID
+        """
+        with self._rebuild_lock:
+            if knowledge_base_id in self._rebuilding_kbs:
+                logger.debug("BM25 rebuild already in progress for kb_%s, skip", knowledge_base_id)
+                return
+            self._rebuilding_kbs.add(knowledge_base_id)
+
+        def _do_rebuild():
+            try:
+                logger.info("Async BM25 rebuild started for kb_%s", knowledge_base_id)
+                self._auto_rebuild_from_vector_store(knowledge_base_id)
+                logger.info("Async BM25 rebuild completed for kb_%s", knowledge_base_id)
+            except Exception as e:
+                logger.error("Async BM25 rebuild failed for kb_%s: %s", knowledge_base_id, str(e))
+            finally:
+                with self._rebuild_lock:
+                    self._rebuilding_kbs.discard(knowledge_base_id)
+
+        rebuild_thread = threading.Thread(
+            target=_do_rebuild,
+            name=f"bm25-rebuild-{knowledge_base_id}",
+            daemon=True,
+        )
+        rebuild_thread.start()
+
+    def _auto_rebuild_from_vector_store(self, knowledge_base_id: str) -> bool:
+        """
+        从原始文档文件重建BM25索引
+
+        当BM25索引不存在时（服务重启后索引丢失、索引损坏等场景），
+        从数据库查找该知识库的文档记录，重新解析原始文件并构建BM25索引。
+
+        为什么不从向量库重建：
+        1. 向量库存储的是加密内容，BM25基于关键词匹配需要明文分词
+        2. 向量库和BM25索引应保持独立，避免耦合
+        3. 原始文档文件包含完整明文，分词效果最佳
+
+        重建流程：
+        1. 从数据库查找该知识库的所有已完成文档
+        2. 重新解析文档文件，提取明文内容
+        3. 分词并构建BM25索引
+        4. 持久化索引到磁盘
+
+        Args:
+            knowledge_base_id: 知识库ID
+
+        Returns:
+            重建成功返回True，否则返回False
+        """
+        try:
+            from app.models.document import Document
+            from app.core.document_processor import DocumentProcessor
+
+            documents = Document.query.filter_by(
+                knowledge_base_id=knowledge_base_id,
+                status="completed",
+            ).all()
+
+            if not documents:
+                logger.debug("No completed documents in DB for kb_%s, skip BM25 rebuild", knowledge_base_id)
+                return False
+
+            processor = DocumentProcessor.get_instance()
+            all_chunks = []
+
+            for doc in documents:
+                try:
+                    parsed = processor.parse_document(doc.file_path, doc.file_type)
+                    text = parsed.get("text", "")
+                    if not text:
+                        continue
+
+                    from app.models.knowledge_base import KnowledgeBase
+                    kb = KnowledgeBase.query.get(knowledge_base_id)
+                    chunk_kwargs = {
+                        "text": text,
+                        "strategy": kb.chunk_strategy if kb else "fixed",
+                        "chunk_size": kb.chunk_size if kb else 500,
+                        "chunk_overlap": kb.chunk_overlap if kb else 50,
+                        "metadata": {
+                            "document_id": doc.id,
+                            "knowledge_base_id": knowledge_base_id,
+                            "filename": doc.original_filename,
+                        },
+                    }
+                    if parsed.get("sections"):
+                        chunk_kwargs["sections"] = parsed["sections"]
+
+                    chunks = processor.chunk_text(**chunk_kwargs)
+                    for i, chunk in enumerate(chunks):
+                        all_chunks.append({
+                            "id": f"{doc.id}_chunk_{i}",
+                            "content": chunk["content"],
+                            "metadata": chunk["metadata"],
+                        })
+                except Exception as doc_err:
+                    logger.warning(
+                        "Failed to parse doc %s during BM25 rebuild for kb_%s: %s",
+                        doc.id, knowledge_base_id, str(doc_err),
+                    )
+                    continue
+
+            if not all_chunks:
+                logger.warning("Auto-rebuild BM25: no chunks extracted for kb_%s", knowledge_base_id)
+                return False
+
+            logger.info(
+                "Auto-rebuilding BM25 index from original documents: kb_%s, %d chunks from %d docs",
+                knowledge_base_id, len(all_chunks), len(documents),
+            )
+            self.build_index(knowledge_base_id, all_chunks)
+            logger.info(
+                "Auto-rebuilt BM25 index from original documents: kb_%s, %d chunks, success",
+                knowledge_base_id, len(all_chunks),
+            )
+            return True
+
+        except Exception as e:
+            logger.error("Auto-rebuild BM25 index failed for kb_%s: %s", knowledge_base_id, str(e))
+            return False
+
+    _CHINESE_STOPWORDS = frozenset({
+        "的", "了", "在", "是", "我", "有", "和", "就", "不", "人", "都", "一", "一个",
+        "上", "也", "很", "到", "说", "要", "去", "你", "会", "着", "没有", "看", "好",
+        "自己", "这", "他", "她", "它", "们", "那", "些", "这个", "那个", "什么", "怎么",
+        "如何", "哪", "哪些", "为什么", "吗", "呢", "啊", "吧", "嗯", "哦", "呀", "哈",
+        "啦", "呗", "咯", "嘛", "么", "能", "可以", "可", "还", "又", "再", "与", "及",
+        "或", "但", "而", "且", "所", "以", "因", "为", "从", "把", "被", "让", "给",
+        "对", "等", "之", "其", "此", "些", "该", "每", "各", "某", "任", "何",
+        "多", "少", "几", "第", "更", "最", "比", "将", "于", "过", "得", "地",
+    })
+
     @staticmethod
     def _tokenize(text: str) -> List[str]:
         """
-        中文分词 - 使用jieba进行精确中文分词
+        中文分词 - 使用jieba进行精确中文分词，并过滤停用词
 
         分词策略：
         1. jieba可用时：使用jieba精确模式分词，支持中文词语级匹配
         2. jieba不可用时：回退到字符级正则分词，使用\w+匹配字母数字下划线
+        3. 过滤中文停用词，避免"的"、"有"、"哪些"等高频词干扰BM25评分
 
         jieba分词效果示例：
         - "知识库管理系统" -> ["知识库", "管理", "系统"]
         - "检索增强生成" -> ["检索", "增强", "生成"]
-        - "RAG技术" -> ["RAG", "技术"]
+        - "迪士尼有哪些适合儿童玩的" -> ["迪士尼", "适合", "儿童", "玩"]
 
         Args:
             text: 待分词的文本
 
         Returns:
-            分词后的token列表，已转换为小写
+            分词后的token列表，已转换为小写，已过滤停用词
         """
         if not text or not text.strip():
             return []
@@ -513,7 +800,7 @@ class BM25Index(SingletonService):
             filtered = [
                 t.strip().lower()
                 for t in tokens
-                if t.strip() and len(t.strip()) > 0
+                if t.strip() and len(t.strip()) > 0 and t.strip().lower() not in BM25Index._CHINESE_STOPWORDS
             ]
             return filtered
         except ImportError:
@@ -521,4 +808,5 @@ class BM25Index(SingletonService):
 
         text_lower = text.lower()
         tokens = re.findall(r"[\w]+", text_lower)
+        tokens = [t for t in tokens if t not in BM25Index._CHINESE_STOPWORDS]
         return tokens

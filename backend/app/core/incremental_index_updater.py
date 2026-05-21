@@ -221,11 +221,16 @@ class IncrementalIndexUpdater(SingletonService):
         content = chunk.get("content", "")
         embedding = self._embedding_manager.get_embedding(content)
 
+        # 合并元数据：原始元数据 + embedding模型信息
+        metadata = dict(chunk.get("metadata", {}))
+        model_info = self._embedding_manager.get_current_model_info()
+        metadata.update(model_info)
+
         vector_doc = {
             "id": chunk["id"],
             "embedding": embedding,
             "content": content,
-            "metadata": chunk.get("metadata", {}),
+            "metadata": metadata,
         }
         self._vector_store.add_documents(knowledge_base_id, [vector_doc])
 

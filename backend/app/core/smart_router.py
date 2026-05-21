@@ -185,11 +185,16 @@ class SmartRouter:
         """
         from app.core.tracing import Span
 
-        with Span("smart_router.route", attributes={"query_length": len(query), "has_kb": knowledge_base_id is not None}):
-            rewritten_query = self._rewrite_query_with_context(query, session_id)
-            effective_query = rewritten_query or query
+        # 清理查询中的知识库标记前缀（如【#迪士尼文档】），这些标记是前端UI添加的，
+        # 不属于用户实际查询内容，会干扰向量检索和BM25关键词匹配
+        cleaned_query = self._clean_kb_tag_prefix(query)
+
+        with Span("smart_router.route", attributes={"query_length": len(cleaned_query), "has_kb": knowledge_base_id is not None}):
+            rewritten_query = self._rewrite_query_with_context(cleaned_query, session_id)
+            effective_query = rewritten_query or cleaned_query
+            is_follow_up = rewritten_query is not None
             intent, intent_info = IntentDetector.detect(effective_query, has_files=has_files, knowledge_base_id=knowledge_base_id)
-            logger.info("SmartRouter: query='%s' rewritten='%s' → intent=%s, info=%s", query[:50], effective_query[:50] if rewritten_query else "N/A", intent.value, intent_info)
+            logger.info("SmartRouter: query='%s' rewritten='%s' is_follow_up=%s → intent=%s, info=%s", query[:50], effective_query[:50] if rewritten_query else "N/A", is_follow_up, intent.value, intent_info)
 
             self._record_behavior(
                 user_id=user_id or "", query=effective_query,
@@ -197,13 +202,13 @@ class SmartRouter:
             )
 
             if intent == IntentType.KNOWLEDGE_QA:
-                return self._handle_rag_query(effective_query, knowledge_base_id, user_id, session_id, document_ids=document_ids, has_files=has_files, file_contexts=file_contexts, intent_info=intent_info)
+                return self._handle_rag_query(effective_query, knowledge_base_id, user_id, session_id, document_ids=document_ids, has_files=has_files, file_contexts=file_contexts, intent_info=intent_info, is_follow_up=is_follow_up)
             elif intent == IntentType.TOOL_CALL:
                 return self._handle_agent_query(effective_query, knowledge_base_id, user_id, session_id, intent_info=intent_info)
             elif intent == IntentType.CHITCHAT:
                 return self._handle_chitchat(effective_query, user_id, session_id)
             else:
-                return self._handle_rag_query(effective_query, knowledge_base_id, user_id, session_id, document_ids=document_ids, has_files=has_files, file_contexts=file_contexts, intent_info=intent_info)
+                return self._handle_rag_query(effective_query, knowledge_base_id, user_id, session_id, document_ids=document_ids, has_files=has_files, file_contexts=file_contexts, intent_info=intent_info, is_follow_up=is_follow_up)
 
     def route_stream(
         self,
@@ -235,10 +240,14 @@ class SmartRouter:
             SSE事件字典，包含type和data字段
         """
         try:
-            rewritten_query = self._rewrite_query_with_context(query, session_id)
-            effective_query = rewritten_query or query
+            # 清理查询中的知识库标记前缀（如【#迪士尼文档】），这些标记是前端UI添加的，
+            # 不属于用户实际查询内容，会干扰向量检索和BM25关键词匹配
+            cleaned_query = self._clean_kb_tag_prefix(query)
+            rewritten_query = self._rewrite_query_with_context(cleaned_query, session_id)
+            effective_query = rewritten_query or cleaned_query
+            is_follow_up = rewritten_query is not None
             intent, intent_info = IntentDetector.detect(effective_query, has_files=has_files, knowledge_base_id=knowledge_base_id)
-            logger.info("SmartRouter stream: query='%s' rewritten='%s' → intent=%s, info=%s", query[:50], effective_query[:50] if rewritten_query else "N/A", intent.value, intent_info)
+            logger.info("SmartRouter stream: query='%s' rewritten='%s' is_follow_up=%s → intent=%s, info=%s", query[:50], effective_query[:50] if rewritten_query else "N/A", is_follow_up, intent.value, intent_info)
 
             self._record_behavior(
                 user_id=user_id or "", query=effective_query,
@@ -248,19 +257,19 @@ class SmartRouter:
             yield {"type": "route", "data": {"intent": intent.value, "info": intent_info}}
 
             if intent == IntentType.KNOWLEDGE_QA:
-                yield from self._handle_rag_query_stream(effective_query, knowledge_base_id, user_id, session_id, document_ids=document_ids, has_files=has_files, file_contexts=file_contexts, intent_info=intent_info)
+                yield from self._handle_rag_query_stream(effective_query, knowledge_base_id, user_id, session_id, document_ids=document_ids, has_files=has_files, file_contexts=file_contexts, intent_info=intent_info, is_follow_up=is_follow_up)
             elif intent == IntentType.TOOL_CALL:
                 yield from self._handle_agent_query_stream(effective_query, knowledge_base_id, user_id, session_id, intent_info=intent_info)
             elif intent == IntentType.CHITCHAT:
                 yield from self._handle_chitchat_stream(effective_query, user_id, session_id)
             else:
-                yield from self._handle_rag_query_stream(effective_query, knowledge_base_id, user_id, session_id, document_ids=document_ids, has_files=has_files, file_contexts=file_contexts, intent_info=intent_info)
+                yield from self._handle_rag_query_stream(effective_query, knowledge_base_id, user_id, session_id, document_ids=document_ids, has_files=has_files, file_contexts=file_contexts, intent_info=intent_info, is_follow_up=is_follow_up)
         except Exception as e:
             logger.error("SmartRouter stream error: %s", str(e), exc_info=True)
             yield {"type": "error", "data": {"message": f"处理过程中出现错误: {str(e)}"}}
 
     def _handle_rag_query(
-        self, query: str, knowledge_base_id: Optional[str], user_id: Optional[str], session_id: Optional[str], document_ids: Optional[List[str]] = None, has_files: bool = False, file_contexts: Optional[List[Dict]] = None, intent_info: Optional[Dict] = None
+        self, query: str, knowledge_base_id: Optional[str], user_id: Optional[str], session_id: Optional[str], document_ids: Optional[List[str]] = None, has_files: bool = False, file_contexts: Optional[List[Dict]] = None, intent_info: Optional[Dict] = None, is_follow_up: bool = False
     ) -> Dict[str, Any]:
         """
         处理RAG问答路径（同步版本）
@@ -274,7 +283,7 @@ class SmartRouter:
 
         检索策略选择：
         - document_ids存在：直接加载，确保文档内容完整
-        - session_id存在且上一轮是RAG：复用上下文
+        - 追问场景(is_follow_up=True)且上一轮是RAG：复用上下文
         - 默认：从知识库检索
 
         Args:
@@ -286,6 +295,7 @@ class SmartRouter:
             has_files: 是否包含文件上下文
             file_contexts: 文件上下文列表
             intent_info: 意图识别附加信息
+            is_follow_up: 是否为追问场景，仅在追问时复用上一轮上下文
 
         Returns:
             包含response、sources、route_type等的字典
@@ -312,8 +322,9 @@ class SmartRouter:
                 context, sources, has_degradation = self._retrieve_from_knowledge_base(
                     query, knowledge_base_id, user_id, has_files, filter_metadata, top_k=20,
                 )
-        else:
-            prev_context = self._get_previous_rag_context(session_id)
+        elif is_follow_up:
+            # 仅在追问场景下复用上一轮RAG上下文，避免不同问题返回相同检索结果
+            prev_context = self._get_previous_rag_context(session_id, knowledge_base_id)
             if prev_context:
                 context = prev_context["context"]
                 sources = prev_context["sources"]
@@ -321,6 +332,10 @@ class SmartRouter:
                 context, sources, has_degradation = self._retrieve_from_knowledge_base(
                     query, knowledge_base_id, user_id, has_files,
                 )
+        else:
+            context, sources, has_degradation = self._retrieve_from_knowledge_base(
+                query, knowledge_base_id, user_id, has_files,
+            )
 
         file_context_str = self._build_file_context(file_contexts)
 
@@ -350,8 +365,19 @@ class SmartRouter:
             }
 
         prompt = self._build_rag_prompt(query, context, file_context_str, has_degradation=has_degradation, knowledge_base_id=knowledge_base_id)
-        messages = [{"role": "user", "content": prompt}]
-        result = self._llm.chat(messages, temperature=0.7)
+        messages = self._build_rag_messages(prompt)
+        try:
+            result = self._llm.chat(messages, temperature=0.3)
+        except Exception as e:
+            logger.error("RAG LLM generation failed: %s", str(e), exc_info=True)
+            return {
+                "response": "抱歉，生成回答时出现错误，请稍后重试。",
+                "route_type": "rag",
+                "sources": sources,
+                "context": context,
+                "token_count": 0,
+                "trace_id": get_trace_id(),
+            }
 
         return {
             "response": result.get("content", ""),
@@ -363,7 +389,7 @@ class SmartRouter:
         }
 
     def _handle_rag_query_stream(
-        self, query: str, knowledge_base_id: Optional[str], user_id: Optional[str], session_id: Optional[str], document_ids: Optional[List[str]] = None, has_files: bool = False, file_contexts: Optional[List[Dict]] = None, intent_info: Optional[Dict] = None
+        self, query: str, knowledge_base_id: Optional[str], user_id: Optional[str], session_id: Optional[str], document_ids: Optional[List[str]] = None, has_files: bool = False, file_contexts: Optional[List[Dict]] = None, intent_info: Optional[Dict] = None, is_follow_up: bool = False
     ) -> Generator[Dict[str, Any], None, None]:
         """
         处理RAG问答路径（流式版本）
@@ -375,6 +401,17 @@ class SmartRouter:
         1. sources: 检索结果
         2. content: 流式文本片段（多次）
         3. done: 生成完成
+
+        Args:
+            query: 用户查询
+            knowledge_base_id: 知识库ID
+            user_id: 用户ID
+            session_id: 会话ID
+            document_ids: 指定文档ID列表
+            has_files: 是否包含文件上下文
+            file_contexts: 文件上下文列表
+            intent_info: 意图识别附加信息
+            is_follow_up: 是否为追问场景，仅在追问时复用上一轮上下文
 
         Yields:
             SSE事件字典，包含type和data字段
@@ -402,8 +439,9 @@ class SmartRouter:
                     query, knowledge_base_id, user_id, has_files, filter_metadata, top_k=20,
                 )
                 yield {"type": "sources", "data": sources}
-        else:
-            prev_context = self._get_previous_rag_context(session_id)
+        elif is_follow_up:
+            # 仅在追问场景下复用上一轮RAG上下文，避免不同问题返回相同检索结果
+            prev_context = self._get_previous_rag_context(session_id, knowledge_base_id)
             if prev_context:
                 context = prev_context["context"]
                 sources = prev_context["sources"]
@@ -413,6 +451,11 @@ class SmartRouter:
                     query, knowledge_base_id, user_id, has_files,
                 )
                 yield {"type": "sources", "data": sources}
+        else:
+            context, sources, has_degradation = self._retrieve_from_knowledge_base(
+                query, knowledge_base_id, user_id, has_files,
+            )
+            yield {"type": "sources", "data": sources}
 
         file_context_str = self._build_file_context(file_contexts)
 
@@ -437,11 +480,11 @@ class SmartRouter:
             return
 
         prompt = self._build_rag_prompt(query, context, file_context_str, has_degradation=has_degradation, knowledge_base_id=knowledge_base_id)
-        messages = [{"role": "user", "content": prompt}]
+        messages = self._build_rag_messages(prompt)
 
         full_response = ""
         try:
-            for chunk in self._llm.chat_stream(messages, temperature=0.7):
+            for chunk in self._llm.chat_stream(messages, temperature=0.3):
                 full_response += chunk
                 yield {"type": "content", "data": {"text": chunk}}
         except Exception as e:
@@ -518,9 +561,8 @@ class SmartRouter:
                     f"用户问题：{query}\n\n"
                     f"请根据以上知识库信息准确回答用户的问题。如果用户问文档数量，请直接给出准确数字。如果用户问文档列表，请列出所有文档名称。"
                 )
-            messages = [{"role": "user", "content": prompt}]
-            result = self._llm.chat(messages, temperature=0.3)
 
+            # 构建sources（在LLM调用之前，确保降级时也可使用）
             sources = []
             for doc in documents:
                 sources.append({
@@ -536,6 +578,19 @@ class SmartRouter:
                     "score": 1.0,
                     "source": "kb_metadata",
                 })
+
+            messages = [{"role": "user", "content": prompt}]
+            try:
+                result = self._llm.chat(messages, temperature=0.3)
+            except Exception as e:
+                logger.error("KB metadata LLM generation failed: %s", str(e))
+                return {
+                    "response": f"知识库 '{kb.name}' 共有 {len(documents)} 个文档，{kb.total_chunks} 个分块。",
+                    "route_type": "rag",
+                    "sources": sources,
+                    "token_count": 0,
+                    "trace_id": get_trace_id(),
+                }
 
             return {
                 "response": result.get("content", ""),
@@ -606,12 +661,23 @@ class SmartRouter:
 
             yield {"type": "sources", "data": sources}
 
-            prompt = (
-                f"以下是知识库的详细信息：\n\n"
-                f"{kb_info}\n"
-                f"用户问题：{query}\n\n"
-                f"请根据以上知识库信息准确回答用户的问题。如果用户问文档数量，请直接给出准确数字。如果用户问文档列表，请列出所有文档名称。"
-            )
+            prompt = None
+            pm = get_prompt_manager()
+            if pm:
+                try:
+                    prompt = pm.render(
+                        "rag.kb_metadata_query",
+                        {"kb_info": kb_info, "query": query},
+                    )
+                except Exception as e:
+                    logger.warning("PromptManager render failed for kb_metadata_query_stream: %s", str(e))
+            if not prompt:
+                prompt = (
+                    f"以下是知识库的详细信息：\n\n"
+                    f"{kb_info}\n"
+                    f"用户问题：{query}\n\n"
+                    f"请根据以上知识库信息准确回答用户的问题。如果用户问文档数量，请直接给出准确数字。如果用户问文档列表，请列出所有文档名称。"
+                )
             messages = [{"role": "user", "content": prompt}]
 
             full_response = ""
@@ -720,13 +786,23 @@ class SmartRouter:
             包含response、route_type的字典
         """
         messages = self._build_chitchat_messages(query, session_id)
-        result = self._llm.chat(messages, temperature=0.9)
+        try:
+            result = self._llm.chat(messages, temperature=0.9)
+        except Exception as e:
+            logger.error("Chitchat LLM generation failed: %s", str(e), exc_info=True)
+            return {
+                "response": "抱歉，系统暂时无法回复，请稍后重试。",
+                "route_type": "chitchat",
+                "sources": [],
+                "token_count": 0,
+                "trace_id": get_trace_id(),
+            }
         return {
-            "response": result.get("content", ""),
             "route_type": "chitchat",
             "sources": [],
             "token_count": result.get("total_tokens", 0),
             "trace_id": get_trace_id(),
+            "response": result.get("content", ""),
         }
 
     def _handle_chitchat_stream(
@@ -844,15 +920,22 @@ class SmartRouter:
                     logger.info("Retrieved %d results from kb_id=%s for query='%s'", len(results), kb_id, query[:50])
                     all_results.extend(results)
                 has_degradation, all_results = self._filter_degradation_marker(all_results)
+                # 过滤乱码内容并降权，避免乱码chunk占满检索位置
+                all_results = self._filter_garbled_content(all_results)
                 all_results.sort(key=lambda x: x.get("score", 0), reverse=True)
                 sources = all_results[:10]
                 # 对检索结果进行内容质量检测，标记加密残留和乱码
                 sources = self._detect_sources_quality(sources)
+                # 检索质量门控：检测检索结果与查询的相关性
+                # 如果检索结果与查询完全不相关，清空结果避免LLM基于不相关内容生成幻觉答案
+                sources = self._filter_irrelevant_sources(query, sources)
                 context = "\n\n".join(
                     f"[来源{i+1}] {r.get('content', '')}" for i, r in enumerate(sources)
                 )
             except Exception as e:
                 logger.error("RAG retrieval failed: %s", str(e), exc_info=True)
+                # 检索异常时设置降级标记，告知LLM检索结果可能不充分
+                has_degradation = True
 
         return context, sources, has_degradation
 
@@ -975,6 +1058,83 @@ class SmartRouter:
                     logger.warning("Direct load content decryption failed: %s", str(e))
             decrypted.append(item)
         return decrypted
+
+    def _filter_irrelevant_sources(
+        self,
+        query: str,
+        sources: List[Dict[str, Any]],
+        min_relevant_count: int = 1,
+        relevance_score_threshold: float = 0.3,
+    ) -> List[Dict[str, Any]]:
+        """
+        检索质量门控 - 过滤与查询不相关的检索结果
+
+        当检索结果与查询完全不相关时，如果仍传递给LLM，
+        LLM会基于不相关内容生成幻觉答案或自由发挥。
+        此方法通过Embedding相似度检测相关性，过滤掉不相关结果。
+
+        判定逻辑：
+        1. 计算查询与每个检索结果的语义相似度
+        2. 统计相似度超过阈值的结果数量
+        3. 如果相关结果数量不足，清空所有结果（避免LLM基于不相关内容生成答案）
+
+        Args:
+            query: 用户查询
+            sources: 检索结果列表
+            min_relevant_count: 最少相关结果数量，低于此值清空结果
+            relevance_score_threshold: 相关性分数阈值
+
+        Returns:
+            过滤后的检索结果（可能为空列表）
+        """
+        if not sources:
+            return sources
+
+        if not query or len(query.strip()) < 2:
+            return sources
+
+        try:
+            from app.core.embedding_manager import EmbeddingManager
+            embedding_mgr = EmbeddingManager.get_instance()
+            if embedding_mgr is None:
+                return sources
+
+            query_embedding = embedding_mgr.get_embedding(query[:300])
+            if query_embedding is None:
+                return sources
+
+            relevant_count = 0
+            for source in sources:
+                content = source.get("content", "")
+                if not content or len(content.strip()) < 10:
+                    continue
+                content_embedding = embedding_mgr.get_embedding(content[:300])
+                if content_embedding is None:
+                    continue
+
+                from app.utils.helpers import cosine_similarity
+                sim = cosine_similarity(query_embedding, content_embedding)
+                source["_query_similarity"] = round(sim, 4)
+
+                if sim >= relevance_score_threshold:
+                    relevant_count += 1
+
+            if relevant_count < min_relevant_count:
+                logger.warning(
+                    "Retrieval quality gate: only %d/%d sources relevant (threshold=%.2f) for query='%s', clearing all sources",
+                    relevant_count, len(sources), relevance_score_threshold, query[:50],
+                )
+                return []
+
+            logger.debug(
+                "Retrieval quality gate: %d/%d sources relevant for query='%s'",
+                relevant_count, len(sources), query[:50],
+            )
+            return sources
+
+        except Exception as e:
+            logger.warning("Retrieval quality gate check failed, keeping sources: %s", str(e))
+            return sources
 
     def _detect_sources_quality(self, sources: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """
@@ -1148,13 +1308,18 @@ class SmartRouter:
             logger.error("LLM rewrite query failed: %s", str(e))
             return None
 
-    def _get_previous_rag_context(self, session_id: Optional[str]) -> Optional[Dict[str, Any]]:
+    def _get_previous_rag_context(self, session_id: Optional[str], knowledge_base_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """
         获取上一轮RAG对话的上下文，用于追问场景复用
 
         当用户在对话中追问（如"给我个摘要"、"详细说说"等），
         从数据库中查询上一轮assistant消息的sources，
         重建context传递给LLM，避免重新检索导致结果不一致。
+
+        复用条件：
+        - 上一轮为RAG类型的assistant消息
+        - 当前请求的knowledge_base_id与上一轮所属会话的knowledge_base_id一致
+          （避免切换知识库后仍然复用旧知识库的上下文）
 
         复用场景：
         - 追问要求总结
@@ -1163,6 +1328,7 @@ class SmartRouter:
 
         Args:
             session_id: 会话ID
+            knowledge_base_id: 当前请求的知识库ID，用于校验是否与上一轮一致
 
         Returns:
             包含context和sources的字典，或None
@@ -1181,6 +1347,22 @@ class SmartRouter:
 
             if not last_assistant_msg or not last_assistant_msg.sources:
                 return None
+
+            # 校验当前请求的knowledge_base_id与上一轮所属会话的knowledge_base_id是否一致
+            # 如果不一致，说明用户切换了知识库，不应复用旧上下文
+            if knowledge_base_id:
+                try:
+                    from app import db
+                    from app.models.chat import ChatSession
+                    session = db.session.get(ChatSession, session_id)
+                    if session and session.knowledge_base_id != knowledge_base_id:
+                        logger.info(
+                            "Previous RAG context skipped: kb mismatch, current=%s, session=%s",
+                            knowledge_base_id, session.knowledge_base_id,
+                        )
+                        return None
+                except Exception as e:
+                    logger.warning("Failed to check session knowledge_base_id: %s", str(e))
 
             import json
             try:
@@ -1273,6 +1455,78 @@ class SmartRouter:
         return has_degradation, filtered
 
     @staticmethod
+    def _filter_garbled_content(results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """
+        过滤乱码内容并降权
+
+        检索结果中可能包含乱码chunk（PDF解析错误、编码问题等），
+        这些chunk对LLM生成答案没有价值，且会浪费上下文窗口。
+        处理策略：
+        1. 对content_quality为garbled的chunk大幅降权（分数乘以0.3）
+        2. 如果降权后仍有足够数量的非乱码结果，则过滤掉乱码chunk
+        3. 如果非乱码结果不足，保留部分乱码chunk避免结果为空
+
+        Args:
+            results: 检索结果列表
+
+        Returns:
+            过滤/降权后的结果列表
+        """
+        if not results:
+            return results
+
+        # 分离乱码和非乱码结果
+        normal_results = []
+        garbled_results = []
+        for r in results:
+            content_quality = r.get("metadata", {}).get("content_quality", {})
+            # 兼容dict和str类型的content_quality
+            if isinstance(content_quality, dict):
+                quality = content_quality.get("quality", "normal")
+            else:
+                quality = str(content_quality)
+            if quality == "garbled":
+                # 乱码内容降权
+                r["score"] = r.get("score", 0) * 0.3
+                garbled_results.append(r)
+            else:
+                normal_results.append(r)
+
+        # 如果非乱码结果足够（>=5），只保留非乱码结果
+        if len(normal_results) >= 5:
+            return normal_results
+
+        # 非乱码结果不足，保留部分乱码结果补充（最多补充3个）
+        supplement_count = min(3, len(garbled_results))
+        return normal_results + garbled_results[:supplement_count]
+
+    @staticmethod
+    def _clean_kb_tag_prefix(query: str) -> str:
+        """
+        清理查询中的知识库标记前缀
+
+        前端UI在用户选择知识库时会在查询前添加标记，如：
+        - 【#迪士尼文档】 迪士尼有哪些适合儿童玩的
+        - 【#技术手册】 如何安装
+
+        这些标记仅用于前端路由，不属于用户实际查询内容。
+        如果不去除，会严重影响：
+        1. 向量检索：标记文本会被embedding，导致语义偏移
+        2. BM25检索：标记中的关键词会参与匹配，干扰精确度
+        3. 查询改写：HyDE会基于标记内容生成假设性文档
+
+        Args:
+            query: 原始查询文本
+
+        Returns:
+            清理标记后的查询文本
+        """
+        import re
+        # 匹配【#xxx】格式的知识库标记，允许可选的空格
+        cleaned = re.sub(r'【#[^】]*】\s*', '', query)
+        return cleaned.strip() if cleaned.strip() else query
+
+    @staticmethod
     def _build_rag_prompt(query: str, context: str, file_context: str = "", has_degradation: bool = False, knowledge_base_id: Optional[str] = None) -> str:
         """
         构建RAG提示词
@@ -1360,9 +1614,11 @@ class SmartRouter:
                     f"1. 优先从参考资料中提取与问题相关的内容进行回答，并标注来源编号（如[来源1]）\n"
                     f"2. 如果参考资料中的信息不足以完整回答问题，请明确说明哪些部分来自检索结果，哪些部分是基于通用知识的补充\n"
                     f"3. 不要编造参考资料中不存在的信息\n\n"
-                    f"{ref_text}\n\n"
+                    f"---参考资料开始---\n"
+                    f"{ref_text}\n"
+                    f"---参考资料结束---\n\n"
                     f"用户问题：{query}\n\n"
-                    f"请给出诚实、准确的回答。"
+                    f"请给出诚实、准确的回答。回答总长度不应超过参考资料的总篇幅。"
                 )
             return (
                 f"用户问题：{query}\n\n"
@@ -1375,9 +1631,12 @@ class SmartRouter:
             ref_text = "\n\n".join(sections)
             return (
                 f"请基于以下参考资料回答用户问题。如果参考资料中没有相关信息，请明确说明。\n\n"
-                f"{ref_text}\n\n"
+                f"---参考资料开始---\n"
+                f"{ref_text}\n"
+                f"---参考资料结束---\n\n"
                 f"用户问题：{query}\n\n"
-                f"请给出准确、完整的回答，并在适当位置引用来源编号（如[来源1]）或文件名。"
+                f"请给出准确、简洁的回答，并在适当位置引用来源编号（如[来源1]）或文件名。"
+                f"注意：不要添加参考资料中不存在的信息，回答总长度不应超过参考资料的总篇幅。"
             )
         if knowledge_base_id:
             return (
@@ -1389,6 +1648,51 @@ class SmartRouter:
             f"用户问题：{query}\n\n"
             f"请根据你的知识回答。如果不确定，请明确说明。"
         )
+
+    def _build_rag_messages(self, prompt: str) -> List[Dict[str, str]]:
+        """
+        构建RAG LLM消息列表，分离system和user角色
+
+        通过PromptManager的render_system_user方法获取分离的system和user文本，
+        构建包含system约束的消息列表。system消息中包含严格的grounding指令，
+        确保LLM仅基于参考资料回答，不使用外部知识扩展内容。
+
+        当PromptManager不可用或模板无system字段时，回退为纯user消息，
+        并在user消息前添加硬编码的grounding约束。
+
+        Args:
+            prompt: _build_rag_prompt生成的完整提示词
+
+        Returns:
+            消息列表，格式为[{"role": "system", "content": ...}, {"role": "user", "content": ...}]
+        """
+        pm = get_prompt_manager()
+        if pm:
+            try:
+                # 从prompt中提取query变量用于system prompt渲染
+                # 不需要传入ref_text等变量，system prompt只包含角色约束规则
+                system_text, _ = pm.render_system_user("rag.answer_generation", {})
+                if system_text:
+                    return [
+                        {"role": "system", "content": system_text},
+                        {"role": "user", "content": prompt},
+                    ]
+            except Exception as e:
+                logger.warning("render_system_user failed, using hardcoded system prompt: %s", str(e))
+
+        # 回退：在user消息前添加硬编码的grounding system指令
+        system_prompt = (
+            "你是一个严格基于参考资料回答问题的助手。你必须遵守以下规则：\n"
+            "1. 你的回答必须完全基于提供的参考资料，不得添加参考资料中不存在的信息\n"
+            "2. 不得使用你的参数知识或训练数据来补充回答\n"
+            "3. 如果参考资料不足以完整回答，请明确说明，而不是自行补充\n"
+            "4. 回答总长度不应超过参考资料的总篇幅\n"
+            "5. 每一条陈述都必须能在参考资料中找到依据，并引用来源编号"
+        )
+        return [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": prompt},
+        ]
 
     def _resolve_kb_ids(self, knowledge_base_id: Optional[str], user_id: Optional[str], has_files: bool) -> List[str]:
         """

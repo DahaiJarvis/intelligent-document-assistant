@@ -105,8 +105,10 @@ class AnswerVerifier:
     EMBEDDING_SIMILARITY_THRESHOLD = 0.55
     EMBEDDING_SUSPICIOUS_THRESHOLD = 0.35
 
-    HALLUCINATION_RATE_ALERT = 0.5
-    HALLUCINATION_RATE_CRITICAL = 0.8
+    HALLUCINATION_RATE_ALERT = 0.3
+    HALLUCINATION_RATE_CRITICAL = 0.6
+
+    OVERALL_RELEVANCE_THRESHOLD = 0.4
 
     def verify(
         self,
@@ -136,6 +138,10 @@ class AnswerVerifier:
         if not context or not context.strip():
             return self._empty_result("no_context")
 
+        # 整体相关性检测：答案与上下文的语义相似度
+        # 如果答案整体与上下文不相关，直接判定为高幻觉率
+        overall_relevance = self._check_overall_relevance(answer, context)
+
         claims = self._extract_claims(answer)
         if not claims:
             return self._empty_result("no_claims")
@@ -150,7 +156,58 @@ class AnswerVerifier:
             if suspicious_claims:
                 self._verify_tier2(suspicious_claims, context, query)
 
-        return self._aggregate_results(claims, query, answer, context)
+        result = self._aggregate_results(claims, query, answer, context)
+
+        # 整体相关性不足时，提升幻觉率并调整动作
+        if overall_relevance < self.OVERALL_RELEVANCE_THRESHOLD:
+            original_rate = result.get("hallucination_rate", 0.0)
+            adjusted_rate = max(original_rate, 1.0 - overall_relevance)
+            result["hallucination_rate"] = round(adjusted_rate, 4)
+            result["overall_relevance"] = round(overall_relevance, 4)
+            if adjusted_rate >= self.HALLUCINATION_RATE_CRITICAL:
+                result["action"] = "block_and_alert"
+            elif adjusted_rate >= self.HALLUCINATION_RATE_ALERT:
+                result["action"] = "regenerate"
+            logger.info(
+                "Overall relevance check: relevance=%.3f, adjusted hallucination_rate=%.3f (original=%.3f), action=%s",
+                overall_relevance, adjusted_rate, original_rate, result["action"],
+            )
+        else:
+            result["overall_relevance"] = round(overall_relevance, 4)
+
+        return result
+
+    def _check_overall_relevance(self, answer: str, context: str) -> float:
+        """
+        检测答案与上下文的整体语义相关性
+
+        声明级验证可能遗漏：LLM用自身知识补充大量内容，
+        虽然每个声明可能被上下文"部分支持"，但答案整体偏离了检索内容。
+        此方法通过Embedding计算答案与上下文的整体相似度来补充检测。
+
+        Args:
+            answer: AI生成的答案
+            context: 检索上下文
+
+        Returns:
+            整体相关性分数（0.0~1.0），越高表示答案越依赖上下文
+        """
+        embedding_mgr = _get_embedding_manager()
+        if embedding_mgr is None:
+            return 1.0
+
+        try:
+            answer_emb = embedding_mgr.get_embedding(answer[:500])
+            context_emb = embedding_mgr.get_embedding(context[:500])
+
+            if answer_emb is None or context_emb is None:
+                return 1.0
+
+            sim = self._cosine_similarity(answer_emb, context_emb)
+            return max(0.0, min(1.0, sim))
+        except Exception as e:
+            logger.warning("Overall relevance check failed: %s", str(e))
+            return 1.0
 
     def _extract_claims(self, answer: str) -> List[Claim]:
         """
@@ -445,15 +502,24 @@ class AnswerVerifier:
 
     @staticmethod
     def _empty_result(reason: str) -> Dict[str, Any]:
-        """返回空结果"""
+        """
+        返回空结果
+
+        无上下文或空答案时，应标记为需要拦截（action=block_and_alert），
+        避免LLM在无检索依据时自由发挥生成幻觉答案。
+        """
+        if reason in ("no_context", "empty_answer"):
+            action = "block_and_alert"
+        else:
+            action = reason
         return {
             "faithfulness": 0.0,
-            "hallucination_rate": 0.0,
+            "hallucination_rate": 1.0 if reason in ("no_context", "empty_answer") else 0.0,
             "supported_count": 0,
             "unsupported_count": 0,
             "uncertain_count": 0,
             "total_claims": 0,
             "claims": [],
-            "action": reason,
+            "action": action,
             "unsupported_claims": [],
         }

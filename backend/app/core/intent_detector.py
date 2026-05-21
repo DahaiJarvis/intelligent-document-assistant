@@ -641,7 +641,7 @@ class IntentDetector:
         if result is not None:
             return cls._record_and_return(result[0], result[1], _detect_start, query=query)
 
-        result = cls._layer3_llm(query)
+        result = cls._layer3_llm(query, knowledge_base_id)
         if result is not None:
             return cls._record_and_return(result[0], result[1], _detect_start, used_llm=True, query=query)
 
@@ -665,11 +665,13 @@ class IntentDetector:
            如"文件说了什么"、"文档内容"等
         4. 文件上传标记（has_files=True）
            用户上传文件时直接走RAG
-        5. 追问模式（FOLLOW_UP_PATTERNS）
+        5. 知识库选择标记（knowledge_base_id存在）
+           用户选择了知识库时直接走RAG，严格从知识库检索
+        6. 追问模式（FOLLOW_UP_PATTERNS）
            如"总结一下"、"详细说"等
-        6. 否定工具模式（NEGATIVE_TOOL_PATTERNS）
+        7. 否定工具模式（NEGATIVE_TOOL_PATTERNS）
            如"什么是天气"是知识查询而非工具调用
-        7. 闲聊否定工具模式（CHITCHAT_NEGATIVE_PATTERNS）
+        8. 闲聊否定工具模式（CHITCHAT_NEGATIVE_PATTERNS）
            如"不用搜索"、"随便聊聊"等
 
         Args:
@@ -713,6 +715,12 @@ class IntentDetector:
             return IntentType.KNOWLEDGE_QA, {
                 "reason": "has_file_context",
                 "confidence": 0.95,
+            }
+
+        if knowledge_base_id:
+            return IntentType.KNOWLEDGE_QA, {
+                "reason": "kb_selected",
+                "confidence": 0.93,
             }
 
         for pattern in cls.FOLLOW_UP_PATTERNS:
@@ -777,6 +785,13 @@ class IntentDetector:
 
         tool_name, matched_keyword, confidence = cls._match_realtime_keywords(query)
         if tool_name:
+            if knowledge_base_id:
+                logger.debug("Realtime keyword matched but kb selected: %s -> RAG", matched_keyword)
+                return IntentType.KNOWLEDGE_QA, {
+                    "reason": "realtime_keyword_with_kb",
+                    "matched_keyword": matched_keyword,
+                    "confidence": 0.88,
+                }
             logger.debug("Realtime keyword matched: %s -> %s (confidence=%.2f)", matched_keyword, tool_name, confidence)
             return IntentType.TOOL_CALL, {
                 "reason": "realtime_keyword",
@@ -826,6 +841,13 @@ class IntentDetector:
 
         for pattern in cls.TOOL_INTENT_PATTERNS:
             if re.search(pattern, query, re.IGNORECASE):
+                if knowledge_base_id:
+                    logger.debug("Tool intent pattern matched but kb selected: %s -> RAG", pattern)
+                    return IntentType.KNOWLEDGE_QA, {
+                        "reason": "tool_intent_pattern_with_kb",
+                        "matched_pattern": pattern,
+                        "confidence": 0.85,
+                    }
                 tool_name = cls._infer_tool_from_context(query)
                 logger.debug("Tool intent pattern matched: %s -> %s", pattern, tool_name)
                 return IntentType.TOOL_CALL, {
@@ -837,6 +859,13 @@ class IntentDetector:
 
         for indicator in cls.MULTI_STEP_INDICATORS:
             if re.search(indicator, query):
+                if knowledge_base_id:
+                    logger.debug("Multi step indicator matched but kb selected: %s -> RAG", indicator)
+                    return IntentType.KNOWLEDGE_QA, {
+                        "reason": "multi_step_with_kb",
+                        "indicator": indicator,
+                        "confidence": 0.8,
+                    }
                 return IntentType.TOOL_CALL, {
                     "reason": "multi_step",
                     "indicator": indicator,
@@ -862,7 +891,7 @@ class IntentDetector:
         return None
 
     @classmethod
-    def _layer3_llm(cls, query: str) -> Optional[Tuple[IntentType, Dict]]:
+    def _layer3_llm(cls, query: str, knowledge_base_id: Optional[str] = None) -> Optional[Tuple[IntentType, Dict]]:
         """
         第三层：LLM语义理解（兜底）
 
@@ -871,11 +900,12 @@ class IntentDetector:
 
         Args:
             query: 用户查询文本
+            knowledge_base_id: 知识库ID，存在时提示LLM优先考虑知识库问答
 
         Returns:
             匹配成功返回(意图类型, 元信息)元组，否则返回None
         """
-        return cls._llm_detect(query)
+        return cls._llm_detect(query, knowledge_base_id)
 
     @classmethod
     def _match_realtime_keywords(cls, query: str) -> Tuple[Optional[str], Optional[str], float]:
@@ -939,7 +969,7 @@ class IntentDetector:
         return "web_search"
 
     @classmethod
-    def _llm_detect(cls, query: str) -> Optional[Tuple[IntentType, Dict]]:
+    def _llm_detect(cls, query: str, knowledge_base_id: Optional[str] = None) -> Optional[Tuple[IntentType, Dict]]:
         """
         使用LLM进行意图识别
 
@@ -952,6 +982,7 @@ class IntentDetector:
 
         Args:
             query: 用户查询文本
+            knowledge_base_id: 知识库ID，存在时提示LLM优先考虑知识库问答
 
         Returns:
             匹配成功返回(意图类型, 元信息)元组，否则返回None
@@ -966,14 +997,21 @@ class IntentDetector:
                 try:
                     prompt = pm.render(
                         "agent.intent_detection",
-                        {"query": query},
+                        {"query": query, "has_knowledge_base": bool(knowledge_base_id)},
                     )
                 except Exception as e:
                     logger.warning("PromptManager render failed for intent_detection: %s", str(e))
             if not prompt:
+                kb_hint = ""
+                if knowledge_base_id:
+                    kb_hint = (
+                        "\n重要提示：用户当前已选择知识库，应优先从知识库中检索回答，"
+                        "除非查询明确需要实时数据（如当前天气、最新新闻），否则应判定为knowledge_qa。\n"
+                    )
                 prompt = (
                     f"判断以下用户查询的意图类型，只需返回JSON：\n\n"
-                    f'用户查询："{query}"\n\n'
+                    f'用户查询："{query}"\n'
+                    f"{kb_hint}\n"
                     f"意图类型：\n"
                     f"- tool_call: 需要实时数据或外部工具（天气/新闻/搜索/CRM/OA等）\n"
                     f"- knowledge_qa: 知识性问答，可基于已有知识回答\n"

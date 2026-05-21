@@ -1,11 +1,14 @@
 prompt_id: agent.intent_detection
 name: "LLM意图识别"
 description: "使用LLM判断用户查询的意图类型"
-version: "1.0.0"
+version: "1.1.0"
 template: |
   判断以下用户查询的意图类型，只需返回JSON：
 
   用户查询："{{query}}"
+  {% if has_knowledge_base %}
+  重要提示：用户当前已选择知识库，应优先从知识库中检索回答，除非查询明确需要实时数据（如当前天气、最新新闻），否则应判定为knowledge_qa。
+  {% endif %}
 
   意图类型：
   - tool_call: 需要实时数据或外部工具（天气/新闻/搜索/CRM/OA等）
@@ -18,6 +21,9 @@ variables:
   - name: query
     description: "用户查询"
     required: true
+  - name: has_knowledge_base
+    description: "用户是否已选择知识库"
+    required: false
 tags:
   - agent
   - intent_detection
