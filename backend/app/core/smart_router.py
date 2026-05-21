@@ -32,7 +32,8 @@
         print(event)
 """
 
-from typing import Any, Dict, Generator, List, Optional, Tuple
+from typing import Any, Dict, Generator, List, Optional, Tuple, Union
+import json
 
 from app.core.intent_detector import IntentDetector, IntentType
 from app.core.agent_graph import AgentGraph
@@ -149,7 +150,7 @@ class SmartRouter:
     def route(
         self,
         query: str,
-        knowledge_base_id: Optional[str] = None,
+        knowledge_base_id: Optional[Union[str, List[str]]] = None,
         document_ids: Optional[List[str]] = None,
         user_id: Optional[str] = None,
         session_id: Optional[str] = None,
@@ -173,7 +174,7 @@ class SmartRouter:
 
         Args:
             query: 用户查询
-            knowledge_base_id: 知识库ID
+            knowledge_base_id: 知识库ID，支持单个字符串或字符串列表
             document_ids: 指定文档ID列表
             user_id: 用户ID
             session_id: 会话ID
@@ -185,35 +186,45 @@ class SmartRouter:
         """
         from app.core.tracing import Span
 
-        # 清理查询中的知识库标记前缀（如【#迪士尼文档】），这些标记是前端UI添加的，
-        # 不属于用户实际查询内容，会干扰向量检索和BM25关键词匹配
-        cleaned_query = self._clean_kb_tag_prefix(query)
+        # 解析query中的知识库标记，提取标记映射关系
+        parse_result = self._parse_kb_tags(query)
+        cleaned_query = parse_result["cleaned_query"]
+        kb_tags = parse_result["kb_tags"]
 
-        with Span("smart_router.route", attributes={"query_length": len(cleaned_query), "has_kb": knowledge_base_id is not None}):
+        # 判断是否为多知识库查询场景
+        is_multi_kb = self._is_multi_kb_query(knowledge_base_id, kb_tags)
+
+        with Span("smart_router.route", attributes={"query_length": len(cleaned_query), "has_kb": knowledge_base_id is not None, "is_multi_kb": is_multi_kb}):
             rewritten_query = self._rewrite_query_with_context(cleaned_query, session_id)
             effective_query = rewritten_query or cleaned_query
             is_follow_up = rewritten_query is not None
-            intent, intent_info = IntentDetector.detect(effective_query, has_files=has_files, knowledge_base_id=knowledge_base_id)
-            logger.info("SmartRouter: query='%s' rewritten='%s' is_follow_up=%s → intent=%s, info=%s", query[:50], effective_query[:50] if rewritten_query else "N/A", is_follow_up, intent.value, intent_info)
+            # 多知识库场景下，使用第一个kb_id做意图检测（仅用于判断路由方向）
+            primary_kb_id = self._get_primary_kb_id(knowledge_base_id)
+            intent, intent_info = IntentDetector.detect(effective_query, has_files=has_files, knowledge_base_id=primary_kb_id)
+            logger.info("SmartRouter: query='%s' rewritten='%s' is_follow_up=%s is_multi_kb=%s -> intent=%s, info=%s", query[:50], effective_query[:50] if rewritten_query else "N/A", is_follow_up, is_multi_kb, intent.value, intent_info)
 
             self._record_behavior(
                 user_id=user_id or "", query=effective_query,
-                intent=intent.value, kb_id=knowledge_base_id or "",
+                intent=intent.value, kb_id=primary_kb_id or "",
             )
 
             if intent == IntentType.KNOWLEDGE_QA:
-                return self._handle_rag_query(effective_query, knowledge_base_id, user_id, session_id, document_ids=document_ids, has_files=has_files, file_contexts=file_contexts, intent_info=intent_info, is_follow_up=is_follow_up)
+                if is_multi_kb:
+                    return self._handle_rag_query_multi_kb(effective_query, knowledge_base_id, kb_tags, user_id, session_id, has_files=has_files, file_contexts=file_contexts, intent_info=intent_info)
+                return self._handle_rag_query(effective_query, primary_kb_id, user_id, session_id, document_ids=document_ids, has_files=has_files, file_contexts=file_contexts, intent_info=intent_info, is_follow_up=is_follow_up)
             elif intent == IntentType.TOOL_CALL:
-                return self._handle_agent_query(effective_query, knowledge_base_id, user_id, session_id, intent_info=intent_info)
+                return self._handle_agent_query(effective_query, primary_kb_id, user_id, session_id, intent_info=intent_info)
             elif intent == IntentType.CHITCHAT:
                 return self._handle_chitchat(effective_query, user_id, session_id)
             else:
-                return self._handle_rag_query(effective_query, knowledge_base_id, user_id, session_id, document_ids=document_ids, has_files=has_files, file_contexts=file_contexts, intent_info=intent_info, is_follow_up=is_follow_up)
+                if is_multi_kb:
+                    return self._handle_rag_query_multi_kb(effective_query, knowledge_base_id, kb_tags, user_id, session_id, has_files=has_files, file_contexts=file_contexts, intent_info=intent_info)
+                return self._handle_rag_query(effective_query, primary_kb_id, user_id, session_id, document_ids=document_ids, has_files=has_files, file_contexts=file_contexts, intent_info=intent_info, is_follow_up=is_follow_up)
 
     def route_stream(
         self,
         query: str,
-        knowledge_base_id: Optional[str] = None,
+        knowledge_base_id: Optional[Union[str, List[str]]] = None,
         document_ids: Optional[List[str]] = None,
         user_id: Optional[str] = None,
         session_id: Optional[str] = None,
@@ -240,30 +251,43 @@ class SmartRouter:
             SSE事件字典，包含type和data字段
         """
         try:
-            # 清理查询中的知识库标记前缀（如【#迪士尼文档】），这些标记是前端UI添加的，
-            # 不属于用户实际查询内容，会干扰向量检索和BM25关键词匹配
-            cleaned_query = self._clean_kb_tag_prefix(query)
+            # 解析query中的知识库标记，提取标记映射关系
+            parse_result = self._parse_kb_tags(query)
+            cleaned_query = parse_result["cleaned_query"]
+            kb_tags = parse_result["kb_tags"]
+
+            # 判断是否为多知识库查询场景
+            is_multi_kb = self._is_multi_kb_query(knowledge_base_id, kb_tags)
+
             rewritten_query = self._rewrite_query_with_context(cleaned_query, session_id)
             effective_query = rewritten_query or cleaned_query
             is_follow_up = rewritten_query is not None
-            intent, intent_info = IntentDetector.detect(effective_query, has_files=has_files, knowledge_base_id=knowledge_base_id)
-            logger.info("SmartRouter stream: query='%s' rewritten='%s' is_follow_up=%s → intent=%s, info=%s", query[:50], effective_query[:50] if rewritten_query else "N/A", is_follow_up, intent.value, intent_info)
+            # 多知识库场景下，使用第一个kb_id做意图检测（仅用于判断路由方向）
+            primary_kb_id = self._get_primary_kb_id(knowledge_base_id)
+            intent, intent_info = IntentDetector.detect(effective_query, has_files=has_files, knowledge_base_id=primary_kb_id)
+            logger.info("SmartRouter stream: query='%s' rewritten='%s' is_follow_up=%s is_multi_kb=%s -> intent=%s, info=%s", query[:50], effective_query[:50] if rewritten_query else "N/A", is_follow_up, is_multi_kb, intent.value, intent_info)
 
             self._record_behavior(
                 user_id=user_id or "", query=effective_query,
-                intent=intent.value, kb_id=knowledge_base_id or "",
+                intent=intent.value, kb_id=primary_kb_id or "",
             )
 
             yield {"type": "route", "data": {"intent": intent.value, "info": intent_info}}
 
             if intent == IntentType.KNOWLEDGE_QA:
-                yield from self._handle_rag_query_stream(effective_query, knowledge_base_id, user_id, session_id, document_ids=document_ids, has_files=has_files, file_contexts=file_contexts, intent_info=intent_info, is_follow_up=is_follow_up)
+                if is_multi_kb:
+                    yield from self._handle_rag_query_stream_multi_kb(effective_query, knowledge_base_id, kb_tags, user_id, session_id, has_files=has_files, file_contexts=file_contexts, intent_info=intent_info)
+                else:
+                    yield from self._handle_rag_query_stream(effective_query, primary_kb_id, user_id, session_id, document_ids=document_ids, has_files=has_files, file_contexts=file_contexts, intent_info=intent_info, is_follow_up=is_follow_up)
             elif intent == IntentType.TOOL_CALL:
-                yield from self._handle_agent_query_stream(effective_query, knowledge_base_id, user_id, session_id, intent_info=intent_info)
+                yield from self._handle_agent_query_stream(effective_query, primary_kb_id, user_id, session_id, intent_info=intent_info)
             elif intent == IntentType.CHITCHAT:
                 yield from self._handle_chitchat_stream(effective_query, user_id, session_id)
             else:
-                yield from self._handle_rag_query_stream(effective_query, knowledge_base_id, user_id, session_id, document_ids=document_ids, has_files=has_files, file_contexts=file_contexts, intent_info=intent_info, is_follow_up=is_follow_up)
+                if is_multi_kb:
+                    yield from self._handle_rag_query_stream_multi_kb(effective_query, knowledge_base_id, kb_tags, user_id, session_id, has_files=has_files, file_contexts=file_contexts, intent_info=intent_info)
+                else:
+                    yield from self._handle_rag_query_stream(effective_query, primary_kb_id, user_id, session_id, document_ids=document_ids, has_files=has_files, file_contexts=file_contexts, intent_info=intent_info, is_follow_up=is_follow_up)
         except Exception as e:
             logger.error("SmartRouter stream error: %s", str(e), exc_info=True)
             yield {"type": "error", "data": {"message": f"处理过程中出现错误: {str(e)}"}}
@@ -1730,3 +1754,656 @@ class SmartRouter:
             except Exception as e:
                 logger.error("Failed to resolve user knowledge bases: %s", str(e))
         return kb_ids
+
+    @staticmethod
+    def _get_primary_kb_id(knowledge_base_id: Optional[Union[str, List[str]]] = None) -> Optional[str]:
+        """
+        从knowledge_base_id参数中提取主知识库ID
+
+        多知识库场景下，部分组件（如意图检测）只需要一个kb_id，
+        此方法提取第一个作为主知识库ID。
+
+        Args:
+            knowledge_base_id: 知识库ID，可能是字符串或字符串列表
+
+        Returns:
+            第一个知识库ID字符串，或None
+        """
+        if knowledge_base_id is None:
+            return None
+        if isinstance(knowledge_base_id, list):
+            return knowledge_base_id[0] if knowledge_base_id else None
+        return knowledge_base_id
+
+    @staticmethod
+    def _is_multi_kb_query(
+        knowledge_base_id: Optional[Union[str, List[str]]] = None,
+        kb_tags: Optional[List[Dict[str, str]]] = None,
+    ) -> bool:
+        """
+        判断是否为多知识库查询场景
+
+        满足以下任一条件即为多知识库查询：
+        1. knowledge_base_id为列表且包含多个ID
+        2. query中包含多个知识库标记（如【#迪士尼文档】【#保险】）
+
+        Args:
+            knowledge_base_id: 知识库ID参数
+            kb_tags: 从query中解析出的知识库标记列表
+
+        Returns:
+            是否为多知识库查询
+        """
+        if isinstance(knowledge_base_id, list) and len(knowledge_base_id) > 1:
+            return True
+        if kb_tags and len(kb_tags) > 1:
+            return True
+        return False
+
+    @staticmethod
+    def _parse_kb_tags(query: str) -> Dict[str, Any]:
+        """
+        解析查询中的知识库标记，提取标记映射关系
+
+        前端UI在用户选择知识库时会在查询中添加标记，如：
+        - 【#迪士尼文档】 迪士尼有哪些适合儿童玩的
+        - 【#技术手册】 如何安装
+
+        此方法在原有_clean_kb_tag_prefix的基础上增强：
+        1. 提取所有【#xxx】标记及其名称
+        2. 清理query中的标记，得到干净的查询文本
+        3. 返回标记列表和清理后的查询
+
+        Args:
+            query: 原始查询文本
+
+        Returns:
+            {
+                "cleaned_query": 清理标记后的查询文本,
+                "kb_tags": [{"name": "迪士尼文档"}, {"name": "保险"}]
+            }
+        """
+        import re
+
+        kb_tags = []
+        # 匹配【#xxx】格式的知识库标记
+        tag_pattern = re.compile(r'【#([^】]*)】\s*')
+        matches = tag_pattern.finditer(query)
+
+        for match in matches:
+            kb_name = match.group(1).strip()
+            if kb_name:
+                kb_tags.append({"name": kb_name})
+
+        # 清理query中的标记
+        cleaned = tag_pattern.sub('', query)
+        cleaned = cleaned.strip() if cleaned.strip() else query
+
+        return {
+            "cleaned_query": cleaned,
+            "kb_tags": kb_tags,
+        }
+
+    def _resolve_kb_ids_from_tags(
+        self,
+        kb_tags: List[Dict[str, str]],
+        knowledge_base_id: Optional[Union[str, List[str]]] = None,
+    ) -> List[Dict[str, str]]:
+        """
+        根据知识库标记名称解析为知识库ID，并与前端传入的kb_id合并
+
+        处理流程：
+        1. 从kb_tags中提取知识库名称
+        2. 查询数据库将名称映射为kb_id
+        3. 与前端传入的knowledge_base_id合并去重
+
+        Args:
+            kb_tags: 从query中解析出的知识库标记列表
+            knowledge_base_id: 前端传入的知识库ID
+
+        Returns:
+            [{"kb_id": "xxx", "kb_name": "迪士尼文档"}, ...] 列表
+        """
+        resolved = []
+        seen_kb_ids = set()
+
+        # 先处理前端传入的kb_id列表
+        if knowledge_base_id:
+            if isinstance(knowledge_base_id, list):
+                for kb_id in knowledge_base_id:
+                    if kb_id and kb_id not in seen_kb_ids:
+                        seen_kb_ids.add(kb_id)
+                        # 查询知识库名称
+                        kb_name = self._get_kb_name_by_id(kb_id)
+                        resolved.append({"kb_id": kb_id, "kb_name": kb_name or ""})
+            elif isinstance(knowledge_base_id, str) and knowledge_base_id:
+                if knowledge_base_id not in seen_kb_ids:
+                    seen_kb_ids.add(knowledge_base_id)
+                    kb_name = self._get_kb_name_by_id(knowledge_base_id)
+                    resolved.append({"kb_id": knowledge_base_id, "kb_name": kb_name or ""})
+
+        # 再处理query标记中的知识库名称
+        for tag in kb_tags:
+            kb_name = tag.get("name", "")
+            if not kb_name:
+                continue
+            kb_id = self._get_kb_id_by_name(kb_name)
+            if kb_id and kb_id not in seen_kb_ids:
+                seen_kb_ids.add(kb_id)
+                resolved.append({"kb_id": kb_id, "kb_name": kb_name})
+
+        return resolved
+
+    @staticmethod
+    def _get_kb_name_by_id(kb_id: str) -> Optional[str]:
+        """
+        根据知识库ID查询知识库名称
+
+        Args:
+            kb_id: 知识库ID
+
+        Returns:
+            知识库名称，或None
+        """
+        try:
+            from app import db
+            from app.models.knowledge_base import KnowledgeBase
+            kb = db.session.query(KnowledgeBase.name).filter(
+                KnowledgeBase.id == kb_id,
+            ).first()
+            return kb.name if kb else None
+        except Exception as e:
+            logger.warning("Failed to get kb name by id: %s", str(e))
+            return None
+
+    @staticmethod
+    def _get_kb_id_by_name(kb_name: str) -> Optional[str]:
+        """
+        根据知识库名称查询知识库ID
+
+        Args:
+            kb_name: 知识库名称
+
+        Returns:
+            知识库ID，或None
+        """
+        try:
+            from app import db
+            from app.models.knowledge_base import KnowledgeBase
+            kb = db.session.query(KnowledgeBase.id).filter(
+                KnowledgeBase.name == kb_name,
+                KnowledgeBase.status == "active",
+            ).first()
+            return str(kb.id) if kb else None
+        except Exception as e:
+            logger.warning("Failed to get kb id by name: %s", str(e))
+            return None
+
+    def _decompose_multi_kb_query(
+        self,
+        query: str,
+        kb_tags: List[Dict[str, str]],
+        resolved_kbs: List[Dict[str, str]],
+    ) -> List[Dict[str, Any]]:
+        """
+        拆解多知识库查询为子问题列表
+
+        策略A（优先）：基于【#xxx】标记位置拆解
+        当query中存在知识库标记时，按标记将query分段，
+        每段对应一个知识库的子查询。
+
+        策略B（兜底）：LLM拆解
+        当query中没有标记但传入了多个kb_id时，
+        让LLM将query拆解为多个子问题并分配到各知识库。
+
+        Args:
+            query: 清理标记后的查询文本
+            kb_tags: 从原始query中解析出的知识库标记
+            resolved_kbs: 已解析的知识库列表 [{"kb_id", "kb_name"}]
+
+        Returns:
+            [{"sub_query": "子问题", "kb_id": "知识库ID", "kb_name": "知识库名称"}]
+        """
+        # 策略A：基于标记位置拆解
+        if kb_tags and len(kb_tags) == len(resolved_kbs):
+            return self._decompose_by_tags(query, kb_tags, resolved_kbs)
+
+        # 策略B：LLM拆解
+        if resolved_kbs:
+            return self._decompose_by_llm(query, resolved_kbs)
+
+        return []
+
+    def _decompose_by_tags(
+        self,
+        query: str,
+        kb_tags: List[Dict[str, str]],
+        resolved_kbs: List[Dict[str, str]],
+    ) -> List[Dict[str, Any]]:
+        """
+        基于知识库标记位置拆解子问题
+
+        将query按标记位置分段，每段关联到对应的知识库。
+        如果无法有效分段，则将完整query作为每个知识库的子查询。
+
+        Args:
+            query: 清理标记后的查询文本
+            kb_tags: 知识库标记列表
+            resolved_kbs: 已解析的知识库列表
+
+        Returns:
+            子问题列表
+        """
+        import re
+
+        # 重新解析原始query，获取每个标记后的文本段
+        # 原始query格式示例："从【#迪士尼文档】中找出...，再从【#保险】找出..."
+        # 清理后query格式："从中找出...，再从找出..."
+        # 需要用标记位置来切分
+
+        # 使用更精细的切分：在每个标记位置将query分为多段
+        # 简化策略：如果标记数量与知识库数量一致，将完整query作为每个库的子查询
+        # 但附加知识库名称作为检索增强
+        sub_queries = []
+
+        for i, resolved_kb in enumerate(resolved_kbs):
+            kb_name = resolved_kb.get("kb_name", "")
+            kb_id = resolved_kb.get("kb_id", "")
+
+            # 构建子查询：在原始query基础上附加知识库名称作为检索增强
+            sub_query = query
+            if kb_name and kb_name not in query:
+                sub_query = f"{kb_name} {query}"
+
+            sub_queries.append({
+                "sub_query": sub_query,
+                "kb_id": kb_id,
+                "kb_name": kb_name,
+            })
+
+        return sub_queries
+
+    def _decompose_by_llm(
+        self,
+        query: str,
+        resolved_kbs: List[Dict[str, str]],
+    ) -> List[Dict[str, Any]]:
+        """
+        使用LLM拆解多知识库查询为子问题
+
+        当query中没有明确的标记，但传入了多个知识库ID时，
+        让LLM分析query并将子问题分配到各知识库。
+
+        Args:
+            query: 用户查询文本
+            resolved_kbs: 已解析的知识库列表
+
+        Returns:
+            子问题列表
+        """
+        kb_list_str = "\n".join(
+            f"- 知识库名称: {kb['kb_name']}, 知识库ID: {kb['kb_id']}"
+            for kb in resolved_kbs
+        )
+
+        prompt = (
+            f"请将以下用户查询拆解为多个子问题，每个子问题对应一个知识库。\n\n"
+            f"用户查询: {query}\n\n"
+            f"可用的知识库:\n{kb_list_str}\n\n"
+            f"请返回JSON格式的结果，格式如下:\n"
+            f'[{{"sub_query": "子问题内容", "kb_name": "对应的知识库名称"}}]\n\n'
+            f"要求:\n"
+            f"1. 每个子问题应该是一个独立的、完整的查询\n"
+            f"2. 每个子问题必须对应一个可用的知识库\n"
+            f"3. 只返回JSON，不要其他内容\n"
+            f"4. 如果查询无法拆解，将完整查询分配给最相关的知识库\n"
+        )
+
+        try:
+            messages = [{"role": "user", "content": prompt}]
+            result = self._llm.chat(messages, temperature=0.1, max_tokens=500)
+            content = result.get("content", "")
+
+            # 解析JSON
+            if "[" in content and "]" in content:
+                json_str = content[content.index("["):content.rindex("]") + 1]
+                parsed = json.loads(json_str)
+
+                # 构建kb_name到kb_id的映射
+                name_to_id = {kb["kb_name"]: kb["kb_id"] for kb in resolved_kbs}
+
+                sub_queries = []
+                for item in parsed:
+                    kb_name = item.get("kb_name", "")
+                    kb_id = name_to_id.get(kb_name, "")
+                    if kb_id:
+                        sub_queries.append({
+                            "sub_query": item.get("sub_query", query),
+                            "kb_id": kb_id,
+                            "kb_name": kb_name,
+                        })
+
+                if sub_queries:
+                    return sub_queries
+        except Exception as e:
+            logger.warning("LLM decompose multi-kb query failed: %s", str(e))
+
+        # LLM拆解失败时，将完整query分配给每个知识库
+        return [
+            {
+                "sub_query": query,
+                "kb_id": kb["kb_id"],
+                "kb_name": kb["kb_name"],
+            }
+            for kb in resolved_kbs
+        ]
+
+    def _handle_rag_query_multi_kb(
+        self,
+        query: str,
+        knowledge_base_id: Optional[Union[str, List[str]]],
+        kb_tags: List[Dict[str, str]],
+        user_id: Optional[str],
+        session_id: Optional[str],
+        has_files: bool = False,
+        file_contexts: Optional[List[Dict]] = None,
+        intent_info: Optional[Dict] = None,
+    ) -> Dict[str, Any]:
+        """
+        处理多知识库RAG问答路径（同步版本）
+
+        处理流程：
+        1. 解析知识库标记，映射为kb_id列表
+        2. 拆解子问题
+        3. 对每个子问题分别检索对应知识库
+        4. 合并检索结果，标注来源知识库
+        5. 构建整合Prompt，调用LLM生成统一摘要
+
+        Args:
+            query: 用户查询（已清理标记）
+            knowledge_base_id: 知识库ID，可能是字符串或列表
+            kb_tags: 从原始query中解析出的知识库标记
+            user_id: 用户ID
+            session_id: 会话ID
+            has_files: 是否包含文件上下文
+            file_contexts: 文件上下文列表
+            intent_info: 意图识别附加信息
+
+        Returns:
+            包含response、sources、route_type等的字典
+        """
+        # 解析知识库ID
+        resolved_kbs = self._resolve_kb_ids_from_tags(kb_tags, knowledge_base_id)
+
+        if not resolved_kbs:
+            logger.warning("Multi-kb query but no resolved knowledge bases, falling back to single kb")
+            primary_kb_id = self._get_primary_kb_id(knowledge_base_id)
+            return self._handle_rag_query(query, primary_kb_id, user_id, session_id, has_files=has_files, file_contexts=file_contexts, intent_info=intent_info)
+
+        # 拆解子问题
+        sub_queries = self._decompose_multi_kb_query(query, kb_tags, resolved_kbs)
+
+        if not sub_queries:
+            logger.warning("Multi-kb query decomposition returned empty, using full query for all kbs")
+            sub_queries = [
+                {"sub_query": query, "kb_id": kb["kb_id"], "kb_name": kb["kb_name"]}
+                for kb in resolved_kbs
+            ]
+
+        # 分别检索每个知识库
+        all_sources = []
+        all_context_parts = []
+        has_degradation = False
+
+        for sq in sub_queries:
+            sub_query = sq["sub_query"]
+            kb_id = sq["kb_id"]
+            kb_name = sq["kb_name"]
+
+            context, sources, degradation = self._retrieve_from_knowledge_base(
+                sub_query, kb_id, user_id, has_files,
+            )
+
+            if degradation:
+                has_degradation = True
+
+            # 为检索结果标注来源知识库
+            for source in sources:
+                source["kb_name"] = kb_name
+                source["kb_id"] = kb_id
+
+            all_sources.extend(sources)
+
+            if context:
+                all_context_parts.append(f"【知识库: {kb_name}】\n{context}")
+
+        # 合并上下文
+        merged_context = "\n\n".join(all_context_parts)
+
+        file_context_str = self._build_file_context(file_contexts)
+
+        if not all_sources and not file_context_str:
+            no_result_msg = (
+                "抱歉，在指定的知识库中未检索到与您问题相关的内容。"
+                "建议：请确认知识库中是否有相关文档，或尝试换一种方式提问。"
+            )
+            logger.warning("Multi-kb RAG query: no sources for query='%s'", query[:50])
+            return {
+                "response": no_result_msg,
+                "route_type": "rag",
+                "sources": [],
+                "context": "",
+                "token_count": 0,
+                "trace_id": get_trace_id(),
+            }
+
+        # 构建多知识库整合Prompt
+        prompt = self._build_multi_kb_rag_prompt(query, merged_context, file_context_str, has_degradation=has_degradation)
+        messages = self._build_rag_messages(prompt)
+
+        try:
+            result = self._llm.chat(messages, temperature=0.3)
+        except Exception as e:
+            logger.error("Multi-kb RAG LLM generation failed: %s", str(e), exc_info=True)
+            return {
+                "response": "抱歉，生成回答时出现错误，请稍后重试。",
+                "route_type": "rag",
+                "sources": all_sources,
+                "context": merged_context,
+                "token_count": 0,
+                "trace_id": get_trace_id(),
+            }
+
+        return {
+            "response": result.get("content", ""),
+            "route_type": "rag",
+            "sources": all_sources,
+            "context": merged_context,
+            "token_count": result.get("total_tokens", 0),
+            "trace_id": get_trace_id(),
+        }
+
+    def _handle_rag_query_stream_multi_kb(
+        self,
+        query: str,
+        knowledge_base_id: Optional[Union[str, List[str]]],
+        kb_tags: List[Dict[str, str]],
+        user_id: Optional[str],
+        session_id: Optional[str],
+        has_files: bool = False,
+        file_contexts: Optional[List[Dict]] = None,
+        intent_info: Optional[Dict] = None,
+    ) -> Generator[Dict[str, Any], None, None]:
+        """
+        处理多知识库RAG问答路径（流式版本）
+
+        与_handle_rag_query_multi_kb逻辑相同，但以流式方式输出回复。
+
+        SSE事件顺序：
+        1. sources: 各知识库的检索结果
+        2. content: 流式文本片段（多次）
+        3. done: 生成完成
+
+        Args:
+            同_handle_rag_query_multi_kb
+
+        Yields:
+            SSE事件字典
+        """
+        # 解析知识库ID
+        resolved_kbs = self._resolve_kb_ids_from_tags(kb_tags, knowledge_base_id)
+
+        if not resolved_kbs:
+            logger.warning("Multi-kb stream query but no resolved knowledge bases, falling back to single kb")
+            primary_kb_id = self._get_primary_kb_id(knowledge_base_id)
+            yield from self._handle_rag_query_stream(query, primary_kb_id, user_id, session_id, has_files=has_files, file_contexts=file_contexts, intent_info=intent_info)
+            return
+
+        # 拆解子问题
+        sub_queries = self._decompose_multi_kb_query(query, kb_tags, resolved_kbs)
+
+        if not sub_queries:
+            sub_queries = [
+                {"sub_query": query, "kb_id": kb["kb_id"], "kb_name": kb["kb_name"]}
+                for kb in resolved_kbs
+            ]
+
+        # 分别检索每个知识库
+        all_sources = []
+        all_context_parts = []
+        has_degradation = False
+
+        for sq in sub_queries:
+            sub_query = sq["sub_query"]
+            kb_id = sq["kb_id"]
+            kb_name = sq["kb_name"]
+
+            context, sources, degradation = self._retrieve_from_knowledge_base(
+                sub_query, kb_id, user_id, has_files,
+            )
+
+            if degradation:
+                has_degradation = True
+
+            for source in sources:
+                source["kb_name"] = kb_name
+                source["kb_id"] = kb_id
+
+            all_sources.extend(sources)
+
+            if context:
+                all_context_parts.append(f"【知识库: {kb_name}】\n{context}")
+
+        # 推送检索结果
+        yield {"type": "sources", "data": all_sources}
+
+        # 合并上下文
+        merged_context = "\n\n".join(all_context_parts)
+        file_context_str = self._build_file_context(file_contexts)
+
+        if not all_sources and not file_context_str:
+            no_result_msg = (
+                "抱歉，在指定的知识库中未检索到与您问题相关的内容。"
+                "建议：请确认知识库中是否有相关文档，或尝试换一种方式提问。"
+            )
+            logger.warning("Multi-kb RAG stream: no sources for query='%s'", query[:50])
+            yield {"type": "content", "data": {"text": no_result_msg}}
+            yield {"type": "done", "data": {"response": no_result_msg, "route_type": "rag", "sources": [], "context": ""}}
+            return
+
+        # 构建多知识库整合Prompt
+        prompt = self._build_multi_kb_rag_prompt(query, merged_context, file_context_str, has_degradation=has_degradation)
+        messages = self._build_rag_messages(prompt)
+
+        full_response = ""
+        try:
+            for chunk in self._llm.chat_stream(messages, temperature=0.3):
+                full_response += chunk
+                yield {"type": "content", "data": {"text": chunk}}
+        except Exception as e:
+            logger.error("Multi-kb RAG stream generation failed: %s", str(e))
+            if not full_response:
+                full_response = "抱歉，生成回答时出现错误，请稍后重试。"
+                yield {"type": "content", "data": {"text": full_response}}
+
+        yield {"type": "done", "data": {"response": full_response, "route_type": "rag", "sources": all_sources, "context": merged_context}}
+
+    @staticmethod
+    def _build_multi_kb_rag_prompt(
+        query: str,
+        context: str,
+        file_context: str = "",
+        has_degradation: bool = False,
+    ) -> str:
+        """
+        构建多知识库整合RAG提示词
+
+        与_build_rag_prompt的区别：
+        - 明确告知LLM检索结果来自不同知识库
+        - 要求LLM整合不同来源的信息生成统一摘要
+        - 要求标注每条信息的来源知识库
+
+        Args:
+            query: 用户查询
+            context: 合并后的多知识库检索结果上下文
+            file_context: 文件上下文
+            has_degradation: 是否处于降级模式
+
+        Returns:
+            构建好的提示词字符串
+        """
+        sections = []
+
+        if file_context:
+            sections.append(f"用户上传的文件内容:\n{file_context}")
+
+        if context:
+            sections.append(
+                f"以下是从多个知识库中检索到的参考资料（已标注来源知识库）:\n{context}"
+            )
+
+        ref_text = "\n\n".join(sections)
+
+        if has_degradation:
+            if sections:
+                return (
+                    f"请基于以下参考资料回答用户问题。注意：部分检索结果相关性可能较低，"
+                    f"请谨慎参考，不要编造参考资料中不存在的信息。\n\n"
+                    f"---参考资料开始---\n"
+                    f"{ref_text}\n"
+                    f"---参考资料结束---\n\n"
+                    f"用户问题: {query}\n\n"
+                    f"要求:\n"
+                    f"1. 分别从各知识库中提取相关信息\n"
+                    f"2. 整合成一份连贯的摘要回答\n"
+                    f"3. 标注每条信息的来源知识库名称\n"
+                    f"4. 如果某个知识库中没有相关信息，请明确说明\n"
+                    f"5. 不要添加参考资料中不存在的信息"
+                )
+            return (
+                f"用户问题: {query}\n\n"
+                f"当前检索结果相关性不足，请基于已有信息谨慎回答，"
+                f"不要编造答案。如果无法回答，请明确说明。"
+            )
+
+        if sections:
+            return (
+                f"请基于以下来自不同知识库的参考资料，整合生成一份摘要回答。\n\n"
+                f"---参考资料开始---\n"
+                f"{ref_text}\n"
+                f"---参考资料结束---\n\n"
+                f"用户问题: {query}\n\n"
+                f"要求:\n"
+                f"1. 分别从各知识库中提取相关信息\n"
+                f"2. 整合成一份连贯的摘要回答\n"
+                f"3. 标注每条信息的来源知识库名称\n"
+                f"4. 如果某个知识库中没有相关信息，请明确说明\n"
+                f"5. 不要添加参考资料中不存在的信息\n"
+                f"6. 回答应条理清晰，按知识库来源分点说明"
+            )
+
+        return (
+            f"用户问题: {query}\n\n"
+            f"当前没有检索到与您问题相关的知识库内容。"
+            f"请明确告知用户未找到相关信息，避免编造答案。"
+        )

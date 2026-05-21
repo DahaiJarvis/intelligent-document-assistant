@@ -26,7 +26,7 @@ import json
 import uuid
 import threading
 from datetime import datetime, timezone
-from typing import Any, Dict, Generator, List, Optional
+from typing import Any, Dict, Generator, List, Optional, Union
 
 from flask import current_app
 from sqlalchemy import desc
@@ -686,7 +686,7 @@ class QAService:
         self,
         query: str,
         user_id: str,
-        knowledge_base_id: Optional[str] = None,
+        knowledge_base_id: Optional[Union[str, List[str]]] = None,
         document_ids: Optional[List[str]] = None,
         session_id: Optional[str] = None,
         has_files: bool = False,
@@ -705,7 +705,7 @@ class QAService:
         Args:
             query: 用户问题
             user_id: 用户ID
-            knowledge_base_id: 知识库ID
+            knowledge_base_id: 知识库ID，支持单个字符串或字符串列表
             session_id: 会话ID
 
         Returns:
@@ -713,9 +713,12 @@ class QAService:
         """
         from app.core.tracing import Span
 
+        # 将knowledge_base_id统一为List[str]格式传给SmartRouter
+        normalized_kb_id = self._normalize_knowledge_base_id(knowledge_base_id)
+
         with Span("qa_service.ask", attributes={"user_id": user_id, "has_kb": knowledge_base_id is not None}):
             return self._ask_impl(
-                query, user_id, knowledge_base_id, session_id,
+                query, user_id, normalized_kb_id, session_id,
                 has_files, file_contexts, document_ids,
             )
 
@@ -723,7 +726,7 @@ class QAService:
         self,
         query: str,
         user_id: str,
-        knowledge_base_id: Optional[str] = None,
+        knowledge_base_id: Optional[Union[str, List[str]]] = None,
         session_id: Optional[str] = None,
         has_files: bool = False,
         file_contexts: Optional[List[Dict]] = None,
@@ -872,7 +875,7 @@ class QAService:
         self,
         query: str,
         user_id: str,
-        knowledge_base_id: Optional[str] = None,
+        knowledge_base_id: Optional[Union[str, List[str]]] = None,
         document_ids: Optional[List[str]] = None,
         session_id: Optional[str] = None,
         has_files: bool = False,
@@ -1100,6 +1103,32 @@ class QAService:
                 db.session.rollback()
             except Exception:
                 pass
+
+    @staticmethod
+    def _normalize_knowledge_base_id(
+        knowledge_base_id: Optional[Union[str, List[str]]] = None,
+    ) -> Optional[Union[str, List[str]]]:
+        """
+        将knowledge_base_id统一为List[str]格式（多知识库场景）
+
+        当前端传入数组时，直接使用；当传入单个字符串时，保持原样。
+        SmartRouter内部会根据类型判断是否走多库检索分支。
+
+        Args:
+            knowledge_base_id: 原始知识库ID，可能是字符串或字符串列表
+
+        Returns:
+            统一格式后的knowledge_base_id
+        """
+        if knowledge_base_id is None:
+            return None
+        if isinstance(knowledge_base_id, list):
+            if len(knowledge_base_id) == 0:
+                return None
+            if len(knowledge_base_id) == 1:
+                return knowledge_base_id[0]
+            return knowledge_base_id
+        return knowledge_base_id
 
     def create_session(
         self, user_id: str, knowledge_base_id: Optional[str] = None, title: str = "新对话"

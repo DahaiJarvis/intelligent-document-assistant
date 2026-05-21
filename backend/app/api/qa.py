@@ -203,10 +203,14 @@ def ask():
     user = request.current_user
     qa_service = QAService()
 
+    # 兼容knowledge_base_id的string和array两种格式
+    kb_id_raw = data.get("knowledge_base_id")
+    knowledge_base_id = kb_id_raw if isinstance(kb_id_raw, list) else kb_id_raw
+
     result = qa_service.ask(
         query=data["query"],
         user_id=user["user_id"],
-        knowledge_base_id=data.get("knowledge_base_id"),
+        knowledge_base_id=knowledge_base_id,
         document_ids=data.get("document_ids", []),
         session_id=data.get("session_id"),
         has_files=data.get("has_files", False),
@@ -257,11 +261,15 @@ def ask_stream():
     user = request.current_user
     qa_service = QAService()
 
+    # 兼容knowledge_base_id的string和array两种格式
+    kb_id_raw = data.get("knowledge_base_id")
+    knowledge_base_id = kb_id_raw if isinstance(kb_id_raw, list) else kb_id_raw
+
     def generate():
         for event in qa_service.ask_stream(
             query=data["query"],
             user_id=user["user_id"],
-            knowledge_base_id=data.get("knowledge_base_id"),
+            knowledge_base_id=knowledge_base_id,
             document_ids=data.get("document_ids", []),
             session_id=data.get("session_id"),
             has_files=data.get("has_files", False),
