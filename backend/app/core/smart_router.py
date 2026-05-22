@@ -1558,6 +1558,9 @@ class SmartRouter:
         根据检索结果和文件上下文构建完整的RAG提示词，
         支持降级模式（当检索相关性不足时提示LLM避免幻觉）。
 
+        注意：此方法仅在sections非空时被调用（上层已对无检索结果场景提前返回），
+        因此不需要处理无上下文的分支。
+
         提示词结构：
         1. 文件上下文（如果有）
         2. 知识库检索结果（如果有）
@@ -1574,7 +1577,7 @@ class SmartRouter:
             context: 知识库检索结果上下文
             file_context: 文件上下文
             has_degradation: 是否处于降级模式
-            knowledge_base_id: 知识库ID，用于区分是否选了知识库
+            knowledge_base_id: 知识库ID（保留参数，当前逻辑不再依赖此参数选择变体）
 
         Returns:
             构建好的提示词字符串
@@ -1591,86 +1594,44 @@ class SmartRouter:
         if pm:
             try:
                 if has_degradation:
-                    if sections:
-                        ref_text = "\n\n".join(sections)
-                        return pm.render(
-                            "rag.answer_generation",
-                            {"ref_text": ref_text, "query": query},
-                            variant="degradation",
-                        )
-                    if knowledge_base_id:
-                        return pm.render(
-                            "rag.answer_generation",
-                            {"query": query},
-                            variant="degradation_no_context",
-                        )
-                    return pm.render(
-                        "rag.answer_generation",
-                        {"query": query},
-                        variant="no_kb_no_context",
-                    )
-                if sections:
                     ref_text = "\n\n".join(sections)
                     return pm.render(
                         "rag.answer_generation",
                         {"ref_text": ref_text, "query": query},
+                        variant="degradation",
                     )
-                if knowledge_base_id:
-                    return pm.render(
-                        "rag.answer_generation",
-                        {"query": query},
-                        variant="kb_no_context",
-                    )
+                ref_text = "\n\n".join(sections)
                 return pm.render(
                     "rag.answer_generation",
-                    {"query": query},
-                    variant="no_context",
+                    {"ref_text": ref_text, "query": query},
                 )
             except Exception as e:
                 logger.warning("PromptManager render failed, falling back to hardcoded: %s", str(e))
 
         if has_degradation:
-            if sections:
-                ref_text = "\n\n".join(sections)
-                return (
-                    f"请基于以下参考资料回答用户问题。\n\n"
-                    f"提示：当前检索结果与您问题的相关性可能不够充分，但其中可能包含部分有价值的信息。请按以下原则回答：\n"
-                    f"1. 优先从参考资料中提取与问题相关的内容进行回答，并标注来源编号（如[来源1]）\n"
-                    f"2. 如果参考资料中的信息不足以完整回答问题，请明确说明哪些部分来自检索结果，哪些部分是基于通用知识的补充\n"
-                    f"3. 不要编造参考资料中不存在的信息\n\n"
-                    f"---参考资料开始---\n"
-                    f"{ref_text}\n"
-                    f"---参考资料结束---\n\n"
-                    f"用户问题：{query}\n\n"
-                    f"请给出诚实、准确的回答。回答总长度不应超过参考资料的总篇幅。"
-                )
-            return (
-                f"用户问题：{query}\n\n"
-                f"当前没有检索到与您问题相关的知识库内容。"
-                f"请明确告知用户未找到相关信息，避免编造答案。"
-                f"如果可以根据通用知识回答，请明确说明这是基于通用知识而非知识库内容。"
-            )
-
-        if sections:
             ref_text = "\n\n".join(sections)
             return (
-                f"请基于以下参考资料回答用户问题。如果参考资料中没有相关信息，请明确说明。\n\n"
+                f"请基于以下参考资料回答用户问题。\n\n"
+                f"提示：当前检索结果与您问题的相关性可能不够充分，但其中可能包含部分有价值的信息。请按以下原则回答：\n"
+                f"1. 优先从参考资料中提取与问题相关的内容进行回答，并标注来源编号（如[来源1]）\n"
+                f"2. 如果参考资料中的信息不足以完整回答问题，请明确说明哪些部分来自检索结果，哪些部分是基于通用知识的补充\n"
+                f"3. 不要编造参考资料中不存在的信息\n\n"
                 f"---参考资料开始---\n"
                 f"{ref_text}\n"
                 f"---参考资料结束---\n\n"
                 f"用户问题：{query}\n\n"
-                f"请给出准确、简洁的回答，并在适当位置引用来源编号（如[来源1]）或文件名。"
-                f"注意：不要添加参考资料中不存在的信息，回答总长度不应超过参考资料的总篇幅。"
+                f"请给出诚实、准确的回答。回答总长度不应超过参考资料的总篇幅。"
             )
-        if knowledge_base_id:
-            return (
-                f"用户问题：{query}\n\n"
-                f"当前知识库中未检索到与您问题相关的内容，请明确告知用户未找到相关信息，"
-                f"不要基于通用知识编造答案。建议用户尝试换一种方式提问或检查知识库中的文档。"
-            )
+
+        ref_text = "\n\n".join(sections)
         return (
+            f"请基于以下参考资料回答用户问题。如果参考资料中没有相关信息，请明确说明。\n\n"
+            f"---参考资料开始---\n"
+            f"{ref_text}\n"
+            f"---参考资料结束---\n\n"
             f"用户问题：{query}\n\n"
-            f"请根据你的知识回答。如果不确定，请明确说明。"
+            f"请给出准确、简洁的回答，并在适当位置引用来源编号（如[来源1]）或文件名。"
+            f"注意：不要添加参考资料中不存在的信息，回答总长度不应超过参考资料的总篇幅。"
         )
 
     def _build_rag_messages(self, prompt: str) -> List[Dict[str, str]]:

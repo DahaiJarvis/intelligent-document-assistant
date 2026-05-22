@@ -153,17 +153,6 @@ class TestRAGPrompts:
         expected = spec_text.format(query="测试问题")
         assert rendered == expected
 
-    def test_answer_generation_degradation_no_context(self, pm):
-        entry = PROMPT_REGISTRY["rag.answer_generation:degradation_no_context"]
-        spec_text = _get_spec_const(entry)
-        rendered = pm.render(
-            "rag.answer_generation",
-            {"query": "测试问题"},
-            variant="degradation_no_context",
-        )
-        expected = spec_text.format(query="测试问题")
-        assert rendered == expected
-
     def test_kb_metadata_query(self, pm):
         entry = PROMPT_REGISTRY["rag.kb_metadata_query"]
         spec_text = _get_spec_const(entry)
@@ -583,7 +572,6 @@ class TestPromptManagerVariants:
         variants = pm.list_variants("rag.answer_generation")
         assert "degradation" in variants
         assert "no_context" in variants
-        assert "degradation_no_context" in variants
 
     def test_nonexistent_variant_falls_back(self, pm):
         rendered = pm.render(

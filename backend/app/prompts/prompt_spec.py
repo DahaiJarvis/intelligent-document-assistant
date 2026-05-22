@@ -16,19 +16,24 @@ Prompt SPEC - 硬编码Prompt精确文本锁定文档
 
 RAG_ANSWER_GENERATION_NORMAL = (
     "请基于以下参考资料回答用户问题。如果参考资料中没有相关信息，请明确说明。\n\n"
-    "{ref_text}\n\n"
+    "---参考资料开始---\n"
+    "{ref_text}\n"
+    "---参考资料结束---\n\n"
     "用户问题：{query}\n\n"
-    "请给出准确、完整的回答，并在适当位置引用来源编号（如[来源1]）或文件名。"
+    "请给出准确、简洁的回答，并在适当位置引用来源编号（如[来源1]）或文件名。注意：不要添加参考资料中不存在的信息。"
 )
 RAG_ANSWER_GENERATION_NORMAL_VARS = ["ref_text", "query"]
 RAG_ANSWER_GENERATION_NORMAL_SOURCE = "smart_router.py::_build_rag_prompt (L893, sections非空+无降级)"
 
 RAG_ANSWER_GENERATION_DEGRADATION = (
     "请基于以下参考资料回答用户问题。\n\n"
-    "重要提示：当前检索结果与您的问题相关性较低，以下参考资料可能不能直接回答您的问题。"
-    "请优先明确告知用户未找到直接相关的信息，然后可以基于参考资料中可能相关的部分进行推测性回答，"
-    "但必须明确标注哪些是推测内容。切勿基于不相关内容编造答案。\n\n"
-    "{ref_text}\n\n"
+    "提示：当前检索结果与您问题的相关性可能不够充分，但其中可能包含部分有价值的信息。请按以下原则回答：\n"
+    "1. 优先从参考资料中提取与问题相关的内容进行回答，并标注来源编号（如[来源1]）\n"
+    "2. 如果参考资料中的信息不足以完整回答问题，请明确说明哪些部分来自检索结果，哪些部分是基于通用知识的补充\n"
+    "3. 不要编造参考资料中不存在的信息\n\n"
+    "---参考资料开始---\n"
+    "{ref_text}\n"
+    "---参考资料结束---\n\n"
     "用户问题：{query}\n\n"
     "请给出诚实、准确的回答。"
 )
@@ -37,20 +42,10 @@ RAG_ANSWER_GENERATION_DEGRADATION_SOURCE = "smart_router.py::_build_rag_prompt (
 
 RAG_ANSWER_GENERATION_NO_CONTEXT = (
     "用户问题：{query}\n\n"
-    "请根据你的知识回答。请注意，当前没有检索到相关的知识库内容，"
-    "回答可能不够准确。如果不确定，请明确说明。"
+    "请根据你的知识回答。如果不确定，请明确说明。"
 )
 RAG_ANSWER_GENERATION_NO_CONTEXT_VARS = ["query"]
 RAG_ANSWER_GENERATION_NO_CONTEXT_SOURCE = "smart_router.py::_build_rag_prompt (L893, sections为空+无降级)"
-
-RAG_ANSWER_GENERATION_DEGRADATION_NO_CONTEXT = (
-    "用户问题：{query}\n\n"
-    "当前没有检索到与您问题相关的知识库内容。"
-    "请明确告知用户未找到相关信息，避免编造答案。"
-    "如果可以根据通用知识回答，请明确说明这是基于通用知识而非知识库内容。"
-)
-RAG_ANSWER_GENERATION_DEGRADATION_NO_CONTEXT_VARS = ["query"]
-RAG_ANSWER_GENERATION_DEGRADATION_NO_CONTEXT_SOURCE = "smart_router.py::_build_rag_prompt (L893, sections为空+有降级)"
 
 RAG_KB_METADATA_QUERY = (
     "以下是知识库的详细信息：\n\n"
@@ -544,12 +539,6 @@ PROMPT_REGISTRY = {
         "spec_const": "RAG_ANSWER_GENERATION_NO_CONTEXT",
         "vars": RAG_ANSWER_GENERATION_NO_CONTEXT_VARS,
         "source": RAG_ANSWER_GENERATION_NO_CONTEXT_SOURCE,
-    },
-    "rag.answer_generation:degradation_no_context": {
-        "variant": "degradation_no_context",
-        "spec_const": "RAG_ANSWER_GENERATION_DEGRADATION_NO_CONTEXT",
-        "vars": RAG_ANSWER_GENERATION_DEGRADATION_NO_CONTEXT_VARS,
-        "source": RAG_ANSWER_GENERATION_DEGRADATION_NO_CONTEXT_SOURCE,
     },
     "rag.kb_metadata_query": {
         "variant": "",
