@@ -23,7 +23,7 @@ class AccuracyRecord(db.Model):
     session_id = db.Column(db.String(36), db.ForeignKey("chat_sessions.id"), nullable=False, index=True)
     kb_id = db.Column(db.String(36), default="", index=True)
 
-    query = db.Column(db.Text, default="")
+    user_query = db.Column(db.Text, default="")
     answer = db.Column(db.Text, default="")
 
     faithfulness = db.Column(db.Float, default=0.0)
@@ -47,7 +47,7 @@ class AccuracyRecord(db.Model):
             "message_id": self.message_id,
             "session_id": self.session_id,
             "kb_id": self.kb_id,
-            "query": self.query,
+            "user_query": self.user_query,
             "answer": self.answer[:200],
             "faithfulness": self.faithfulness,
             "hallucination_rate": self.hallucination_rate,

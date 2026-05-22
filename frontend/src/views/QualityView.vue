@@ -287,7 +287,11 @@
               </div>
               <div class="card-info">
                 <span class="card-value">{{ formatPercent(accuracyData.todayFaithfulness) }}</span>
-                <span class="card-label">今日忠实度</span>
+                <span class="card-label">{{ accuracyData.hasTodayData ? '今日忠实度' : '本周忠实度' }}</span>
+              </div>
+              <div v-if="!accuracyData.hasTodayData" class="card-alert warn">
+                <el-icon :size="14"><WarningFilled /></el-icon>
+                <span>今日无数据</span>
               </div>
               <div v-if="accuracyData.faithfulnessChange !== 0" class="card-change" :class="accuracyData.faithfulnessChange > 0 ? 'change-up' : 'change-down'">
                 <el-icon :size="12"><component :is="accuracyData.faithfulnessChange > 0 ? 'ArrowUp' : 'ArrowDown'" /></el-icon>
@@ -300,7 +304,7 @@
               </div>
               <div class="card-info">
                 <span class="card-value">{{ formatPercent(accuracyData.todayHallucination) }}</span>
-                <span class="card-label">今日幻觉率</span>
+                <span class="card-label">{{ accuracyData.hasTodayData ? '今日幻觉率' : '本周幻觉率' }}</span>
               </div>
               <div v-if="accuracyData.todayHallucination > 0.2" class="card-alert">
                 <el-icon :size="14"><WarningFilled /></el-icon>
@@ -312,8 +316,8 @@
                 <el-icon :size="24"><ChatDotRound /></el-icon>
               </div>
               <div class="card-info">
-                <span class="card-value">{{ accuracyData.todayVerified }}</span>
-                <span class="card-label">今日验证次数</span>
+                <span class="card-value">{{ accuracyData.hasTodayData ? accuracyData.todayVerified : accuracyData.weekTotalVerified }}</span>
+                <span class="card-label">{{ accuracyData.hasTodayData ? '今日验证次数' : '本周验证次数' }}</span>
               </div>
             </div>
             <div class="summary-card">
@@ -453,6 +457,10 @@ const accuracyData = ref({
   faithfulnessChange: 0,
   weekRegenerate: 0,
   weekBlocked: 0,
+  weekAvgFaithfulness: 0,
+  weekAvgHallucination: 0,
+  weekTotalVerified: 0,
+  hasTodayData: false,
 })
 const accuracyTrendChartRef = ref(null)
 const hotspotChartRef = ref(null)
@@ -859,13 +867,20 @@ async function loadAccuracyData() {
     ])
     if (summaryRes.code === 200) {
       const s = summaryRes.data || {}
+      const todayData = s.today || {}
+      const weekData = s.week || {}
+      const hasToday = (todayData.verified_count || 0) > 0
       accuracyData.value = {
-        todayFaithfulness: (s.today || {}).faithfulness || 0,
-        todayHallucination: (s.today || {}).hallucination_rate || 0,
-        todayVerified: (s.today || {}).verified_count || 0,
+        todayFaithfulness: hasToday ? todayData.faithfulness : (weekData.avg_faithfulness || 0),
+        todayHallucination: hasToday ? todayData.hallucination_rate : (weekData.avg_hallucination_rate || 0),
+        todayVerified: todayData.verified_count || 0,
         faithfulnessChange: s.faithfulness_change || 0,
-        weekRegenerate: (s.week || {}).regenerate_count || 0,
-        weekBlocked: (s.week || {}).blocked_count || 0,
+        weekRegenerate: weekData.regenerate_count || 0,
+        weekBlocked: weekData.blocked_count || 0,
+        weekAvgFaithfulness: weekData.avg_faithfulness || 0,
+        weekAvgHallucination: weekData.avg_hallucination_rate || 0,
+        weekTotalVerified: weekData.total_verified || 0,
+        hasTodayData: hasToday,
       }
     }
     await nextTick()

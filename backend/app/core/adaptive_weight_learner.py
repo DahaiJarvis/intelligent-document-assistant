@@ -11,7 +11,13 @@
 - 每路检索视为一个Beta分布的随机变量
 - 正反馈增加alpha，负反馈增加beta
 - 权重 = alpha / (alpha + beta)
-- 初始先验: alpha=1, beta=1 (均匀分布)
+- 初始先验: alpha/beta按默认权重比例设置，使归一化后恰好等于默认权重
+
+初始alpha/beta推导（alpha+beta=10，保证先验强度适中）：
+- vector:  alpha=8,  beta=2  -> raw=0.8  -> 归一化=0.4
+- bm25:    alpha=5,  beta=5  -> raw=0.5  -> 归一化=0.25
+- kg:      alpha=3,  beta=7  -> raw=0.3  -> 归一化=0.15
+- graphrag:alpha=4,  beta=6  -> raw=0.4  -> 归一化=0.2
 """
 
 import json
@@ -25,7 +31,9 @@ from app.utils.logger import logger
 RETRIEVAL_SOURCES = ["vector", "bm25", "kg", "graphrag"]
 REDIS_KEY_WEIGHTS = "ida:adaptive_weights"
 REDIS_KEY_FEEDBACK = "ida:retrieval_feedback"
-DEFAULT_WEIGHTS = {"vector": 1.0, "bm25": 1.0, "kg": 1.0, "graphrag": 1.0}
+DEFAULT_WEIGHTS = {"vector": 0.4, "bm25": 0.25, "kg": 0.15, "graphrag": 0.2}
+DEFAULT_ALPHA = {"vector": 8.0, "bm25": 5.0, "kg": 3.0, "graphrag": 4.0}
+DEFAULT_BETA = {"vector": 2.0, "bm25": 5.0, "kg": 7.0, "graphrag": 6.0}
 
 
 class AdaptiveWeightLearner(SingletonService):
@@ -45,8 +53,8 @@ class AdaptiveWeightLearner(SingletonService):
     def initialize(self):
         self._redis_client = None
         self._available = False
-        self._alpha = {s: 1.0 for s in RETRIEVAL_SOURCES}
-        self._beta = {s: 1.0 for s in RETRIEVAL_SOURCES}
+        self._alpha = dict(DEFAULT_ALPHA)
+        self._beta = dict(DEFAULT_BETA)
         self._current_weights = dict(DEFAULT_WEIGHTS)
         self._feedback_buffer: List[Dict[str, Any]] = []
         self._last_update_time = 0
@@ -379,8 +387,11 @@ class AdaptiveWeightLearner(SingletonService):
         """获取权重学习器统计信息"""
         return {
             "current_weights": self._current_weights,
+            "default_weights": dict(DEFAULT_WEIGHTS),
             "alpha": self._alpha,
             "beta": self._beta,
+            "default_alpha": dict(DEFAULT_ALPHA),
+            "default_beta": dict(DEFAULT_BETA),
             "redis_available": self._available,
             "feedback_buffer_size": len(self._feedback_buffer),
             "last_update_time": self._last_update_time,
@@ -388,8 +399,8 @@ class AdaptiveWeightLearner(SingletonService):
 
     def reset_weights(self) -> None:
         """重置权重为默认值"""
-        self._alpha = {s: 1.0 for s in RETRIEVAL_SOURCES}
-        self._beta = {s: 1.0 for s in RETRIEVAL_SOURCES}
+        self._alpha = dict(DEFAULT_ALPHA)
+        self._beta = dict(DEFAULT_BETA)
         self._current_weights = dict(DEFAULT_WEIGHTS)
         self._save_weights()
         logger.info("Adaptive weights reset to defaults")

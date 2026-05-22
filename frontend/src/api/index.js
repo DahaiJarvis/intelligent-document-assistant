@@ -219,6 +219,8 @@ export const monitoringApi = {
   accuracyClaims: (params) => api.get('/monitoring/accuracy/claims', { params }),
   hallucinationHotspots: (params) => api.get('/monitoring/accuracy/hallucination-hotspots', { params }),
   accuracyFeedbackHistory: (params) => api.get('/monitoring/accuracy/feedback-history', { params }),
+  adaptiveWeights: () => api.get('/qa/adaptive-weights'),
+  resetAdaptiveWeights: () => api.post('/qa/adaptive-weights/reset'),
 }
 
 export const workflowApi = {

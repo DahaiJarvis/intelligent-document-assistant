@@ -82,6 +82,76 @@
     <el-card shadow="hover" style="margin-top: 20px;">
       <template #header>
         <div style="display: flex; justify-content: space-between; align-items: center;">
+          <span>检索权重管理</span>
+          <div>
+            <el-button size="small" @click="loadAdaptiveWeights">刷新</el-button>
+            <el-button type="danger" size="small" @click="handleResetWeights" :loading="resettingWeights">重置权重</el-button>
+          </div>
+        </div>
+      </template>
+      <el-row :gutter="20">
+        <el-col :span="14">
+          <div style="margin-bottom: 16px; font-weight: 600; font-size: 14px;">当前权重 vs 默认权重</div>
+          <div v-for="label in weightLabels" :key="label.key" style="margin-bottom: 16px;">
+            <div style="display: flex; align-items: center; margin-bottom: 6px;">
+              <span style="width: 90px; font-size: 13px; color: #606266;">{{ label.name }}</span>
+              <span style="font-size: 13px; color: #409EFF; margin-right: 8px;">{{ (adaptiveWeightData.current_weights?.[label.key] ?? 0).toFixed(4) }}</span>
+              <span style="font-size: 12px; color: #909399;">默认 {{ (adaptiveWeightData.default_weights?.[label.key] ?? 0).toFixed(4) }}</span>
+              <el-tag
+                v-if="adaptiveWeightData.current_weights?.[label.key] !== adaptiveWeightData.default_weights?.[label.key]"
+                :type="getWeightChangeType(label.key)"
+                size="small"
+                style="margin-left: 8px;"
+              >
+                {{ getWeightChangeLabel(label.key) }}
+              </el-tag>
+            </div>
+            <div style="display: flex; gap: 4px; align-items: center;">
+              <el-progress
+                :percentage="Math.round((adaptiveWeightData.current_weights?.[label.key] ?? 0) * 100)"
+                :stroke-width="18"
+                :color="label.color"
+                style="flex: 1;"
+              />
+            </div>
+          </div>
+        </el-col>
+        <el-col :span="10">
+          <div style="margin-bottom: 16px; font-weight: 600; font-size: 14px;">贝叶斯参数</div>
+          <el-table :data="weightParamRows" stripe style="width: 100%" size="small">
+            <el-table-column prop="name" label="检索源" width="90" />
+            <el-table-column prop="alpha" label="Alpha" width="80">
+              <template #default="{ row }">{{ row.alpha.toFixed(2) }}</template>
+            </el-table-column>
+            <el-table-column prop="beta" label="Beta" width="80">
+              <template #default="{ row }">{{ row.beta.toFixed(2) }}</template>
+            </el-table-column>
+            <el-table-column label="置信度" min-width="100">
+              <template #default="{ row }">
+                <el-progress
+                  :percentage="Math.round((row.alpha / (row.alpha + row.beta)) * 100)"
+                  :stroke-width="10"
+                  :color="row.color"
+                />
+              </template>
+            </el-table-column>
+          </el-table>
+          <el-descriptions :column="1" border style="margin-top: 16px;" size="small">
+            <el-descriptions-item label="Redis状态">
+              <el-tag :type="adaptiveWeightData.redis_available ? 'success' : 'danger'" size="small">
+                {{ adaptiveWeightData.redis_available ? '可用' : '不可用' }}
+              </el-tag>
+            </el-descriptions-item>
+            <el-descriptions-item label="反馈缓冲区">{{ adaptiveWeightData.feedback_buffer_size ?? 0 }} 条</el-descriptions-item>
+            <el-descriptions-item label="上次更新">{{ adaptiveWeightData.last_update_time ? formatTime(adaptiveWeightData.last_update_time * 1000) : '未更新' }}</el-descriptions-item>
+          </el-descriptions>
+        </el-col>
+      </el-row>
+    </el-card>
+
+    <el-card shadow="hover" style="margin-top: 20px;">
+      <template #header>
+        <div style="display: flex; justify-content: space-between; align-items: center;">
           <span>告警中心</span>
           <div>
             <el-button type="primary" size="small" @click="evaluateAlerts" :loading="evaluatingAlerts">立即评估</el-button>
@@ -224,6 +294,7 @@
 <script setup>
 import { ref, computed, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { monitoringApi } from '../api'
+import { ElMessage, ElMessageBox } from 'element-plus'
 
 const stats = ref({})
 const auditLogs = ref([])
@@ -235,6 +306,28 @@ const alertRules = ref([])
 const activeAlerts = ref([])
 const alertHistory = ref([])
 const evaluatingAlerts = ref(false)
+
+const adaptiveWeightData = ref({})
+const resettingWeights = ref(false)
+
+const weightLabels = [
+  { key: 'vector', name: '向量检索', color: '#409EFF' },
+  { key: 'bm25', name: 'BM25检索', color: '#67C23A' },
+  { key: 'kg', name: '知识图谱', color: '#E6A23C' },
+  { key: 'graphrag', name: 'GraphRAG', color: '#F56C6C' },
+]
+
+const weightParamRows = computed(() => {
+  const data = adaptiveWeightData.value
+  if (!data.current_weights) return []
+  return weightLabels.map(label => ({
+    name: label.name,
+    key: label.key,
+    alpha: data.alpha?.[label.key] ?? 0,
+    beta: data.beta?.[label.key] ?? 0,
+    color: label.color,
+  }))
+})
 
 const auditChartRef = ref(null)
 const actionPieRef = ref(null)
@@ -355,6 +448,59 @@ async function evaluateAlerts() {
   }
 }
 
+async function loadAdaptiveWeights() {
+  try {
+    const res = await monitoringApi.adaptiveWeights()
+    if (res.code === 200) {
+      adaptiveWeightData.value = res.data
+    }
+  } catch (e) {
+    console.error('Failed to load adaptive weights:', e)
+  }
+}
+
+async function handleResetWeights() {
+  try {
+    await ElMessageBox.confirm(
+      '重置后所有检索权重将恢复为默认值，用户反馈学习的历史数据将被清除。确定要重置吗？',
+      '重置检索权重',
+      { type: 'warning', confirmButtonText: '确定重置', cancelButtonText: '取消' }
+    )
+    resettingWeights.value = true
+    const res = await monitoringApi.resetAdaptiveWeights()
+    if (res.code === 200) {
+      ElMessage.success('权重已重置为默认值')
+      await loadAdaptiveWeights()
+    } else {
+      ElMessage.error(res.message || '重置失败')
+    }
+  } catch (e) {
+    if (e !== 'cancel') {
+      ElMessage.error('重置失败: ' + (e.message || ''))
+    }
+  } finally {
+    resettingWeights.value = false
+  }
+}
+
+function getWeightChangeType(key) {
+  const current = adaptiveWeightData.value.current_weights?.[key] ?? 0
+  const defaultVal = adaptiveWeightData.value.default_weights?.[key] ?? 0
+  if (current > defaultVal) return 'success'
+  if (current < defaultVal) return 'danger'
+  return 'info'
+}
+
+function getWeightChangeLabel(key) {
+  const current = adaptiveWeightData.value.current_weights?.[key] ?? 0
+  const defaultVal = adaptiveWeightData.value.default_weights?.[key] ?? 0
+  const diff = current - defaultVal
+  const percent = defaultVal > 0 ? Math.round((diff / defaultVal) * 100) : 0
+  if (diff > 0) return `+${percent}%`
+  if (diff < 0) return `${percent}%`
+  return ''
+}
+
 function renderAuditChart(data) {
   if (!auditChartRef.value) return
   const echarts = window.echarts
@@ -417,6 +563,7 @@ onMounted(async () => {
   await loadStats()
   await loadAuditLogs()
   await loadAlertData()
+  await loadAdaptiveWeights()
 
   const script = document.createElement('script')
   script.src = 'https://cdn.jsdelivr.net/npm/echarts@5.5.0/dist/echarts.min.js'
