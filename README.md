@@ -61,35 +61,93 @@
 intelligent-document-assistant/
 ├── backend/                          # 后端代码
 │   ├── app/
-│   │   ├── api/                      # API蓝图 (12个)
-│   │   ├── core/                     # 核心引擎层 (40+模块)
+│   │   ├── api/                      # API蓝图 (13个)
+│   │   │   ├── admin.py              # 系统管理API
+│   │   │   ├── auth.py               # 认证授权API
+│   │   │   ├── evaluation.py         # 质量评估API
+│   │   │   ├── graph.py              # 知识图谱API
+│   │   │   ├── knowledge_base.py     # 知识库管理API
+│   │   │   ├── monitoring.py         # 监控告警API
+│   │   │   ├── multimodal.py         # 多模态处理API
+│   │   │   ├── prompts.py            # Prompt模板管理API
+│   │   │   ├── qa.py                 # 智能问答API
+│   │   │   ├── quality_review.py     # 质量审核API
+│   │   │   ├── user.py               # 用户管理API
+│   │   │   └── workflow.py           # 工作流编排API
+│   │   ├── core/                     # 核心引擎层 (50+模块)
 │   │   │   ├── agent_graph.py        # Agent推理图 (ReAct)
 │   │   │   ├── smart_router.py       # 智能路由器
 │   │   │   ├── intent_detector.py    # 意图识别器 (三级递进)
 │   │   │   ├── prompt_manager.py     # Prompt模板管理 (版本控制)
 │   │   │   ├── deep_fusion_retriever.py  # 深度融合检索器
 │   │   │   ├── vector_store.py       # 向量存储 (Milvus/ChromaDB)
+│   │   │   ├── milvus_store.py       # Milvus向量库封装
 │   │   │   ├── bm25_index.py         # BM25索引
 │   │   │   ├── knowledge_graph.py    # 知识图谱引擎
+│   │   │   ├── neo4j_store.py        # Neo4j图数据库封装
 │   │   │   ├── graphrag_engine.py    # GraphRAG社区检测引擎
 │   │   │   ├── llm_client.py         # LLM统一客户端
 │   │   │   ├── embedding_manager.py  # 向量化管理器
 │   │   │   ├── query_rewriter.py     # 查询改写器
 │   │   │   ├── result_reranker.py    # 智能重排序器
 │   │   │   ├── quality_evaluator.py  # 质量评估器
+│   │   │   ├── ragas_evaluator.py    # RAGAS评估框架
 │   │   │   ├── circuit_breaker.py    # 熔断器
 │   │   │   ├── degradation_manager.py # 降级管理器
 │   │   │   ├── retrieval_cache.py    # 多级检索缓存
 │   │   │   ├── event_bus.py          # 事件总线
 │   │   │   ├── metrics.py            # Prometheus指标
-│   │   │   └── tracing.py            # OpenTelemetry追踪
+│   │   │   ├── tracing.py            # OpenTelemetry追踪
+│   │   │   ├── alert_manager.py      # 告警管理器
+│   │   │   ├── multimodal_service.py # 多模态服务
+│   │   │   ├── audio_service.py      # 音频处理服务
+│   │   │   ├── workflow_engine.py    # 工作流引擎
+│   │   │   ├── encryption_service.py # 加密服务
+│   │   │   ├── compliance_audit.py   # 合规审计
+│   │   │   ├── accuracy_tracker.py   # 准确性追踪器
+│   │   │   ├── adaptive_weight_learner.py  # 自适应权重学习
+│   │   │   ├── answer_verifier.py    # 答案验证器
+│   │   │   ├── document_processor.py # 文档处理器
+│   │   │   ├── long_doc_processor.py # 长文档处理器
+│   │   │   ├── incremental_index_updater.py # 增量索引更新
+│   │   │   └── retrieval_strategies/ # 检索策略模块
 │   │   ├── mcp_server/               # MCP Server
+│   │   │   ├── server.py             # MCP服务主入口
+│   │   │   ├── auth.py               # MCP认证模块
+│   │   │   └── tools/                # MCP工具集 (6个)
+│   │   │       ├── document.py       # 文档处理工具
+│   │   │       ├── kb.py             # 知识库管理工具
+│   │   │       ├── knowledge.py      # 知识检索工具
+│   │   │       ├── multimodal.py     # 多模态处理工具
+│   │   │       ├── report.py         # 报告生成工具
+│   │   │       └── search.py         # 搜索工具
 │   │   ├── middleware/               # 中间件
 │   │   ├── models/                   # 数据模型
 │   │   ├── prompts/                  # Prompt模板 (YAML)
+│   │   │   ├── agent/                # Agent相关模板
+│   │   │   ├── document/             # 文档处理模板
+│   │   │   ├── evaluation/           # 评估模板
+│   │   │   ├── knowledge_graph/      # 知识图谱模板
+│   │   │   ├── query_rewrite/        # 查询改写模板
+│   │   │   ├── rag/                  # RAG模板
+│   │   │   └── rerank/               # 重排序模板
 │   │   ├── security/                 # 安全模块
+│   │   │   ├── auth.py               # 认证模块
+│   │   │   ├── content_safety.py     # 内容安全
+│   │   │   ├── csrf.py               # CSRF防护
+│   │   │   ├── injection_defense.py  # 注入防御
+│   │   │   ├── prompt_injection.py   # Prompt注入检测
+│   │   │   ├── sensitive_filter.py   # 敏感信息过滤
+│   │   │   └── xss_protection.py     # XSS防护
 │   │   ├── services/                 # 业务服务层
 │   │   ├── tools/                    # Agent工具实现
+│   │   │   ├── base_tool.py          # 工具基类
+│   │   │   ├── knowledge_search.py   # 知识检索工具
+│   │   │   ├── web_search.py         # 网络搜索工具
+│   │   │   ├── crm_tool.py           # CRM/OA工具
+│   │   │   ├── document_tools.py     # 文档处理工具
+│   │   │   └── python_interpreter.py # Python解释器
+│   │   ├── extensions/               # Flask扩展
 │   │   └── utils/                    # 工具函数
 │   ├── migrations/                   # 数据库迁移
 │   ├── tests/                        # 测试
@@ -100,15 +158,41 @@ intelligent-document-assistant/
 │   ├── src/
 │   │   ├── api/                      # API调用封装
 │   │   ├── components/               # 组件
-│   │   ├── views/                    # 页面视图
+│   │   │   ├── common/               # 通用组件
+│   │   │   └── workflow/             # 工作流组件
+│   │   ├── views/                    # 页面视图 (15个)
+│   │   │   ├── QAView.vue            # 智能问答
+│   │   │   ├── KnowledgeView.vue     # 知识库管理
+│   │   │   ├── KbDocsView.vue        # 知识库文档
+│   │   │   ├── GraphView.vue         # 知识图谱
+│   │   │   ├── WorkflowListView.vue  # 工作流列表
+│   │   │   ├── WorkflowEditorView.vue# 工作流编辑器
+│   │   │   ├── QualityView.vue       # 质量评估
+│   │   │   ├── MonitorView.vue       # 系统监控
+│   │   │   ├── PromptsView.vue       # Prompt管理
+│   │   │   ├── UsersView.vue         # 用户管理
+│   │   │   ├── AdminView.vue         # 系统管理
+│   │   │   ├── ProfileView.vue       # 个人中心
+│   │   │   ├── LoginView.vue         # 登录页面
+│   │   │   └── LayoutView.vue        # 布局框架
 │   │   ├── stores/                   # Pinia状态管理
 │   │   ├── router/                   # 路由配置
-│   │   └── i18n/                     # 国际化
+│   │   ├── i18n/                     # 国际化
+│   │   └── styles/                   # 样式文件
 │   └── package.json
 ├── deploy/                           # 部署配置
-│   └── docker-compose.monitoring.yml # Prometheus + Grafana
+│   ├── helm/                         # Helm Chart
+│   │   └── ida/                      # IDA Helm Chart
+│   │       ├── templates/            # K8s模板
+│   │       ├── Chart.yaml
+│   │       └── values.yaml
+│   ├── prometheus/                   # Prometheus配置
+│   ├── grafana/                      # Grafana Dashboard
+│   └── docker-compose.monitoring.yml # 监控栈
 ├── Dockerfile                        # 后端Docker镜像
+├── Dockerfile.frontend               # 前端Docker镜像
 ├── .env.example                      # 环境变量示例
+├── .env.production                   # 生产环境变量示例
 └── README.md
 ```
 
@@ -226,6 +310,7 @@ docker-compose -f docker-compose.monitoring.yml up -d
 | 变量 | 必填 | 默认值 | 说明 |
 |------|------|--------|------|
 | `DASHSCOPE_API_KEY` | 是 | - | 通义千问API Key |
+| `TAVILY_API_KEY` | 否 | - | Tavily搜索API Key（联网搜索功能） |
 | `SECRET_KEY` | 否 | 自动生成 | 应用密钥，建议生产环境设置 |
 | `FLASK_ENV` | 否 | development | 运行环境：development/production/testing |
 | `DATABASE_URI` | 否 | SQLite | 数据库连接串，生产环境建议PostgreSQL |
@@ -235,6 +320,10 @@ docker-compose -f docker-compose.monitoring.yml up -d
 | `LLM_FALLBACK_PROVIDERS` | 否 | - | 备用LLM供应商（逗号分隔） |
 | `MCP_PORT` | 否 | 9010 | MCP Server端口 |
 | `MCP_API_KEY` | 否 | - | MCP Server API Key |
+| `MCP_API_KEYS` | 否 | - | MCP多Key配置（JSON格式） |
+| `MCP_ENABLED_TOOLS` | 否 | - | 启用的MCP工具列表 |
+| `PLATFORM_JWKS_URI` | 否 | - | 平台JWKS公钥端点（OIDC集成） |
+| `APP_VERSION` | 否 | 1.0.0 | 应用版本号 |
 
 ## API概览
 
@@ -251,6 +340,8 @@ docker-compose -f docker-compose.monitoring.yml up -d
 | 监控 | `/api/v1/monitoring/` | 系统监控与告警 |
 | 工作流 | `/api/v1/workflow/` | 工作流编排 |
 | 评估 | `/api/v1/evaluation/` | 质量评估 |
+| 质量审核 | `/api/v1/quality-review/` | 质量审核管理 |
+| 多模态 | `/api/v1/multimodal/` | 多模态处理（图片、音频） |
 | Prompt | `/api/v1/prompts/` | Prompt模板管理、版本控制、热重载、回滚 |
 
 ## Docker部署
@@ -259,7 +350,10 @@ docker-compose -f docker-compose.monitoring.yml up -d
 # 构建后端镜像
 docker build -t ida-backend .
 
-# 运行
+# 构建前端镜像
+docker build -f Dockerfile.frontend -t ida-frontend .
+
+# 运行后端
 docker run -d \
   -p 5000:5000 \
   -p 9010:9010 \
@@ -267,3 +361,29 @@ docker run -d \
   -v $(pwd)/data:/app/data \
   ida-backend
 ```
+
+## Kubernetes部署（Helm Chart）
+
+项目提供了完整的 Helm Chart，支持在 Kubernetes 集群中部署：
+
+```bash
+# 安装 Helm Chart
+cd deploy/helm
+helm install ida ./ida -n ida --create-namespace
+
+# 自定义配置
+helm install ida ./ida -n ida -f custom-values.yaml
+
+# 升级部署
+helm upgrade ida ./ida -n ida
+
+# 卸载
+helm uninstall ida -n ida
+```
+
+Helm Chart 特性：
+- 支持 Backend / Frontend / MCP Server 独立部署
+- 内置 PostgreSQL / Redis 依赖
+- 支持 HPA 自动扩缩容
+- 支持健康检查和就绪探针
+- 支持 Ingress 配置
